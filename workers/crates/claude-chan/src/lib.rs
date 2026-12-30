@@ -4243,6 +4243,7 @@ mod tests {
                 },
                 attachments: Vec::new(),
                 thread_context: Vec::new(),
+                post_edits: Vec::new(),
                 omitted_thread_context_count: 0,
                 unseen_agreement_seqs: Vec::new(),
                 permission_auth: Some(chobits_core::PermissionAuthorization {

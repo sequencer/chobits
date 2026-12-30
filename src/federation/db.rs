@@ -498,10 +498,73 @@ impl FedDb {
                 "hop_depth",
                 "ALTER TABLE turn_steers ADD COLUMN hop_depth INTEGER",
             ),
+            (
+                "edit_seq",
+                "ALTER TABLE turn_steers ADD COLUMN edit_seq INTEGER NOT NULL DEFAULT 0",
+            ),
         ] {
             if !steer_columns.iter().any(|name| name == col) {
                 sqlx::query(ddl).execute(&mut *tx).await?;
             }
+        }
+
+        // Append-only post edits (`sql/010_post_edits.sql`) and edit-aware wake/run/hold columns.
+        sqlx::raw_sql(include_str!("../../sql/010_post_edits.sql"))
+            .execute(&mut *tx)
+            .await
+            .context("Applying sql/010_post_edits.sql")?;
+
+        let wake_has_edit_seq: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('thread_wakes') WHERE name = 'trigger_edit_seq')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !wake_has_edit_seq {
+            sqlx::query("ALTER TABLE thread_wakes ADD COLUMN trigger_edit_seq INTEGER NOT NULL DEFAULT 0")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DROP INDEX IF EXISTS idx_thread_wakes_dedup")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "CREATE UNIQUE INDEX idx_thread_wakes_dedup
+                 ON thread_wakes (site_id, home_site, thread_id, trigger_post_seq, trigger_edit_seq, target_membership_id)
+                 WHERE wake_mode = 'thread_wake' AND trigger_post_seq IS NOT NULL AND target_membership_id != ''",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DROP INDEX IF EXISTS idx_thread_wakes_dedup_reservation")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "CREATE UNIQUE INDEX idx_thread_wakes_dedup_reservation
+                 ON thread_wakes (site_id, home_site, thread_id, trigger_post_seq, trigger_edit_seq, reservation_id)
+                 WHERE wake_mode = 'thread_wake' AND trigger_post_seq IS NOT NULL AND reservation_id IS NOT NULL",
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let hold_has_edit_seq: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('execution_holds') WHERE name = 'trigger_edit_seq')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !hold_has_edit_seq {
+            sqlx::query("ALTER TABLE execution_holds ADD COLUMN trigger_edit_seq INTEGER NOT NULL DEFAULT 0")
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        let run_has_edit_seq: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('thread_runs') WHERE name = 'triggered_by_edit_seq')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !run_has_edit_seq {
+            sqlx::query("ALTER TABLE thread_runs ADD COLUMN triggered_by_edit_seq INTEGER NOT NULL DEFAULT 0")
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(())

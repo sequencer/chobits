@@ -10,11 +10,12 @@ import { FastIconButton as IconButton, FastTabs } from '../../components/FastCar
 import { FloatingContextMenu, menuAction, type ContextMenuAction } from '../../components/FloatingContextMenu';
 import { matchesThreadIdentity } from '../../types/models';
 import {
-  Branch, Checkmark, ChevronDown, ChevronRight, Close,
+  Branch, Checkmark, ChevronDown, ChevronRight, Close, Edit,
   Launch, Layers, ListChecked, Quotes, Reply, StopFilled,
 } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { useStudioDom } from '../../api/studioDomContext';
+import { sameIdentity } from '../../api/studioPermissions';
 import { timelineThread } from '../../lib/threadHistory';
 import { useSafeTimeout } from '../../lib/useTimers';
 import { Avatar } from '../../components/Avatar';
@@ -43,6 +44,8 @@ import type {
 import { FuseReviewModal } from './FuseReviewModal';
 import { FuseSelectBar } from './FuseSelectBar';
 import { PostAttachments } from './PostAttachments';
+import { PostEditForm } from './PostEditForm';
+import { PostEditHistoryModal } from './PostEditHistoryModal';
 import { ScrollAnchorBoundary } from './ScrollAnchorBoundary';
 import { useFuseSelection } from './useFuseSelection';
 import { ExecutionGateHoldCard } from './ExecutionGateHoldCard';
@@ -64,6 +67,9 @@ interface TimelineTurnHandlers {
   focusSeq: (seq: number) => void;
   locateInMain: (seq: number) => void;
   reply: (post: ThreadPostItem, closeChain: boolean) => void;
+  startEdit: (seq: number) => void;
+  cancelEdit: () => void;
+  openEditHistory: (seq: number) => void;
   contextMenu: (post: ThreadPostItem, chainCount: number, isChain: boolean, e: ReactMouseEvent<HTMLElement>) => void;
   selectClick: (seq: number, e: ReactMouseEvent<HTMLElement>) => void;
   toggleSelectSeq: (seq: number, shiftKey: boolean) => void;
@@ -294,12 +300,15 @@ function turnContent(entry: StreamPostEntry, showDownstream: boolean) {
 
 interface TimelineTurnProps {
   mode: 'main' | 'chain';
+  thread: Thread;
   threadId: string;
   localSite: string | null;
   entry: ReturnType<typeof turnContent>;
   referenceRows: readonly PostReferenceRow[];
   timelineFilter: TimelineFilter;
   canTalk: boolean;
+  canEdit: boolean;
+  isEditing: boolean;
   turnClass: string;
   isSameSpeaker: boolean;
   isAdjacentReply: boolean;
@@ -393,7 +402,7 @@ function FoldedSources({ threadId, post, loaded, localSite, onError }: {
 
 const TimelineTurn = memo(
   function TimelineTurn({
-    mode, threadId, localSite, entry, referenceRows, timelineFilter, canTalk, turnClass,
+    mode, thread, threadId, localSite, entry, referenceRows, timelineFilter, canTalk, canEdit, isEditing, turnClass,
     isSameSpeaker, isAdjacentReply, showDownstreamRefs, chainCount, omittedCount,
     selectMode, showSelectCheckbox, isFuseSelected, fuseCompatibility, fusibleChainCount,
     handlers,
@@ -403,7 +412,7 @@ const TimelineTurn = memo(
     const { post, extracted, runs, events, holds, nonAdjacentChildSeqs, foldedPosts } = entry;
     const isChain = mode === 'chain';
     const handleDoubleClick = (e: ReactMouseEvent<HTMLElement>) => {
-      if (selectMode || !canTalk || (e.target as HTMLElement | null)?.closest('button, a, input, textarea, pre, code, img, audio, video')) return;
+      if (isEditing || selectMode || !canTalk || (e.target as HTMLElement | null)?.closest('button, a, input, textarea, pre, code, img, audio, video')) return;
       const sel = typeof window !== 'undefined' && typeof window.getSelection === 'function' ? window.getSelection() : null;
       if (sel && !sel.isCollapsed && sel.toString().trim()) return;
       handlers.reply(post, isChain);
@@ -469,7 +478,18 @@ const TimelineTurn = memo(
                 <Layers size={16} />
               </IconButton>
             )}
-            {canTalk && (
+            {canEdit && !isEditing && (
+              <IconButton
+                kind="ghost"
+                size="sm"
+                label={t('editPost')}
+                data-testid={`edit-post-btn-${post.seq}`}
+                onClick={() => handlers.startEdit(post.seq)}
+              >
+                <Edit size={16} />
+              </IconButton>
+            )}
+            {canTalk && !isEditing && (
               <IconButton kind="ghost" size="sm" label={`${t('reply')} (${t('doubleClickToReplyHint')})`} onClick={() => handlers.reply(post, isChain)}><Reply size={16} /></IconButton>
             )}
           </div>
@@ -503,6 +523,20 @@ const TimelineTurn = memo(
                 <div className="dl-author-line">
                   <IdentityBadge address={post.author} localSite={localSite} />
                   <span className="dl-meta-time">#{post.seq} &middot; {formatLocalDateTime(post.createdAt)}</span>
+                  {(post.editSeq ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      className="cb-post-edited-badge"
+                      data-testid={`post-edited-badge-${post.seq}`}
+                      title={t('editedBadgeTitle', {
+                        count: post.editSeq ?? 1,
+                        time: formatLocalDateTime(post.editedAt ?? post.createdAt),
+                      })}
+                      onClick={() => handlers.openEditHistory(post.seq)}
+                    >
+                      ({t('editedBadge')})
+                    </button>
+                  )}
                   {isAdjacentReply && typeof post.inReplyTo === 'number' && (
                     isChain ? (
                       <span className="dl-adj-pill"><span aria-hidden="true">&#8627;</span>#{post.inReplyTo}</span>
@@ -526,25 +560,45 @@ const TimelineTurn = memo(
               </div>
             )}
 
-            <div className="dl-turn-prose">
-              <MarkdownBody
-                text={extracted.displayBody}
-                mentions={post.mentions}
-                attachments={post.attachments}
-                authorSite={extractSiteFromAddress(post.author)}
-                localSite={localSite}
-                onOpenFile={(path) => actions.openAttachmentInEditor(threadId, path)}
-                onJumpSeq={isChain ? handlers.focusSeq : handlers.openChain}
-                onOpenChain={isChain ? handlers.focusSeq : handlers.openChain}
-                openChainLabel={t('viewChain')}
-              />
-            </div>
+            {isEditing ? (
+              <PostEditForm thread={thread} post={post} onClose={handlers.cancelEdit} />
+            ) : (
+              <>
+                <div className="dl-turn-prose">
+                  <MarkdownBody
+                    text={extracted.displayBody}
+                    mentions={post.mentions}
+                    attachments={post.attachments}
+                    authorSite={extractSiteFromAddress(post.author)}
+                    localSite={localSite}
+                    onOpenFile={(path) => actions.openAttachmentInEditor(threadId, path)}
+                    onJumpSeq={isChain ? handlers.focusSeq : handlers.openChain}
+                    onOpenChain={isChain ? handlers.focusSeq : handlers.openChain}
+                    openChainLabel={t('viewChain')}
+                  />
+                  {isSameSpeaker && (post.editSeq ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      className="cb-post-edited-badge is-inline"
+                      data-testid={`post-edited-badge-${post.seq}`}
+                      title={t('editedBadgeTitle', {
+                        count: post.editSeq ?? 1,
+                        time: formatLocalDateTime(post.editedAt ?? post.createdAt),
+                      })}
+                      onClick={() => handlers.openEditHistory(post.seq)}
+                    >
+                      ({t('editedBadge')})
+                    </button>
+                  )}
+                </div>
 
-            {Boolean(post.fusedSourceSeqs?.length) && (
-              <FoldedSources threadId={threadId} post={post} loaded={foldedPosts} localSite={localSite} onError={handlers.onError} />
+                {Boolean(post.fusedSourceSeqs?.length) && (
+                  <FoldedSources threadId={threadId} post={post} loaded={foldedPosts} localSite={localSite} onError={handlers.onError} />
+                )}
+
+                <PostAttachments attachments={post.attachments} threadId={threadId} onError={handlers.onError} />
+              </>
             )}
-
-            <PostAttachments attachments={post.attachments} threadId={threadId} onError={handlers.onError} />
 
             {hasSubItems && (
               <div className="dl-sub-items" aria-live="polite">
@@ -586,9 +640,10 @@ const TimelineTurn = memo(
     );
   },
   (prev, next) =>
-    prev.mode === next.mode && prev.threadId === next.threadId && prev.localSite === next.localSite && prev.entry.post === next.entry.post &&
+    prev.mode === next.mode && prev.thread === next.thread && prev.threadId === next.threadId && prev.localSite === next.localSite && prev.entry.post === next.entry.post &&
     prev.entry.extracted.displayBody === next.entry.extracted.displayBody && prev.timelineFilter === next.timelineFilter &&
-    prev.canTalk === next.canTalk && prev.turnClass === next.turnClass && prev.isSameSpeaker === next.isSameSpeaker &&
+    prev.canTalk === next.canTalk && prev.canEdit === next.canEdit && prev.isEditing === next.isEditing &&
+    prev.turnClass === next.turnClass && prev.isSameSpeaker === next.isSameSpeaker &&
     prev.isAdjacentReply === next.isAdjacentReply && prev.showDownstreamRefs === next.showDownstreamRefs &&
     prev.chainCount === next.chainCount && prev.omittedCount === next.omittedCount &&
     prev.selectMode === next.selectMode && prev.showSelectCheckbox === next.showSelectCheckbox &&
@@ -628,6 +683,13 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   const mainStreamRef = useRef<HTMLDivElement | null>(null);
   const turnRefs = useRef<Map<number, HTMLElement>>(new Map());
   const popupTurnRefs = useRef<Map<number, HTMLElement>>(new Map());
+  const [editingSeq, setEditingSeq] = useState<number | null>(null);
+  const [historyPostSeq, setHistoryPostSeq] = useState<number | null>(null);
+  const canEditPost = useCallback(
+    (post: ThreadPostItem) =>
+      canTalk && !post.isAgreement && post.fusedIntoSeq == null && sameIdentity(post.author, viewer),
+    [canTalk, viewer],
+  );
   const savedMainScrollRef = useRef<number | null>(null);
   const prevChainOpenRef = useRef(false);
   const lastScrolledChainFocusRef = useRef<number | null>(null);
@@ -1018,6 +1080,11 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
             ),
           );
         }
+        if (canEditPost(post)) {
+          items.push(
+            menuAction('edit-post', t('editPost'), () => setEditingSeq(post.seq), Edit),
+          );
+        }
         items.push(
           menuAction(
             'reply',
@@ -1057,7 +1124,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       e.preventDefault();
       setMainContextMenu({ position: { x: e.clientX, y: e.clientY }, actions: items });
     },
-    [actions, canTalk, getScroller, jumpToPostInMain, mainFuse, t, thread.id],
+    [actions, canEditPost, canTalk, getScroller, jumpToPostInMain, mainFuse, t, thread.id],
   );
 
   const fuseChainFromPost = useCallback((seq: number) => {
@@ -1087,6 +1154,9 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
         actions.setReplyTarget(thread.id, { seq: post.seq, author: post.author });
         if (closeChain) actions.setThreadFocusSeq(null);
       },
+      startEdit: (seq: number) => setEditingSeq(seq),
+      cancelEdit: () => setEditingSeq(null),
+      openEditHistory: (seq: number) => setHistoryPostSeq(seq),
       contextMenu: openContextMenuForPost,
       selectClick: (seq: number, e: ReactMouseEvent<HTMLElement>) => mainFuse.handleTurnClick(seq, e),
       toggleSelectSeq: (seq: number, shiftKey: boolean) => mainFuse.toggleSeq(seq, { shiftKey }),
@@ -1152,6 +1222,8 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
           localSite={localSite}
           timelineFilter={timelineFilter}
           canTalk={canTalk}
+          canEditPost={canEditPost}
+          editingSeq={editingSeq}
           popupChainEntries={popupChainEntries}
           streamData={streamData}
           activeFuseDrafts={activeFuseDrafts}
@@ -1319,8 +1391,9 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
                     : 'incompatible';
               return (
                 <TimelineTurn
-                  key={unit.key} mode="main" threadId={thread.id} localSite={localSite} entry={turnContent(entry, hasDownstream)} referenceRows={referenceRows}
-                  timelineFilter={timelineFilter} canTalk={canTalk} turnClass={turnClass} isSameSpeaker={isSameSpeakerContinuation}
+                  key={unit.key} mode="main" thread={thread} threadId={thread.id} localSite={localSite} entry={turnContent(entry, hasDownstream)} referenceRows={referenceRows}
+                  timelineFilter={timelineFilter} canTalk={canTalk} canEdit={canEditPost(post)} isEditing={editingSeq === post.seq}
+                  turnClass={turnClass} isSameSpeaker={isSameSpeakerContinuation}
                   isAdjacentReply={isAdjacentReply} showDownstreamRefs={hasDownstream}
                   chainCount={chainCount} omittedCount={0}
                   selectMode={mainFuse.selectMode}
@@ -1434,12 +1507,22 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
           </Button>
         </div>
       )}
+      {historyPostSeq !== null && (
+        <PostEditHistoryModal
+          threadId={thread.id}
+          post={streamData.postsBySeq.get(historyPostSeq) ?? null}
+          localSite={localSite ?? ''}
+          onClose={() => setHistoryPostSeq(null)}
+          onOpenFile={(path) => actions.openAttachmentInEditor(thread.id, path)}
+          onError={handleTimelineError}
+        />
+      )}
     </div>
   );
 }
 
 function ReplyChain({
-  thread, threadFocusSeq, localSite, timelineFilter, canTalk, popupChainEntries,
+  thread, threadFocusSeq, localSite, timelineFilter, canTalk, canEditPost, editingSeq, popupChainEntries,
   streamData, activeFuseDrafts, baseHandlers, timelineError, onClearTimelineError, onLocate,
 }: {
   thread: Thread;
@@ -1447,6 +1530,8 @@ function ReplyChain({
   localSite: string | null;
   timelineFilter: TimelineFilter;
   canTalk: boolean;
+  canEditPost: (post: ThreadPostItem) => boolean;
+  editingSeq: number | null;
   popupChainEntries: StreamPostEntry[];
   streamData: ThreadStreamData;
   activeFuseDrafts: ThreadFuseDraft[];
@@ -1534,6 +1619,11 @@ function ReplyChain({
             ),
           );
         }
+        if (canEditPost(post)) {
+          items.push(
+            menuAction('edit-post', t('editPost'), () => baseHandlers.startEdit(post.seq), Edit),
+          );
+        }
         items.push(
           menuAction(
             'reply',
@@ -1556,7 +1646,7 @@ function ReplyChain({
       e.preventDefault();
       setChainContextMenu({ position: { x: e.clientX, y: e.clientY }, actions: items });
     },
-    [actions, canTalk, chainFuse, streamData, t, thread.id],
+    [actions, baseHandlers, canEditPost, canTalk, chainFuse, streamData, t, thread.id],
   );
 
   const chainTurnHandlers = useMemo<TimelineTurnHandlers>(
@@ -1673,12 +1763,15 @@ function ReplyChain({
             <TimelineTurn
               key={`chain-${post.id}`}
               mode="chain"
+              thread={thread}
               threadId={thread.id}
               localSite={localSite}
               entry={turnContent(entry, false)}
               referenceRows={popupQuoteRows}
               timelineFilter={timelineFilter}
               canTalk={canTalk}
+              canEdit={canEditPost(post)}
+              isEditing={editingSeq === post.seq}
               turnClass={turnClass}
               isSameSpeaker={isContinuousSame}
               isAdjacentReply={isPopupAdjReply}

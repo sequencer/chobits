@@ -43,7 +43,7 @@ export interface ThreadRef { homeSite: string; threadId: string; }
 export interface PendingThreadSubmission {
   id: string;
   operationId: string;
-  kind: 'post' | 'invitation' | 'membership' | 'lifecycle' | 'fuse' | 'summary' | 'spawn' | 'control';
+  kind: 'post' | 'edit_post' | 'invitation' | 'membership' | 'lifecycle' | 'fuse' | 'summary' | 'spawn' | 'control';
   author: string;
   inReplyTo?: number | null;
   body?: string;
@@ -117,10 +117,26 @@ export interface RunToolEvent {
   label: string; detail: string; durationMs?: number;
 }
 
+export interface PostEdit {
+  editSeq: number;
+  revision: number;
+  editor: string;
+  body: string;
+  mentions: string[];
+  attachments: Attachment[];
+  silent?: boolean;
+  skippedTargets?: string[];
+  createdAt: string;
+}
+
 export interface ThreadPostItem {
   type: 'post'; id: string; seq: number; author: string; createdAt: string; inReplyTo: number | null;
   body: string; mentions: string[]; attachments: Attachment[]; triggeredRuns: string[];
+  isAgreement?: boolean;
   fusedIntoSeq?: number; fusedSourceSeqs?: number[];
+  editSeq?: number; editedAt?: string | null;
+  originalBody?: string | null; originalAttachments?: Attachment[];
+  edits?: PostEdit[];
   unreadFor?: string[]; unhandledMentionFor?: string[];
 }
 

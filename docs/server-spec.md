@@ -580,7 +580,7 @@ A sync result carries either `{mode: "snapshot", revision, collections}` or
 `{mode: "delta", after_revision, revision, changes}`. The latter contains
 every change from `after_revision + 1` through `revision`. An empty page
 has `revision == after_revision`. Snapshot collections use the same record
-keys as effects. Replicate thread metadata, memberships, posts, artifact
+keys as effects. Replicate thread metadata, memberships, posts, post edits, artifact
 manifests, agreements, summaries, spawn decisions, and shared run status.
 Exclude session IDs, native frames, approval credentials, host filesystem
 mappings and viewers' personal state. Preserve authored relative
@@ -674,7 +674,48 @@ A committed post records `seq`, authenticated author, UTC creation time,
 wake, Fuse links, and attention suppression choices. Validate a non-null parent as an existing earlier post
 in this thread. Replies may point to folded posts. Show such a reply under
 the active agreement with a link to the actual parent. Keep original text,
-author, and parent stable. Publish corrections as replies.
+author, and parent stable.
+
+#### Post edits (append-only)
+
+An active human author (`talk` or higher) on an open thread may edit their own
+unfolded, non-agreement post via `PATCH /fed/v1/threads/{id}/posts/{seq}` (or
+peer `/threads/submit` with `kind: "edit_post"`), supplying `body`, optional
+replacement `attachments` (structured manifests resolved against `blob_stages`
+or existing thread publications), optional `silent` / `skippedTargets`, and
+optional `expectedEditSeq` for optimistic concurrency (`409 edit_conflict`).
+
+- **Append-only history & retention.** The original `thread_posts` row stays
+  strictly immutable. Each edit appends an immutable `(post_seq, edit_seq)`
+  record (`edit_seq = 1, 2, ...`) in `thread_post_edits` and replicates via the
+  append-only `"post_edits"` collection (`key = "{post_seq}:{edit_seq}"`).
+  `blob_post_refs` is strictly additive (`INSERT OR IGNORE`): newly added
+  attachments are retained and synced through the same transfer pipeline as new
+  posts, while removing an attachment hides it only from the current version
+  and preserves earlier versions' downloadable artifacts. Secret grants remain
+  unaffected by post edits and are revoked only through explicit grant
+  controls.
+- **Append-only wake & steer side effects.** On a non-silent edit, the home
+  computes target agents from the edited body (`@mentions` and `auto` agents,
+  excluding author and `skippedTargets`) and records new wakes keyed by
+  `(ThreadRef, post_seq, trigger_edit_seq, membership_id)`:
+  - **Removed mention:** any prior uncompleted wake/turn triggered by this post
+    whose agent is no longer targeted is cancelled directly (locally or via
+    `/threads/control` cancel, without sending an extra steer message; an
+    active turn that already absorbed an acknowledged steer from a different
+    post is left undisturbed).
+  - **Still-targeted agent with unstarted work (`held`, `waiting`, or
+    `queued`):** the unstarted prior wake/hold is superseded (`cancelled`) so
+    the agent executes only the edited version (on a remote executing site,
+    superseding happens atomically when `/threads/wake` with
+    `trigger_edit_seq > 0` arrives).
+  - **Still-targeted agent already executing (`claimed` or `running`):** the
+    active turn is never cancelled; the new edit wake is automatically steered
+    into the running attempt as a new prompt (`turn_steers` deduplicated by
+    `(post_seq, edit_seq)`), falling back to a queued next turn when steering
+    is unavailable or unacknowledged.
+  - **Silent edit (`silent: true`):** appends the edit and cancels any removed
+    mentions, without scheduling new wakes or steers.
 
 The home parses mentions outside inline code and fenced Markdown blocks.
 An at-sign preceded by a character matching `[A-Za-z0-9._~-]` is part of

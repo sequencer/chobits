@@ -2329,6 +2329,7 @@ mod tests {
             fused_source_seqs: vec![],
             attachments: vec![],
             created_at: "2026-12-29T12:00:00Z".to_owned(),
+            ..Default::default()
         }];
         let mut expected_claimed = base_claimed.clone();
         expected_claimed.input_snapshot = steer_snap.clone();

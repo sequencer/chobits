@@ -1258,6 +1258,11 @@ pub fn unique_attachments(snap: &InputSnapshot) -> Vec<AttachmentManifest> {
             push(att);
         }
     }
+    for edit in &snap.post_edits {
+        for att in &edit.attachments {
+            push(att);
+        }
+    }
     out
 }
 
@@ -1449,6 +1454,9 @@ impl ParticipantDirectory {
         for p in &snap.thread_context {
             push_addr(&p.author.as_canonical());
         }
+        for e in &snap.post_edits {
+            push_addr(&e.editor.as_canonical());
+        }
 
         let mut base_counts: HashMap<String, usize> = HashMap::new();
         let mut site_counts: HashMap<String, usize> = HashMap::new();
@@ -1550,7 +1558,10 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
         ));
     }
 
-    if !snap.thread_context.is_empty() || snap.omitted_thread_context_count > 0 {
+    if !snap.thread_context.is_empty()
+        || !snap.post_edits.is_empty()
+        || snap.omitted_thread_context_count > 0
+    {
         let mut tc_lines = vec![format!(
             "<thread_history omitted=\"{}\">",
             snap.omitted_thread_context_count
@@ -1573,6 +1584,11 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
                 .in_reply_to
                 .map(|r| format!(" reply_to=\"{r}\""))
                 .unwrap_or_default();
+            let edited_attr = if post.edit_seq > 0 {
+                format!(" edited=\"{}\"", post.edit_seq)
+            } else {
+                String::new()
+            };
             let fused_attr = if post.fused_source_seqs.is_empty() {
                 String::new()
             } else {
@@ -1591,8 +1607,24 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
                 .map(|site| format!(" site=\"{}\"", xml_escape(site)))
                 .unwrap_or_default();
             tc_lines.push(format!(
-                "<post seq=\"{}\" author=\"{author}\"{site_attr}{reply_attr}{fused_attr}>\n{}\n</post>",
+                "<post seq=\"{}\" author=\"{author}\"{site_attr}{reply_attr}{edited_attr}{fused_attr}>\n{}\n</post>",
                 post.seq,
+                body.trim()
+            ));
+        }
+        for edit in &snap.post_edits {
+            let editor_canon = edit.editor.as_canonical();
+            let editor = participants.short(&editor_canon);
+            let site_attr = address_site(&editor_canon)
+                .map(|site| format!(" site=\"{}\"", xml_escape(site)))
+                .unwrap_or_default();
+            let body = rewrite_secrets_for_cli(&edit.body);
+            tc_lines.push(format!(
+                "<post_edit seq=\"{}\" edit=\"{}\" editor=\"{editor}\"{site_attr}>\n[Post #{} was edited (version {}). Updated content:]\n{}\n</post_edit>",
+                edit.post_seq,
+                edit.edit_seq,
+                edit.post_seq,
+                edit.edit_seq,
                 body.trim()
             ));
         }
@@ -1601,7 +1633,11 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
     }
 
     let body_text = rewrite_secrets_for_cli(&snap.payload.text);
-    if !body_text.trim().is_empty() {
+    let edit_seq_opt = meta
+        .get("edit_seq")
+        .and_then(Value::as_u64)
+        .filter(|&e| e > 0);
+    if !body_text.trim().is_empty() || edit_seq_opt.is_some() {
         let sender_canon = meta
             .get("invoked_by")
             .and_then(Value::as_str)
@@ -1613,11 +1649,15 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
         let site_attr = address_site(&sender_canon)
             .map(|site| format!(" site=\"{}\"", xml_escape(site)))
             .unwrap_or_default();
-        let seq_attr = meta
+        let post_seq_opt = meta
             .get("post_seq")
             .or_else(|| meta.get("studio_post_seq"))
-            .and_then(Value::as_u64)
+            .and_then(Value::as_u64);
+        let seq_attr = post_seq_opt
             .map(|s| format!(" seq=\"{s}\""))
+            .unwrap_or_default();
+        let edit_attr = edit_seq_opt
+            .map(|e| format!(" edit=\"{e}\""))
             .unwrap_or_default();
         let reply_attr = meta
             .get("in_reply_to")
@@ -1625,9 +1665,25 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
             .and_then(Value::as_u64)
             .map(|r| format!(" reply_to=\"{r}\""))
             .unwrap_or_default();
+        let inner = if let Some(es) = edit_seq_opt {
+            let seq_label = post_seq_opt
+                .map(|s| format!("#{s}"))
+                .unwrap_or_else(|| "this post".to_owned());
+            if body_text.trim().is_empty() {
+                format!(
+                    "[Post {seq_label} was edited (version {es}). Treat this as the updated content of post {seq_label}.]"
+                )
+            } else {
+                format!(
+                    "[Post {seq_label} was edited (version {es}). Treat this as the updated content of post {seq_label}:]\n{}",
+                    body_text.trim()
+                )
+            }
+        } else {
+            body_text.trim().to_owned()
+        };
         sections.push(format!(
-            "<message{seq_attr} author=\"{sender}\"{site_attr}{reply_attr}>\n{}\n</message>",
-            body_text.trim()
+            "<message{seq_attr}{edit_attr} author=\"{sender}\"{site_attr}{reply_attr}>\n{inner}\n</message>",
         ));
     }
 
@@ -2194,7 +2250,10 @@ mod tests {
                     fused_source_seqs: vec![1],
                     attachments: vec![],
                     created_at: now,
+                    edit_seq: 0,
+                    edited_at: None,
                 }],
+                post_edits: vec![],
                 omitted_thread_context_count: 3,
                 unseen_agreement_seqs: vec![2],
                 permission_auth: PermissionAuthorization {

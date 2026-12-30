@@ -193,3 +193,62 @@ it.each([
   expect(getThread().items.filter((i) => i.type === 'post')).toHaveLength(0);
   expect(getThread().pendingSubmissions ?? []).toHaveLength(0);
 });
+
+it('edits author post with append-only history, silent flag, and surfaces 409 edit_conflict', async () => {
+  const viewer = INITIAL_IDENTITIES[0]!.address;
+  const editSpy = vi.spyOn(api, 'apiEditPost').mockResolvedValueOnce({
+    status: 'committed',
+    seq: 1,
+    editSeq: 1,
+    revision: 5,
+    pending: false,
+    edit: {
+      editSeq: 1,
+      revision: 5,
+      editor: viewer,
+      body: 'Fixed typo in post',
+      mentions: [],
+      attachments: [],
+      silent: true,
+      createdAt: '2026-12-30T12:10:00Z',
+    },
+  });
+  const { actions, thread, getThread } = fixture(false, '');
+  thread.items.push({
+    type: 'post',
+    id: 'post-1',
+    seq: 1,
+    author: viewer,
+    createdAt: '2026-12-30T12:00:00Z',
+    inReplyTo: null,
+    body: 'Original tyop in post',
+    mentions: [],
+    attachments: [],
+    triggeredRuns: [],
+  });
+
+  const res = await actions.editPost(thread.id, 1, {
+    body: 'Fixed typo in post',
+    silent: true,
+    expectedEditSeq: 0,
+  });
+  expect(res).toEqual({ ok: true });
+  expect(editSpy).toHaveBeenCalledWith(thread.id, 1, expect.objectContaining({
+    body: 'Fixed typo in post',
+    silent: true,
+    expectedEditSeq: 0,
+  }));
+
+  const updated = getThread().items.find((i) => i.type === 'post' && i.seq === 1);
+  expect(updated?.type === 'post' && updated.body).toBe('Fixed typo in post');
+  expect(updated?.type === 'post' && updated.originalBody).toBe('Original tyop in post');
+  expect(updated?.type === 'post' && updated.editSeq).toBe(1);
+  expect(updated?.type === 'post' && updated.edits).toHaveLength(1);
+
+  editSpy.mockRejectedValueOnce(new api.ApiError(409, 'Conflict', { code: 'edit_conflict' }));
+  const conflictRes = await actions.editPost(thread.id, 1, {
+    body: 'Concurrent edit',
+    expectedEditSeq: 0,
+  });
+  expect(conflictRes).toEqual({ ok: false, error: 'Conflict', conflict: true });
+});

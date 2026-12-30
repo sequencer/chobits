@@ -571,7 +571,7 @@ export function useStudioEventStream({
       const knownTarget = eventThreadId
         ? read().threads.find((t) => matchThread(t, eventThreadId, eventHomeSite))
         : undefined;
-      const knownPost = (evt.type === 'post_created' || evt.type === 'thread_updated' || evt.type === 'thread_summary_updated') && Boolean(knownTarget);
+      const knownPost = (evt.type === 'post_created' || evt.type === 'post_edited' || evt.type === 'thread_updated' || evt.type === 'thread_summary_updated') && Boolean(knownTarget);
       recovery.refresh(knownPost ? knownTarget!.id : undefined);
     }, recovery.disconnected, session.bootstrap);
 

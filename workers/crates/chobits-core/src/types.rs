@@ -357,6 +357,26 @@ pub struct ThreadContextPost {
     pub attachments: Vec<AttachmentManifest>,
     #[serde(default)]
     pub created_at: String,
+    #[serde(default)]
+    pub edit_seq: u64,
+    #[serde(default)]
+    pub edited_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadContextPostEdit {
+    #[serde(default)]
+    pub post_seq: u64,
+    #[serde(default)]
+    pub edit_seq: u64,
+    #[serde(default)]
+    pub editor: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentManifest>,
+    #[serde(default)]
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -393,6 +413,8 @@ pub struct InputSnapshot {
     pub attachments: Vec<AttachmentManifest>,
     #[serde(default)]
     pub thread_context: Vec<ThreadContextPost>,
+    #[serde(default)]
+    pub post_edits: Vec<ThreadContextPostEdit>,
     #[serde(default)]
     pub omitted_thread_context_count: u64,
     #[serde(default)]

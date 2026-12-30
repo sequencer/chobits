@@ -7696,3 +7696,341 @@ async fn e2e_lazy_human_spawn_edit_delete_and_materialize() {
         h.abort();
     }
 }
+
+#[tokio::test]
+async fn e2e_post_edit_append_only_steer_supersede_cancel_and_history() {
+    use chobits::federation::studio_store::EditPostReq;
+    use chobits::federation::types::CheckpointRequest;
+    use chobits::worker::WorkerClient;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "edit-site", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
+
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let bob = engine
+        .ensure_human_user("idp", "sub-bob", "bob", "Bob")
+        .await
+        .unwrap();
+    engine
+        .grant_console_admin(&alice.address.as_canonical())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT OR REPLACE INTO gate_policy (site_id, gate_cross_harness, gate_cross_site, updated_at)
+         VALUES ('edit-site', 0, 0, 0)",
+    )
+    .execute(engine.db.pool())
+    .await
+    .unwrap();
+
+    let th = engine
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Post Edit E2E".into(),
+                body: Some("Opening post".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = th["threadId"].as_str().unwrap().to_owned();
+    let tref = chobits::federation::types::ThreadRef::new("edit-site", &tid).unwrap();
+
+    let inv = engine
+        .create_invitation(
+            &alice,
+            &tid,
+            chobits::federation::studio_store::CreateInvitationReq {
+                invitee: bob.address.as_canonical(),
+                role: "talk".into(),
+                disclose_history_confirmed: true,
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .decide_invitation(&bob, inv["invitationId"].as_str().unwrap(), "accept")
+        .await
+        .unwrap();
+
+    let ag = engine
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: tid.clone(),
+                harness: Some("codex".into()),
+                name: Some("coder".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ag_addr = ag["address"].as_str().unwrap().to_owned();
+
+    // 1. Alice posts #2 mentioning @coder with a typo; wake/turn is queued (unstarted).
+    let p2 = engine
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                body: Some(format!("@{ag_addr} fix the tyop in parser")),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let seq = p2["seq"].as_i64().unwrap();
+    assert_eq!(seq, 2);
+
+    // Non-author (Bob) cannot edit Alice's post (403).
+    let bob_err = engine
+        .edit_studio_post_idempotent(
+            &bob,
+            &tid,
+            seq,
+            EditPostReq {
+                body: Some("Bob hijacking post".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bob_err.status_code(), 403);
+
+    // 2. Alice edits #2 BEFORE worker claims (Option A: supersede unstarted wake/turn).
+    let e1 = engine
+        .edit_studio_post_idempotent(
+            &alice,
+            &tid,
+            seq,
+            EditPostReq {
+                body: Some(format!("@{ag_addr} fix the typo in parser v1")),
+                expected_edit_seq: Some(0),
+                ..Default::default()
+            },
+            Some("edit-idem-1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(e1["editSeq"].as_i64(), Some(1));
+
+    // Stale expectedEditSeq returns 409 edit_conflict.
+    let conflict_err = engine
+        .edit_studio_post_idempotent(
+            &alice,
+            &tid,
+            seq,
+            EditPostReq {
+                body: Some(format!("@{ag_addr} stale write")),
+                expected_edit_seq: Some(0),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(conflict_err.status_code(), 409);
+
+    // Worker claims the turn: must receive edit #1 directly (v0 unstarted turn was superseded).
+    let wc = WorkerClient::new(url.clone(), engine.config.worker_token.clone()).unwrap();
+    let worker_inst = Uuid::new_v4();
+    let claimed = wc
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-edit".into(),
+            worker_instance_id: worker_inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("worker must claim edit #1 turn");
+    assert_eq!(claimed.input_snapshot.payload.metadata["edit_seq"].as_i64(), Some(1));
+    assert!(claimed.input_snapshot.payload.text.contains("fix the typo in parser v1"));
+
+    // Transition attempt to running (seq=0).
+    let cp0 = wc
+        .checkpoint(
+            claimed.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 60,
+                acked_steer_seq: 0,
+                session_id: String::new(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!cp0.cancel_requested);
+    assert!(cp0.steers.is_empty());
+
+    // 3. Alice edits #2 AGAIN while the turn is running -> must NOT cancel, must auto-steer!
+    let e2 = engine
+        .edit_studio_post_idempotent(
+            &alice,
+            &tid,
+            seq,
+            EditPostReq {
+                body: Some(format!("@{ag_addr} actually also add a unit test (v2)")),
+                expected_edit_seq: Some(1),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(e2["editSeq"].as_i64(), Some(2));
+
+    let cp1 = wc
+        .checkpoint(
+            claimed.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 60,
+                acked_steer_seq: 0,
+                session_id: String::new(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!cp1.cancel_requested, "editing while still mentioning agent must not cancel active turn");
+    assert_eq!(cp1.steers.len(), 1, "edit #2 must be delivered as mid-turn steer");
+    let steer_snap = cp1.steers[0].input_snapshot.as_ref().expect("auto-steer must carry InputSnapshot");
+    assert_eq!(steer_snap.payload.metadata["edit_seq"].as_i64(), Some(2));
+    assert!(steer_snap.payload.text.contains("actually also add a unit test (v2)"));
+
+    // Ack steer #1.
+    let cp_ack = wc
+        .checkpoint(
+            claimed.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 60,
+                acked_steer_seq: cp1.steers[0].steer_seq,
+                session_id: String::new(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(cp_ack.steers.is_empty());
+
+    // 4. Silent edit while still mentioning @coder -> appends history, zero new steers or cancels.
+    let e3 = engine
+        .edit_studio_post_idempotent(
+            &alice,
+            &tid,
+            seq,
+            EditPostReq {
+                body: Some(format!("@{ag_addr} actually also add a unit test (v3 silent)")),
+                silent: true,
+                expected_edit_seq: Some(2),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(e3["editSeq"].as_i64(), Some(3));
+    assert!(e3["wakes"].as_array().unwrap().is_empty());
+
+    let cp_silent = wc
+        .checkpoint(
+            claimed.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 60,
+                acked_steer_seq: cp1.steers[0].steer_seq,
+                session_id: String::new(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!cp_silent.cancel_requested);
+    assert!(cp_silent.steers.is_empty(), "silent edit must not enqueue steer");
+
+    // 5. Removing @coder from post #2 cancels the running turn directly without extra steer.
+    let e4 = engine
+        .edit_studio_post_idempotent(
+            &alice,
+            &tid,
+            seq,
+            EditPostReq {
+                body: Some("Never mind, wrong agent mentioned.".into()),
+                expected_edit_seq: Some(3),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(e4["editSeq"].as_i64(), Some(4));
+
+    let cp_cancel = wc
+        .checkpoint(
+            claimed.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 60,
+                acked_steer_seq: cp1.steers[0].steer_seq,
+                session_id: String::new(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(cp_cancel.cancel_requested, "removing mention must cancel running turn");
+    assert!(cp_cancel.steers.is_empty(), "removing mention must not send extra steer");
+
+    // 6. Verify original thread_posts row stayed immutable while list API surfaces latest + full history.
+    let raw_orig_body: String = sqlx::query_scalar(
+        "SELECT body FROM thread_posts WHERE site_id = 'edit-site' AND home_site = 'edit-site' AND thread_id = $1 AND seq = $2",
+    )
+    .bind(&tid)
+    .bind(seq)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert!(raw_orig_body.contains("fix the tyop in parser"), "original thread_posts row must remain immutable");
+
+    let posts = engine
+        .list_thread_posts_internal(&tref, None, 20, false)
+        .await
+        .unwrap();
+    let p_dto = posts.iter().find(|p| p.seq == seq).expect("post #2 must exist");
+    assert_eq!(p_dto.body, "Never mind, wrong agent mentioned.");
+    assert_eq!(p_dto.edit_seq, 4);
+    assert_eq!(p_dto.original_body.as_deref(), Some(raw_orig_body.as_str()));
+    assert_eq!(p_dto.edits.len(), 4);
+    assert_eq!(p_dto.edits[0].edit_seq, 1);
+    assert_eq!(p_dto.edits[2].silent, true);
+    assert_eq!(p_dto.edits[3].edit_seq, 4);
+
+    for h in handles {
+        h.abort();
+    }
+}

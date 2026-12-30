@@ -126,10 +126,24 @@ impl FederationEngine {
              )
              SELECT v.local_id, 'post' AS kind, json_object(
                 'seq', p.seq, 'author', p.author, 'createdAt', p.created_at, 'inReplyTo', p.in_reply_to,
-                'body', CASE WHEN length(p.body) > 600 THEN substr(p.body, 1, 600) || '…' ELSE p.body END,
+                'body', CASE WHEN length(COALESCE(le.body, p.body)) > 600
+                             THEN substr(COALESCE(le.body, p.body), 1, 600) || '…'
+                             ELSE COALESCE(le.body, p.body) END,
                 'fusedIntoSeq', p.fused_into_seq, 'fusedSourceSeqs', json(p.fused_source_seqs_json),
-                'attachments', json(p.attachments_json), 'mentions', json(p.mentions_json)
-             ) AS item FROM visible v CROSS JOIN thread_posts p USING(site_id, home_site, thread_id)
+                'attachments', json(COALESCE(le.attachments_json, p.attachments_json)),
+                'mentions', json(COALESCE(le.mentions_json, p.mentions_json)),
+                'editSeq', COALESCE(le.edit_seq, 0),
+                'editedAt', le.created_at
+             ) AS item FROM visible v
+             CROSS JOIN thread_posts p USING(site_id, home_site, thread_id)
+             LEFT JOIN thread_post_edits le
+               ON le.site_id = p.site_id AND le.home_site = p.home_site
+              AND le.thread_id = p.thread_id AND le.post_seq = p.seq
+              AND le.edit_seq = (
+                  SELECT MAX(e2.edit_seq) FROM thread_post_edits e2
+                  WHERE e2.site_id = p.site_id AND e2.home_site = p.home_site
+                    AND e2.thread_id = p.thread_id AND e2.post_seq = p.seq
+              )
              WHERE p.seq IN (
                 SELECT seq FROM thread_posts r WHERE r.site_id = v.site_id
                 AND r.home_site = v.home_site AND r.thread_id = v.thread_id

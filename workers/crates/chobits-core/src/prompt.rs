@@ -192,6 +192,9 @@ impl ParticipantDirectory {
         for p in &snap.thread_context {
             canonicals.push(&p.author);
         }
+        for e in &snap.post_edits {
+            canonicals.push(&e.editor);
+        }
         Self::from_addresses(canonicals)
     }
 
@@ -291,6 +294,18 @@ fn format_thread_context_section(
         } else {
             format!(" created_at=\"{}\"", xml_escape_attr(p.created_at.trim()))
         };
+        let edited_attr = if p.edit_seq > 0 {
+            let ea = p
+                .edited_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" edited_at=\"{}\"", xml_escape_attr(s)))
+                .unwrap_or_default();
+            format!(" edited=\"{}\"{ea}", p.edit_seq)
+        } else {
+            String::new()
+        };
         let supersedes_attr = if p.fused_source_seqs.is_empty() {
             String::new()
         } else {
@@ -310,7 +325,7 @@ fn format_thread_context_section(
         let body_escaped = xml_escape(p_text.trim());
         if p.fused_source_seqs.is_empty() {
             tc_lines.push(format!(
-                "<post seq=\"{}\" author=\"{}\"{site_attr}{reply_attr}{created_attr}>\n{body_escaped}\n</post>",
+                "<post seq=\"{}\" author=\"{}\"{site_attr}{reply_attr}{created_attr}{edited_attr}>\n{body_escaped}\n</post>",
                 p.seq,
                 xml_escape_attr(author),
             ));
@@ -322,11 +337,32 @@ fn format_thread_context_section(
                 .collect::<Vec<_>>()
                 .join(", ");
             tc_lines.push(format!(
-                "<post seq=\"{}\" author=\"{}\"{site_attr}{reply_attr}{created_attr}{supersedes_attr}>\n[Agreement superseding posts: {joined}]\n{body_escaped}\n</post>",
+                "<post seq=\"{}\" author=\"{}\"{site_attr}{reply_attr}{created_attr}{edited_attr}{supersedes_attr}>\n[Agreement superseding posts: {joined}]\n{body_escaped}\n</post>",
                 p.seq,
                 xml_escape_attr(author),
             ));
         }
+    }
+    for e in &snap.post_edits {
+        let editor = participants.short(&e.editor);
+        let site_attr = address_site(&e.editor)
+            .map(|site| format!(" site=\"{}\"", xml_escape_attr(site)))
+            .unwrap_or_default();
+        let edited_at_attr = if e.created_at.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" edited_at=\"{}\"", xml_escape_attr(e.created_at.trim()))
+        };
+        let e_text = rewrite_secrets_for_cli(&e.body);
+        let body_escaped = xml_escape(e_text.trim());
+        tc_lines.push(format!(
+            "<post_edit seq=\"{}\" edit=\"{}\" editor=\"{}\"{site_attr}{edited_at_attr}>\n[Post #{} was edited (version {}). Updated content:]\n{body_escaped}\n</post_edit>",
+            e.post_seq,
+            e.edit_seq,
+            xml_escape_attr(editor),
+            e.post_seq,
+            e.edit_seq,
+        ));
     }
     tc_lines.push("</thread_history>".to_owned());
     tc_lines.join("\n")
@@ -401,7 +437,8 @@ pub fn unique_attachments(snap: &InputSnapshot) -> Vec<AttachmentManifest> {
     let raw_items = snap
         .attachments
         .iter()
-        .chain(snap.thread_context.iter().flat_map(|p| p.attachments.iter()));
+        .chain(snap.thread_context.iter().flat_map(|p| p.attachments.iter()))
+        .chain(snap.post_edits.iter().flat_map(|e| e.attachments.iter()));
 
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -589,6 +626,10 @@ fn format_thread_wake_context_with_dir(
         let sender = (!snap.from.trim().is_empty())
             .then(|| participants.short(&snap.from))
             .unwrap_or("unknown");
+        let edit_suffix = meta_i64(meta, "edit_seq")
+            .filter(|&e| e > 0)
+            .map(|e| format!(" (edit #{e})"))
+            .unwrap_or_default();
         let reply_suffix = meta
             .and_then(|m| m.get("in_reply_to"))
             .filter(|v| !v.is_null())
@@ -598,7 +639,7 @@ fn format_thread_wake_context_with_dir(
             .map(|sp| format!(" (sponsored by {})", xml_escape(participants.short(sp))))
             .unwrap_or_default();
         lines.push(format!(
-            "Anchor: post #{seq} from {}{reply_suffix}{sponsor_suffix}",
+            "Anchor: post #{seq}{edit_suffix} from {}{reply_suffix}{sponsor_suffix}",
             xml_escape(sender),
         ));
     }
@@ -650,6 +691,7 @@ pub fn build_turn_prompt(_server_url: &str, claimed: &ClaimedTurn) -> String {
 
     // 2. <thread_history>
     if !snap.thread_context.is_empty()
+        || !snap.post_edits.is_empty()
         || snap.omitted_thread_context_count > 0
         || !snap.unseen_agreement_seqs.is_empty()
     {
@@ -658,25 +700,53 @@ pub fn build_turn_prompt(_server_url: &str, claimed: &ClaimedTurn) -> String {
 
     // 3. <message>
     let body_text = rewrite_secrets_for_cli(&snap.payload.text);
-    if !body_text.trim().is_empty() {
+    if !body_text.trim().is_empty() || meta_i64(meta, "edit_seq").is_some_and(|e| e > 0) {
         let sender = (!snap.from.trim().is_empty())
             .then(|| participants.short(&snap.from))
             .unwrap_or("unknown");
         let site_attr = address_site(&snap.from)
             .map(|site| format!(" site=\"{}\"", xml_escape_attr(site)))
             .unwrap_or_default();
-        let seq_attr = meta_i64(meta, "post_seq")
+        let post_seq_opt = meta_i64(meta, "post_seq");
+        let seq_attr = post_seq_opt
             .map(|s| format!(" seq=\"{s}\""))
             .unwrap_or_default();
+        let edit_seq_opt = meta_i64(meta, "edit_seq").filter(|&e| e > 0);
+        let edit_attr = edit_seq_opt
+            .map(|e| format!(" edit=\"{e}\""))
+            .unwrap_or_default();
+        let edited_at_attr = if edit_seq_opt.is_some() {
+            meta_nonempty_trimmed(meta, "edited_at")
+                .map(|s| format!(" edited_at=\"{}\"", xml_escape_attr(s)))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let reply_attr = meta
             .and_then(|m| m.get("in_reply_to"))
             .filter(|v| !v.is_null())
             .map(|v| format!(" reply_to=\"{}\"", xml_escape_attr(&format_scalar_value(v))))
             .unwrap_or_default();
-        sections.push(format!(
-            "<message{seq_attr} author=\"{}\"{site_attr}{reply_attr}>\n{}\n</message>",
-            xml_escape_attr(sender),
+        let inner = if let Some(es) = edit_seq_opt {
+            let seq_label = post_seq_opt
+                .map(|s| format!("#{s}"))
+                .unwrap_or_else(|| "this post".to_owned());
+            if body_text.trim().is_empty() {
+                format!(
+                    "[Post {seq_label} was edited (version {es}). Treat this as the updated content of post {seq_label}.]"
+                )
+            } else {
+                format!(
+                    "[Post {seq_label} was edited (version {es}). Treat this as the updated content of post {seq_label}:]\n{}",
+                    xml_escape(body_text.trim())
+                )
+            }
+        } else {
             xml_escape(body_text.trim())
+        };
+        sections.push(format!(
+            "<message{seq_attr}{edit_attr} author=\"{}\"{site_attr}{reply_attr}{edited_at_attr}>\n{inner}\n</message>",
+            xml_escape_attr(sender),
         ));
     }
 
@@ -1017,6 +1087,7 @@ mod tests {
                 ..Default::default()
             }],
             created_at: "2026-12-25T07:14:40Z".to_owned(),
+            ..Default::default()
         }];
         claimed.input_snapshot.omitted_thread_context_count = 3;
         claimed.input_snapshot.unseen_agreement_seqs = vec![4, 1];
@@ -1212,6 +1283,7 @@ mod tests {
             fused_source_seqs: vec![],
             attachments: vec![],
             created_at: "2026-12-25T07:10:00Z".to_owned(),
+            ..Default::default()
         });
 
         let prompt = build_turn_prompt("http://127.0.0.1:8787", &claimed);
@@ -1303,5 +1375,48 @@ mod tests {
                 && prompt.contains("lines=\"2-3\""),
             "expected <reviewer_comments> in fuse_draft prompt: {prompt}"
         );
+    }
+
+    #[test]
+    fn prompt_renders_post_edit_trigger_and_post_edit_context_deltas() {
+        let sha_edit = "e".repeat(64);
+        let mut claimed = sample_claimed_turn(
+            "@planner Updated instruction after typo fix.",
+            json!({
+                "thread_iid": 23,
+                "thread_title": "Edit support",
+                "post_seq": 12,
+                "edit_seq": 2,
+                "edited_at": "2026-12-30T12:00:00Z",
+                "wake_mode": "thread_wake",
+                "permission": "workspace-write"
+            }),
+            "tok-edit",
+        );
+        claimed.input_snapshot.post_edits.push(crate::types::ThreadContextPostEdit {
+            post_seq: 4,
+            edit_seq: 1,
+            editor: "bob@workstation~33333333-3333-4333-8333-333333333333".to_owned(),
+            body: "Amended requirements for post 4.".to_owned(),
+            attachments: vec![AttachmentManifest {
+                name: "amended.patch".to_owned(),
+                media_type: "text/x-diff".to_owned(),
+                size_bytes: 99,
+                sha256: sha_edit.clone(),
+                ..Default::default()
+            }],
+            created_at: "2026-12-30T11:55:00Z".to_owned(),
+        });
+
+        let prompt = build_turn_prompt("http://127.0.0.1:8787", &claimed);
+        assert!(prompt.contains("Anchor: post #12 (edit #2) from alice"), "{prompt}");
+        assert!(prompt.contains("<message seq=\"12\" edit=\"2\" author=\"alice\""), "{prompt}");
+        assert!(
+            prompt.contains("[Post #12 was edited (version 2). Treat this as the updated content of post #12:]"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("<post_edit seq=\"4\" edit=\"1\" editor=\"bob\""), "{prompt}");
+        assert!(prompt.contains("Amended requirements for post 4."), "{prompt}");
+        assert!(prompt.contains("erza blob download amended.patch"), "{prompt}");
     }
 }

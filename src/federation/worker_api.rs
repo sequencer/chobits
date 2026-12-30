@@ -9,8 +9,8 @@ use crate::federation::types::{
     Address, AgentAccessDecision, AttachmentManifest, CheckpointRequest, CheckpointResponse,
     ClaimTurnRequest, ClaimedTurn, FedError, FedResult, HarnessBinding, InputSnapshot,
     PERM_READ_ONLY, PROTOCOL_VERSION, Payload, PermissionAuthorization, RevisionEffect,
-    ThreadContextPost, ThreadOpPayload, ThreadRef, TurnOutcome, TurnSteerDirective, min_perm,
-    new_uuid_v4,
+    ThreadContextPost, ThreadContextPostEdit, ThreadOpPayload, ThreadRef, TurnOutcome,
+    TurnSteerDirective, min_perm, new_uuid_v4,
 };
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -61,15 +61,42 @@ pub(crate) fn compute_wake_input_hash(
     trigger_attachments: &[AttachmentManifest],
     request_payload_json: &str,
 ) -> FedResult<String> {
+    compute_wake_input_hash_with_edit(
+        wake_id,
+        wake_mode,
+        trigger_seq,
+        0,
+        trigger_from,
+        trigger_text,
+        trigger_attachments,
+        request_payload_json,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_wake_input_hash_with_edit(
+    wake_id: &str,
+    wake_mode: &str,
+    trigger_seq: Option<i64>,
+    trigger_edit_seq: i64,
+    trigger_from: &Address,
+    trigger_text: &str,
+    trigger_attachments: &[AttachmentManifest],
+    request_payload_json: &str,
+) -> FedResult<String> {
     let payload_part = if trigger_seq.is_none() {
         request_payload_json
     } else {
         ""
     };
+    let seq_part = if trigger_edit_seq > 0 {
+        format!("{}:e{trigger_edit_seq}", trigger_seq.unwrap_or(0))
+    } else {
+        trigger_seq.unwrap_or(0).to_string()
+    };
     Ok(sha256_hex(
         format!(
-            "{wake_id}|{wake_mode}|{}|{}|{}|{}|{payload_part}",
-            trigger_seq.unwrap_or(0),
+            "{wake_id}|{wake_mode}|{seq_part}|{}|{}|{}|{payload_part}",
             trigger_from.as_canonical(),
             trigger_text,
             to_json(&trigger_attachments)?
@@ -791,7 +818,7 @@ impl FederationEngine {
 
         let wakes = sqlx::query(
             "SELECT wake_id, target_membership_id, target_address, trigger_post_seq,
-                    min_revision, wake_mode, requester_address, hop_depth,
+                    trigger_edit_seq, min_revision, wake_mode, requester_address, hop_depth,
                     request_payload_json, authorized_input_hash, permission_auth_json,
                     session_recovery_count, expires_at
              FROM thread_wakes
@@ -812,6 +839,7 @@ impl FederationEngine {
             let target_mid: String = w.try_get("target_membership_id")?;
             let target_addr_str: String = w.try_get("target_address")?;
             let trigger_seq: Option<i64> = w.try_get("trigger_post_seq")?;
+            let trigger_edit_seq: i64 = w.try_get::<i64, _>("trigger_edit_seq").unwrap_or(0);
             let wake_mode: String = w.try_get("wake_mode")?;
             let requester_str: String = w.try_get("requester_address")?;
             let wake_hop_depth: i64 = w.try_get("hop_depth")?;
@@ -886,11 +914,12 @@ impl FederationEngine {
                 turn_id: String,
                 attempt_id: String,
                 context_cursor_after: i64,
+                snapshot_revision: i64,
                 input_snapshot: InputSnapshot,
             }
             let active_row = sqlx::query(
                 "SELECT t.id, t.home_site, t.thread_id, t.status, t.cancel_requested_at,
-                        t.context_cursor_after, t.input_snapshot, t.current_attempt_id,
+                        t.context_cursor_after, t.snapshot_revision, t.input_snapshot, t.current_attempt_id,
                         a.status AS attempt_status, a.supports_steer,
                         w.wake_mode AS active_wake_mode
                  FROM turns t
@@ -930,12 +959,13 @@ impl FederationEngine {
                 let att_id = at_att_id.unwrap();
                 let dup_steer: Option<i64> = sqlx::query_scalar(
                     "SELECT 1 FROM turn_steers
-                     WHERE attempt_id = $1 AND (wake_id = $2 OR ($3 IS NOT NULL AND post_seq = $3))
+                     WHERE attempt_id = $1 AND (wake_id = $2 OR ($3 IS NOT NULL AND post_seq = $3 AND edit_seq = $4))
                      LIMIT 1",
                 )
                 .bind(&att_id)
                 .bind(&wake_id)
                 .bind(trigger_seq)
+                .bind(trigger_edit_seq)
                 .fetch_optional(&mut *tx)
                 .await?;
                 if dup_steer.is_some() {
@@ -949,6 +979,7 @@ impl FederationEngine {
                     turn_id: ar_turn.try_get("id")?,
                     attempt_id: att_id,
                     context_cursor_after: ar_turn.try_get("context_cursor_after")?,
+                    snapshot_revision: ar_turn.try_get("snapshot_revision")?,
                     input_snapshot: at_snap,
                 })
             } else {
@@ -963,7 +994,7 @@ impl FederationEngine {
             let agent_row = sqlx::query(
                 "SELECT address, home_site, thread_id, worker_address, harness, model, reasoning_effort,
                         sandbox_mode, permission_policy_version, context_cursor_seq,
-                        context_consumed_seqs_json, archived, retired
+                        context_consumed_seqs_json, context_cursor_revision, archived, retired
                  FROM agents
                  WHERE site_id = $1 AND (address = $2 OR agent_id = $3)",
             )
@@ -1041,10 +1072,11 @@ impl FederationEngine {
                 continue;
             }
 
-            // Derive trigger strictly from committed thread_posts for ordinary wakes (Finding 7).
+            // Derive trigger strictly from committed thread_posts (or thread_post_edits when trigger_edit_seq > 0) (Finding 7).
             let mut trigger_text: String;
             let mut trigger_in_reply_to: Option<i64> = None;
             let mut trigger_attachments: Vec<AttachmentManifest> = Vec::new();
+            let mut trigger_edited_at: Option<String> = None;
             let mut trigger_from =
                 Address::from_str(&requester_str).unwrap_or_else(|_| target_addr.clone());
             let mut trigger_hop_depth = wake_hop_depth;
@@ -1094,14 +1126,42 @@ impl FederationEngine {
                     .await?;
                     continue;
                 }
-                trigger_text = pr.try_get("body")?;
                 trigger_in_reply_to = pr.try_get("in_reply_to")?;
-                trigger_hop_depth = pr.try_get("hop_depth")?;
-                trigger_attachments =
-                    serde_json::from_str(&pr.try_get::<String, _>("attachments_json")?)
-                        .unwrap_or_default();
-                if let Ok(a) = Address::from_str(&pr.try_get::<String, _>("author")?) {
-                    trigger_from = a;
+                if trigger_edit_seq > 0 {
+                    let erow = sqlx::query(
+                        "SELECT editor, body, attachments_json, created_at
+                         FROM thread_post_edits
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                           AND post_seq = $4 AND edit_seq = $5",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(tseq)
+                    .bind(trigger_edit_seq)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    let Some(er) = erow else {
+                        continue;
+                    };
+                    trigger_text = er.try_get("body")?;
+                    trigger_attachments =
+                        serde_json::from_str(&er.try_get::<String, _>("attachments_json")?)
+                            .unwrap_or_default();
+                    trigger_edited_at = Some(er.try_get("created_at")?);
+                    trigger_hop_depth = wake_hop_depth;
+                    if let Ok(a) = Address::from_str(&er.try_get::<String, _>("editor")?) {
+                        trigger_from = a;
+                    }
+                } else {
+                    trigger_text = pr.try_get("body")?;
+                    trigger_hop_depth = pr.try_get("hop_depth")?;
+                    trigger_attachments =
+                        serde_json::from_str(&pr.try_get::<String, _>("attachments_json")?)
+                            .unwrap_or_default();
+                    if let Ok(a) = Address::from_str(&pr.try_get::<String, _>("author")?) {
+                        trigger_from = a;
+                    }
                 }
             } else {
                 trigger_text = req_payload_val
@@ -1130,10 +1190,11 @@ impl FederationEngine {
                 self.config.default_worker_permission.as_deref(),
             );
             let is_ephemeral = is_ephemeral_wake_mode(&wake_mode);
-            let input_hash = compute_wake_input_hash(
+            let input_hash = compute_wake_input_hash_with_edit(
                 &wake_id,
                 &wake_mode,
                 trigger_seq,
+                trigger_edit_seq,
                 &trigger_from,
                 &trigger_text,
                 &trigger_attachments,
@@ -1361,11 +1422,11 @@ impl FederationEngine {
                         sqlx::query(
                             "INSERT INTO execution_holds (
                                 id, site_id, wake_id, home_site, thread_id, trigger_post_seq,
-                                target_membership_id, target_address, resource_address, resource_kind,
-                                policy_version, requester_address, authorized_input_hash,
-                                permission_ceiling, approvers_json, reason, payload_preview,
-                                attachments_json, status, expires_at, created_at
-                             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, 'pending', $19, $20)",
+                                trigger_edit_seq, target_membership_id, target_address,
+                                resource_address, resource_kind, policy_version, requester_address,
+                                authorized_input_hash, permission_ceiling, approvers_json, reason,
+                                payload_preview, attachments_json, status, expires_at, created_at
+                             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 'pending', $20, $21)",
                         )
                         .bind(&hold_id)
                         .bind(self.site_id())
@@ -1373,6 +1434,7 @@ impl FederationEngine {
                         .bind(&thread.home_site)
                         .bind(&thread.thread_id)
                         .bind(trigger_seq)
+                        .bind(trigger_edit_seq)
                         .bind(&target_mid)
                         .bind(target_addr.as_canonical())
                         .bind(raddr.as_canonical())
@@ -1465,19 +1527,26 @@ impl FederationEngine {
 
             // Build bounded unseen thread context (Finding 26: bounded SQL, no cursor advance at admission).
             let cursor_seq: i64 = ar.try_get("context_cursor_seq")?;
-            let effective_cursor_seq: i64 = if let Some(ref at) = active_turn_for_steer {
-                let max_steer_cursor: i64 = sqlx::query_scalar(
-                    "SELECT COALESCE(MAX(context_cursor_after), 0) FROM turn_steers WHERE attempt_id = $1",
-                )
-                .bind(&at.attempt_id)
-                .fetch_one(&mut *tx)
-                .await?;
-                cursor_seq
-                    .max(at.context_cursor_after)
-                    .max(max_steer_cursor)
-            } else {
-                cursor_seq
-            };
+            let cursor_rev: i64 = ar.try_get("context_cursor_revision")?;
+            let (effective_cursor_seq, effective_cursor_rev): (i64, i64) =
+                if let Some(ref at) = active_turn_for_steer {
+                    let steer_max = sqlx::query(
+                        "SELECT COALESCE(MAX(context_cursor_after), 0) AS max_seq,
+                                COALESCE(MAX(snapshot_revision), 0) AS max_rev
+                         FROM turn_steers WHERE attempt_id = $1",
+                    )
+                    .bind(&at.attempt_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    let max_steer_cursor: i64 = steer_max.try_get("max_seq")?;
+                    let max_steer_rev: i64 = steer_max.try_get("max_rev")?;
+                    (
+                        cursor_seq.max(at.context_cursor_after).max(max_steer_cursor),
+                        cursor_rev.max(at.snapshot_revision).max(max_steer_rev),
+                    )
+                } else {
+                    (cursor_seq, cursor_rev)
+                };
             let consumed_set: BTreeSet<i64> = serde_json::from_str::<Vec<i64>>(
                 &ar.try_get::<String, _>("context_consumed_seqs_json")?,
             )
@@ -1486,6 +1555,7 @@ impl FederationEngine {
             .collect();
 
             let mut thread_context: Vec<ThreadContextPost> = Vec::new();
+            let mut post_edits: Vec<ThreadContextPostEdit> = Vec::new();
             let mut omitted_count: u64 = 0;
             let mut unseen_agreement_seqs: Vec<u64> = Vec::new();
             let mut cursor_after = effective_cursor_seq;
@@ -1506,13 +1576,25 @@ impl FederationEngine {
                 .await?;
 
                 let prows = sqlx::query(
-                    "SELECT seq, author, in_reply_to, body, attachments_json,
-                            fused_source_seqs_json, is_agreement, created_at
-                     FROM thread_posts
-                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-                       AND seq > $4 AND fused_into_seq IS NULL
-                       AND seq != COALESCE($5, -1)
-                     ORDER BY seq DESC
+                    "SELECT p.seq, p.author, p.in_reply_to,
+                            COALESCE(le.body, p.body) AS body,
+                            COALESCE(le.attachments_json, p.attachments_json) AS attachments_json,
+                            p.fused_source_seqs_json, p.is_agreement, p.created_at,
+                            COALESCE(le.edit_seq, 0) AS edit_seq,
+                            le.created_at AS edited_at
+                     FROM thread_posts p
+                     LEFT JOIN thread_post_edits le
+                       ON le.site_id = p.site_id AND le.home_site = p.home_site
+                      AND le.thread_id = p.thread_id AND le.post_seq = p.seq
+                      AND le.edit_seq = (
+                          SELECT MAX(e2.edit_seq) FROM thread_post_edits e2
+                          WHERE e2.site_id = p.site_id AND e2.home_site = p.home_site
+                            AND e2.thread_id = p.thread_id AND e2.post_seq = p.seq
+                      )
+                     WHERE p.site_id = $1 AND p.home_site = $2 AND p.thread_id = $3
+                       AND p.seq > $4 AND p.fused_into_seq IS NULL
+                       AND p.seq != COALESCE($5, -1)
+                     ORDER BY p.seq DESC
                      LIMIT 51",
                 )
                 .bind(self.site_id())
@@ -1557,6 +1639,11 @@ impl FederationEngine {
                         DateTime::parse_from_rfc3339(&pr.try_get::<String, _>("created_at")?)
                             .map(|d| d.with_timezone(&Utc))
                             .unwrap_or_else(|_| Utc::now());
+                    let edit_seq = pr.try_get::<i64, _>("edit_seq")?.max(0) as u64;
+                    let edited_at = pr
+                        .try_get::<Option<String>, _>("edited_at")?
+                        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                        .map(|d| d.with_timezone(&Utc));
                     kept.push(ThreadContextPost {
                         seq: seq as u64,
                         author,
@@ -1565,6 +1652,8 @@ impl FederationEngine {
                         fused_source_seqs: fused_sources,
                         attachments: atts,
                         created_at,
+                        edit_seq,
+                        edited_at,
                     });
                 }
                 let consumed_unseen = if consumed_set.is_empty() {
@@ -1600,6 +1689,65 @@ impl FederationEngine {
                 kept.reverse();
                 unseen_agreement_seqs.reverse();
                 thread_context = kept;
+
+                // Surface unseen append-only edits to posts this agent already consumed in earlier turns.
+                if effective_cursor_seq > 0 && effective_cursor_rev > 0 {
+                    let erows = sqlx::query(
+                        "SELECT e.post_seq, e.edit_seq, e.editor, e.body, e.attachments_json, e.created_at
+                         FROM thread_post_edits e
+                         JOIN thread_posts p
+                           ON p.site_id = e.site_id AND p.home_site = e.home_site
+                          AND p.thread_id = e.thread_id AND p.seq = e.post_seq
+                         WHERE e.site_id = $1 AND e.home_site = $2 AND e.thread_id = $3
+                           AND p.fused_into_seq IS NULL
+                           AND e.post_seq <= $4
+                           AND e.revision > $5
+                           AND e.edit_seq = (
+                               SELECT MAX(e2.edit_seq) FROM thread_post_edits e2
+                               WHERE e2.site_id = e.site_id AND e2.home_site = e.home_site
+                                 AND e2.thread_id = e.thread_id AND e2.post_seq = e.post_seq
+                           )
+                         ORDER BY e.revision ASC, e.post_seq ASC
+                         LIMIT 50",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(effective_cursor_seq)
+                    .bind(effective_cursor_rev)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    for er in erows {
+                        let pseq: i64 = er.try_get("post_seq")?;
+                        let eseq: i64 = er.try_get("edit_seq")?;
+                        if trigger_seq == Some(pseq) && trigger_edit_seq == eseq {
+                            continue;
+                        }
+                        let body: String = er.try_get("body")?;
+                        if total_bytes + body.len() > MAX_THREAD_CONTEXT_BYTES {
+                            break;
+                        }
+                        total_bytes += body.len();
+                        let editor = Address::from_str(&er.try_get::<String, _>("editor")?)
+                            .unwrap_or_else(|_| target_addr.clone());
+                        let atts: Vec<AttachmentManifest> =
+                            serde_json::from_str(&er.try_get::<String, _>("attachments_json")?)
+                                .unwrap_or_default();
+                        let created_at =
+                            DateTime::parse_from_rfc3339(&er.try_get::<String, _>("created_at")?)
+                                .map(|d| d.with_timezone(&Utc))
+                                .unwrap_or_else(|_| Utc::now());
+                        post_edits.push(ThreadContextPostEdit {
+                            post_seq: pseq as u64,
+                            edit_seq: eseq as u64,
+                            editor,
+                            body,
+                            attachments: atts,
+                            created_at,
+                        });
+                    }
+                }
+
                 if let Some(tseq) = trigger_seq {
                     cursor_after = cursor_after.max(tseq);
                 }
@@ -1614,10 +1762,23 @@ impl FederationEngine {
                     parts.push(format!("Current summary:\n{cur_sum}"));
                 }
                 let prows = sqlx::query(
-                    "SELECT seq, author, in_reply_to, body, attachments_json, fused_source_seqs_json, created_at
-                     FROM thread_posts
-                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND fused_into_seq IS NULL
-                     ORDER BY seq DESC LIMIT 50",
+                    "SELECT p.seq, p.author, p.in_reply_to,
+                            COALESCE(le.body, p.body) AS body,
+                            COALESCE(le.attachments_json, p.attachments_json) AS attachments_json,
+                            p.fused_source_seqs_json, p.created_at,
+                            COALESCE(le.edit_seq, 0) AS edit_seq,
+                            le.created_at AS edited_at
+                     FROM thread_posts p
+                     LEFT JOIN thread_post_edits le
+                       ON le.site_id = p.site_id AND le.home_site = p.home_site
+                      AND le.thread_id = p.thread_id AND le.post_seq = p.seq
+                      AND le.edit_seq = (
+                          SELECT MAX(e2.edit_seq) FROM thread_post_edits e2
+                          WHERE e2.site_id = p.site_id AND e2.home_site = p.home_site
+                            AND e2.thread_id = p.thread_id AND e2.post_seq = p.seq
+                      )
+                     WHERE p.site_id = $1 AND p.home_site = $2 AND p.thread_id = $3 AND p.fused_into_seq IS NULL
+                     ORDER BY p.seq DESC LIMIT 50",
                 )
                 .bind(self.site_id())
                 .bind(&thread.home_site)
@@ -1645,6 +1806,11 @@ impl FederationEngine {
                         DateTime::parse_from_rfc3339(&pr.try_get::<String, _>("created_at")?)
                             .map(|d| d.with_timezone(&Utc))
                             .unwrap_or_else(|_| Utc::now());
+                    let edit_seq = pr.try_get::<i64, _>("edit_seq")?.max(0) as u64;
+                    let edited_at = pr
+                        .try_get::<Option<String>, _>("edited_at")?
+                        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                        .map(|d| d.with_timezone(&Utc));
                     thread_context.push(ThreadContextPost {
                         seq: seq as u64,
                         author,
@@ -1653,6 +1819,8 @@ impl FederationEngine {
                         fused_source_seqs: fused_sources,
                         attachments: atts,
                         created_at,
+                        edit_seq,
+                        edited_at,
                     });
                 }
                 if trigger_text.trim().is_empty() {
@@ -1670,9 +1838,22 @@ impl FederationEngine {
                 let mut total_bytes = 0usize;
                 for s in source_seqs {
                     if let Some(pr) = sqlx::query(
-                        "SELECT seq, author, in_reply_to, body, attachments_json, fused_source_seqs_json, created_at
-                         FROM thread_posts
-                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND seq = $4",
+                        "SELECT p.seq, p.author, p.in_reply_to,
+                                COALESCE(le.body, p.body) AS body,
+                                COALESCE(le.attachments_json, p.attachments_json) AS attachments_json,
+                                p.fused_source_seqs_json, p.created_at,
+                                COALESCE(le.edit_seq, 0) AS edit_seq,
+                                le.created_at AS edited_at
+                         FROM thread_posts p
+                         LEFT JOIN thread_post_edits le
+                           ON le.site_id = p.site_id AND le.home_site = p.home_site
+                          AND le.thread_id = p.thread_id AND le.post_seq = p.seq
+                          AND le.edit_seq = (
+                              SELECT MAX(e2.edit_seq) FROM thread_post_edits e2
+                              WHERE e2.site_id = p.site_id AND e2.home_site = p.home_site
+                                AND e2.thread_id = p.thread_id AND e2.post_seq = p.seq
+                          )
+                         WHERE p.site_id = $1 AND p.home_site = $2 AND p.thread_id = $3 AND p.seq = $4",
                     )
                     .bind(self.site_id())
                     .bind(&thread.home_site)
@@ -1699,6 +1880,11 @@ impl FederationEngine {
                             DateTime::parse_from_rfc3339(&pr.try_get::<String, _>("created_at")?)
                                 .map(|d| d.with_timezone(&Utc))
                                 .unwrap_or_else(|_| Utc::now());
+                        let edit_seq = pr.try_get::<i64, _>("edit_seq")?.max(0) as u64;
+                        let edited_at = pr
+                            .try_get::<Option<String>, _>("edited_at")?
+                            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                            .map(|d| d.with_timezone(&Utc));
                         thread_context.push(ThreadContextPost {
                             seq: s as u64,
                             author,
@@ -1707,6 +1893,8 @@ impl FederationEngine {
                             fused_source_seqs: fused_sources,
                             attachments: atts,
                             created_at,
+                            edit_seq,
+                            edited_at,
                         });
                     }
                 }
@@ -1716,6 +1904,12 @@ impl FederationEngine {
             meta.insert("thread_iid".into(), json!(thread_iid));
             meta.insert("thread_title".into(), json!(thread_title));
             meta.insert("post_seq".into(), json!(trigger_seq));
+            if trigger_edit_seq > 0 {
+                meta.insert("edit_seq".into(), json!(trigger_edit_seq));
+                if let Some(ref eat) = trigger_edited_at {
+                    meta.insert("edited_at".into(), json!(eat));
+                }
+            }
             meta.insert("in_reply_to".into(), json!(trigger_in_reply_to));
             meta.insert("wake_mode".into(), json!(wake_mode));
             meta.insert("hop_depth".into(), json!(trigger_hop_depth));
@@ -1785,6 +1979,7 @@ impl FederationEngine {
                 },
                 attachments: trigger_attachments,
                 thread_context,
+                post_edits,
                 omitted_thread_context_count: omitted_count,
                 unseen_agreement_seqs,
                 permission_auth: perm_auth,
@@ -1805,10 +2000,10 @@ impl FederationEngine {
                 let snap_json = to_json(&snapshot)?;
                 sqlx::query(
                     "INSERT INTO turn_steers (
-                        id, site_id, turn_id, attempt_id, steer_seq, post_seq,
+                        id, site_id, turn_id, attempt_id, steer_seq, post_seq, edit_seq,
                         instruction, requested_by, wake_id, input_snapshot_json,
                         context_cursor_after, snapshot_revision, hop_depth, created_at
-                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
                 )
                 .bind(steer_id.hyphenated().to_string())
                 .bind(self.site_id())
@@ -1816,6 +2011,7 @@ impl FederationEngine {
                 .bind(&at.attempt_id)
                 .bind(steer_seq)
                 .bind(tseq)
+                .bind(trigger_edit_seq)
                 .bind(&instr)
                 .bind(&req_by)
                 .bind(&wake_id)
@@ -4480,10 +4676,16 @@ impl FederationEngine {
             ));
         }
 
-        // Load exact text from committed post in the same thread (`server-spec.md` §6.3).
+        // Load exact text from committed post (or latest edit) in the same thread (`server-spec.md` §6.3).
         let post_body: String = sqlx::query_scalar(
-            "SELECT body FROM thread_posts
-             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND seq = $4",
+            "SELECT COALESCE(
+                 (SELECT e.body FROM thread_post_edits e
+                  WHERE e.site_id = p.site_id AND e.home_site = p.home_site
+                    AND e.thread_id = p.thread_id AND e.post_seq = p.seq
+                  ORDER BY e.edit_seq DESC LIMIT 1),
+                 p.body
+             ) FROM thread_posts p
+             WHERE p.site_id = $1 AND p.home_site = $2 AND p.thread_id = $3 AND p.seq = $4",
         )
         .bind(self.site_id())
         .bind(&home_site)

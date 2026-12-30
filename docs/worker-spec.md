@@ -714,11 +714,18 @@ that post content cannot change the prompt structure.
    must resolve uniquely. Include the [file guidance](#reporting-an-edit)
    for both new and resumed sessions.
 2. `<thread_history>` renders the supplied posts in order, with parent links,
-   authors, timestamps, and omitted count. Show each agreement as superseding
+   authors, timestamps, and omitted count. Unseen posts carry their latest
+   edited content (`edited="k"` when edited). For resumed agents, edits
+   committed after `context_cursor_revision` to already-consumed posts are
+   appended as `<post_edit seq="N" edit="k">` entries from
+   `InputSnapshot.post_edits`. Show each agreement as superseding
    its listed sources. For any unseen agreement omitted by the cap, include
    its number and the command to inspect it. Warn a resumed agent to consult
    these updates before relying on remembered conclusions.
-3. `<message>` renders the trigger once, separately from history. A Fuse draft
+3. `<message>` renders the trigger once, separately from history. When
+   triggered by a post edit (`metadata.edit_seq > 0`, whether as a mid-turn
+   steer or a fresh turn), `<message seq="N" edit="k">` notes the edit version
+   and presents the updated body and attachments. A Fuse draft
    uses the selected source and review comments as its input. Preserve
    `payload.model` and `metadata.reasoning_effort` as execution hints.
 4. `<attachments>` lists available names, digests, sizes, and media types.
@@ -770,7 +777,7 @@ when reusing a warm child. A stale caller cannot use a later attempt's authority
 | Command | Contract |
 |---|---|
 | `thread log [--before N] [--limit N] [--include-folded]` | Read the compact timeline and summary. Page older history, up to 50 posts per page. |
-| `thread show N [--chain] [--replies] [--include-folded]` | Read a post and optionally inspect its ancestry, replies, or folded evidence. |
+| `thread show N [--chain] [--replies] [--include-folded] [--history]` | Read a post (latest edited content) and optionally inspect its ancestry, replies, folded evidence, or append-only edit history. |
 | `thread status [--json]` | Read active and recent runs and agent reservations in this thread (non-blocking snapshot). |
 | `thread reply --to N [--attach REF] TEXT` | Submit an explicit reply to a post in this thread. Repeat `--attach` for multiple artifacts. |
 | `agent harnesses [--site SITE] [--json]` | List requestable worker resources and their model-specific options. |

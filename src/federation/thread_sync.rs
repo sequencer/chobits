@@ -925,6 +925,39 @@ impl FederationEngine {
             );
         }
 
+        let mut post_edits = Map::new();
+        let erows = sqlx::query(
+            "SELECT post_seq, edit_seq, revision, editor, body, mentions_json,
+                    attachments_json, silent, skipped_targets_json, created_at
+             FROM thread_post_edits
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+             ORDER BY post_seq ASC, edit_seq ASC",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for r in erows {
+            let post_seq: i64 = r.try_get("post_seq")?;
+            let edit_seq: i64 = r.try_get("edit_seq")?;
+            post_edits.insert(
+                format!("{post_seq}:{edit_seq}"),
+                json!({
+                    "post_seq": post_seq,
+                    "edit_seq": edit_seq,
+                    "revision": r.try_get::<i64, _>("revision")?,
+                    "editor": r.try_get::<String, _>("editor")?,
+                    "body": r.try_get::<String, _>("body")?,
+                    "mentions": parse_json(&r.try_get::<String, _>("mentions_json")?)?,
+                    "attachments": parse_json(&r.try_get::<String, _>("attachments_json")?)?,
+                    "silent": r.try_get::<bool, _>("silent")?,
+                    "skipped_targets": parse_json(&r.try_get::<String, _>("skipped_targets_json")?)?,
+                    "created_at": r.try_get::<String, _>("created_at")?,
+                }),
+            );
+        }
+
         let mut runs = Map::new();
         let rrows = sqlx::query(
             "SELECT run_id, wake_id, membership_id, kind, agent, executing_site,
@@ -1047,6 +1080,7 @@ impl FederationEngine {
                 "thread": thread_obj,
                 "memberships": memberships,
                 "posts": posts,
+                "post_edits": post_edits,
                 "runs": runs,
                 "reservations": reservations,
                 "events": events,
@@ -1306,6 +1340,116 @@ impl FederationEngine {
                     }
                 }
             }
+            "post_edits" => {
+                if effect.value.is_null() {
+                    return Err(FedError::BadRequest(
+                        "Cannot delete a committed post edit".into(),
+                    ));
+                }
+                let v = &effect.value;
+                let (key_post_seq, key_edit_seq) = effect
+                    .key
+                    .split_once(':')
+                    .and_then(|(a, b)| Some((a.parse::<i64>().ok()?, b.parse::<i64>().ok()?)))
+                    .unzip();
+                let post_seq = v
+                    .get("post_seq")
+                    .and_then(Value::as_i64)
+                    .or(key_post_seq)
+                    .ok_or_else(|| FedError::BadRequest("post_edits effect missing post_seq".into()))?;
+                let edit_seq = v
+                    .get("edit_seq")
+                    .and_then(Value::as_i64)
+                    .or(key_edit_seq)
+                    .ok_or_else(|| FedError::BadRequest("post_edits effect missing edit_seq".into()))?;
+                if edit_seq <= 0 {
+                    return Err(FedError::BadRequest("post_edits edit_seq must be positive".into()));
+                }
+                let editor = v.get("editor").and_then(Value::as_str).unwrap_or("");
+                let body = v.get("body").and_then(Value::as_str).unwrap_or("");
+                let atts_val = v.get("attachments").cloned().unwrap_or_else(|| json!([]));
+                let atts_json = to_json(&atts_val)?;
+
+                let existing = sqlx::query(
+                    "SELECT editor, body, attachments_json FROM thread_post_edits
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                       AND post_seq = $4 AND edit_seq = $5",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(post_seq)
+                .bind(edit_seq)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(ex) = existing {
+                    let old_editor: String = ex.try_get("editor")?;
+                    let old_body: String = ex.try_get("body")?;
+                    let old_atts: String = ex.try_get("attachments_json")?;
+                    if old_editor != editor || old_body != body || old_atts != atts_json {
+                        return Err(FedError::conflict(
+                            "Cannot overwrite committed post edit record",
+                        ));
+                    }
+                    return Ok(());
+                }
+
+                let now = now_iso();
+                let edit_rev = v
+                    .get("revision")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(revision as i64);
+                sqlx::query(
+                    "INSERT INTO thread_post_edits (
+                        site_id, home_site, thread_id, post_seq, edit_seq, revision,
+                        editor, body, mentions_json, attachments_json, silent,
+                        skipped_targets_json, created_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(post_seq)
+                .bind(edit_seq)
+                .bind(edit_rev)
+                .bind(editor)
+                .bind(body)
+                .bind(
+                    v.get("mentions")
+                        .map(to_json)
+                        .transpose()?
+                        .unwrap_or_else(|| "[]".into()),
+                )
+                .bind(&atts_json)
+                .bind(v.get("silent").and_then(Value::as_bool).unwrap_or(false))
+                .bind(
+                    v.get("skipped_targets")
+                        .map(to_json)
+                        .transpose()?
+                        .unwrap_or_else(|| "[]".into()),
+                )
+                .bind(v.get("created_at").and_then(Value::as_str).unwrap_or(&now))
+                .execute(&mut *tx)
+                .await?;
+
+                if let Some(arr) = atts_val.as_array() {
+                    for att in arr {
+                        if let Some(sha) = att.get("sha256").and_then(Value::as_str) {
+                            sqlx::query(
+                                "INSERT OR IGNORE INTO blob_post_refs (site_id, home_site, thread_id, post_seq, sha256)
+                                 VALUES ($1, $2, $3, $4, $5)",
+                            )
+                            .bind(self.site_id())
+                            .bind(&thread.home_site)
+                            .bind(&thread.thread_id)
+                            .bind(post_seq)
+                            .bind(sha.to_ascii_lowercase())
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                    }
+                }
+            }
             "runs" => {
                 if effect.value.is_null() {
                     return Ok(());
@@ -1467,7 +1611,7 @@ impl FederationEngine {
             .and_then(Value::as_object)
             .ok_or_else(|| FedError::BadRequest("Snapshot missing collections".into()))?;
 
-        for tbl in ["thread_memberships", "thread_posts", "thread_runs", "thread_agent_reservations", "thread_events"] {
+        for tbl in ["thread_memberships", "thread_post_edits", "thread_posts", "thread_runs", "thread_agent_reservations", "thread_events"] {
             sqlx::query(&format!(
                 "DELETE FROM {tbl} WHERE site_id = $1 AND home_site = $2 AND thread_id = $3"
             ))
@@ -1478,7 +1622,7 @@ impl FederationEngine {
             .await?;
         }
 
-        for coll in ["thread", "memberships", "posts", "runs", "reservations", "events"] {
+        for coll in ["thread", "memberships", "posts", "post_edits", "runs", "reservations", "events"] {
             if let Some(map) = collections.get(coll).and_then(Value::as_object) {
                 for (k, v) in map {
                     self.apply_effect_tx(
@@ -2636,6 +2780,12 @@ impl FederationEngine {
             .and_then(Value::as_str)
             .unwrap_or("thread_wake");
         let trigger_post_seq = op.body.get("trigger_post_seq").and_then(Value::as_i64);
+        let trigger_edit_seq = op
+            .body
+            .get("trigger_edit_seq")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
         if wake_mode == "thread_wake" && trigger_post_seq.is_none() {
             return Err(FedError::BadRequest(
                 "Ordinary thread_wake requires trigger_post_seq".into(),
@@ -2699,13 +2849,93 @@ impl FederationEngine {
             return Ok(receipt);
         }
 
+        // Option A for remote executing sites: when a newer edit wake arrives for the same
+        // (post_seq, target_membership_id), supersede any older unstarted (held/waiting/queued)
+        // wakes while leaving claimed/running turns alive so the new wake auto-steers into them.
+        if wake_mode == "thread_wake"
+            && trigger_edit_seq > 0
+            && let Some(tseq) = trigger_post_seq
+        {
+            let older_wakes = sqlx::query(
+                "SELECT wake_id, status, admitted_turn_id FROM thread_wakes
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                   AND trigger_post_seq = $4 AND trigger_edit_seq < $5
+                   AND target_membership_id = $6 AND wake_mode = 'thread_wake'
+                   AND status IN ('held', 'waiting', 'admitted')",
+            )
+            .bind(self.site_id())
+            .bind(&op.thread.home_site)
+            .bind(&op.thread.thread_id)
+            .bind(tseq)
+            .bind(trigger_edit_seq)
+            .bind(target_membership_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            for ow in older_wakes {
+                let ow_id: String = ow.try_get("wake_id")?;
+                let ow_status: String = ow.try_get("status")?;
+                let ow_turn: Option<String> = ow.try_get("admitted_turn_id")?;
+                let is_unstarted = if ow_status == "held" || ow_status == "waiting" {
+                    true
+                } else if let Some(ref tid) = ow_turn {
+                    let tst: Option<String> = sqlx::query_scalar(
+                        "SELECT status FROM turns WHERE site_id = $1 AND id = $2",
+                    )
+                    .bind(self.site_id())
+                    .bind(tid)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    matches!(tst.as_deref(), Some("queued"))
+                } else {
+                    false
+                };
+                if is_unstarted {
+                    if let Some(ref tid) = ow_turn {
+                        sqlx::query(
+                            "UPDATE turns
+                             SET status = 'cancelled', cancel_requested_at = COALESCE(cancel_requested_at, $2),
+                                 cancel_reason = 'Superseded by post edit', current_attempt_id = NULL,
+                                 finished_at = $2, updated_at = $2
+                             WHERE id = $1 AND status = 'queued'",
+                        )
+                        .bind(tid)
+                        .bind(now_ms)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    sqlx::query(
+                        "UPDATE thread_wakes SET status = 'cancelled', final_summary = 'Superseded by post edit', updated_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&op.thread.home_site)
+                    .bind(&op.thread.thread_id)
+                    .bind(&ow_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE execution_holds SET status = 'invalidated', decided_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4 AND status = 'pending'",
+                    )
+                    .bind(self.site_id())
+                    .bind(&op.thread.home_site)
+                    .bind(&op.thread.thread_id)
+                    .bind(&ow_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+        }
+
         let inserted = sqlx::query(
             "INSERT OR IGNORE INTO thread_wakes (
                 wake_id, site_id, home_site, thread_id, target_membership_id, target_address,
-                executing_site, trigger_post_seq, min_revision, wake_mode, requester_address,
-                hop_depth, request_payload_json, authorized_input_hash, permission_auth_json,
-                status, expires_at, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, '{}', 'waiting', $15, $16, $16)",
+                executing_site, trigger_post_seq, trigger_edit_seq, min_revision, wake_mode,
+                requester_address, hop_depth, request_payload_json, authorized_input_hash,
+                permission_auth_json, status, expires_at, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, '{}', 'waiting', $16, $17, $17)",
         )
         .bind(wake_id.to_string())
         .bind(self.site_id())
@@ -2715,6 +2945,7 @@ impl FederationEngine {
         .bind(target_addr.as_canonical())
         .bind(self.site_id())
         .bind(trigger_post_seq)
+        .bind(trigger_edit_seq)
         .bind(min_revision as i64)
         .bind(wake_mode)
         .bind(requester_address)
@@ -2859,8 +3090,14 @@ impl FederationEngine {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let post_body: String = sqlx::query_scalar(
-                    "SELECT body FROM thread_posts
-                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND seq = $4",
+                    "SELECT COALESCE(
+                         (SELECT e.body FROM thread_post_edits e
+                          WHERE e.site_id = p.site_id AND e.home_site = p.home_site
+                            AND e.thread_id = p.thread_id AND e.post_seq = p.seq
+                          ORDER BY e.edit_seq DESC LIMIT 1),
+                         p.body
+                     ) FROM thread_posts p
+                     WHERE p.site_id = $1 AND p.home_site = $2 AND p.thread_id = $3 AND p.seq = $4",
                 )
                 .bind(self.site_id())
                 .bind(&op.thread.home_site)
@@ -4103,7 +4340,7 @@ impl FederationEngine {
                 }
             };
 
-            if op.kind == "post" {
+            if op.kind == "post" || op.kind == "edit_post" {
                 if !role.can_talk() {
                     drop(conn);
                     if was_pending {
@@ -4142,7 +4379,8 @@ impl FederationEngine {
 
         // 2. Fetch/verify missing attachments NOT yet published in this thread outside the write lock (Finding 10, 21).
         let mut attachments: Vec<AttachmentManifest> = Vec::new();
-        if op.kind == "post" {
+        let has_edit_attachments = op.kind == "edit_post" && op.body.get("attachments").is_some();
+        if op.kind == "post" || op.kind == "edit_post" {
             let text = op.body.get("text").and_then(Value::as_str).unwrap_or("");
             Self::reject_raw_secret_uris(text)?;
             attachments = op
@@ -4536,6 +4774,112 @@ impl FederationEngine {
                 .execute(&mut *tx)
                 .await?;
                 (Some(rev), json!({ "seq": seq, "revision": rev, "wakes": wakes }))
+            }
+            "edit_post" => {
+                if !actor_is_human || !role.can_talk() {
+                    if is_settling_pending {
+                        let receipt = self
+                            .settle_pending_peer_op_rejected_tx(
+                                &mut *tx,
+                                &op.origin_site,
+                                op.operation_id,
+                                req_hash,
+                                "Human talk/admin role required to edit post",
+                            )
+                            .await?;
+                        tx.commit().await?;
+                        return Ok(receipt);
+                    }
+                    return Err(FedError::Forbidden(
+                        "Human talk/admin role required to edit post".into(),
+                    ));
+                }
+                let seq = op
+                    .body
+                    .get("seq")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| FedError::BadRequest("edit_post requires seq".into()))?;
+                let text = op
+                    .body
+                    .get("text")
+                    .or_else(|| op.body.get("body"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| FedError::BadRequest("edit_post requires text".into()))?;
+                let silent = op
+                    .body
+                    .get("silent")
+                    .map(|v| {
+                        v.as_bool()
+                            .ok_or_else(|| FedError::BadRequest("silent must be a boolean".into()))
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
+                let skipped_targets: Vec<String> = op
+                    .body
+                    .get("skipped_targets")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()
+                    .map_err(|_| {
+                        FedError::BadRequest(
+                            "skipped_targets must be an array of account addresses".into(),
+                        )
+                    })?
+                    .unwrap_or_default();
+                let expected_edit_seq = op.body.get("expected_edit_seq").and_then(Value::as_i64);
+                let atts_override = if has_edit_attachments {
+                    Some(attachments.as_slice())
+                } else {
+                    None
+                };
+                match self
+                    .commit_home_post_edit_tx(
+                        &mut *tx,
+                        &op.thread,
+                        actor,
+                        seq,
+                        text,
+                        atts_override,
+                        silent,
+                        &skipped_targets,
+                        expected_edit_seq,
+                    )
+                    .await
+                {
+                    Ok((edit_dto, rev, wakes, cancelled_wakes)) => {
+                        sqlx::query(
+                            "DELETE FROM blob_pending_holds WHERE site_id = $1 AND operation_id = $2",
+                        )
+                        .bind(self.site_id())
+                        .bind(op.operation_id.hyphenated().to_string())
+                        .execute(&mut *tx)
+                        .await?;
+                        (
+                            Some(rev),
+                            json!({
+                                "seq": seq,
+                                "editSeq": edit_dto.edit_seq,
+                                "revision": rev,
+                                "edit": edit_dto,
+                                "wakes": wakes,
+                                "cancelledWakes": cancelled_wakes,
+                            }),
+                        )
+                    }
+                    Err(err) if is_settling_pending => {
+                        let receipt = self
+                            .settle_pending_peer_op_rejected_tx(
+                                &mut *tx,
+                                &op.origin_site,
+                                op.operation_id,
+                                req_hash,
+                                &err.to_string(),
+                            )
+                            .await?;
+                        tx.commit().await?;
+                        return Ok(receipt);
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             "thread_status" => {
                 if !role.can_admin() {
@@ -5266,20 +5610,29 @@ impl FederationEngine {
             .unwrap_or_else(|| op.thread.thread_id.clone());
             let evt_name = match op.kind.as_str() {
                 "post" | "fuse_commit" => "post_created",
+                "edit_post" => "post_edited",
                 _ => "thread_updated",
             };
             let seq_opt = receipt.payload.result.get("seq").and_then(Value::as_i64);
+            let edit_seq_opt = receipt.payload.result.get("editSeq").and_then(Value::as_i64);
+            let mut evt_payload = json!({
+                "homeSite": op.thread.home_site,
+                "threadId": op.thread.thread_id,
+                "localThreadId": local_tid,
+                "seq": seq_opt,
+                "revision": revision,
+            });
+            if let Some(es) = edit_seq_opt {
+                evt_payload["editSeq"] = json!(es);
+            }
+            if let Some(edit_val) = receipt.payload.result.get("edit") {
+                evt_payload["edit"] = edit_val.clone();
+            }
             self.publish_studio_event_with_audience(
                 evt_name,
                 Some(&local_tid),
                 None,
-                &json!({
-                    "homeSite": op.thread.home_site,
-                    "threadId": op.thread.thread_id,
-                    "localThreadId": local_tid,
-                    "seq": seq_opt,
-                    "revision": revision,
-                }),
+                &evt_payload,
                 crate::federation::EventAudience::Thread(op.thread.clone()),
             );
         }

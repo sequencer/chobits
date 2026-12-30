@@ -1237,6 +1237,23 @@ fn format_post_xml(p: &Value, fallback_seq: u64, participants: &ParticipantDirec
         .filter(|s| !s.is_empty())
         .map(|s| format!(" created_at=\"{}\"", xml_escape_attr(s)))
         .unwrap_or_default();
+    let edit_seq = p
+        .get("edit_seq")
+        .or_else(|| p.get("editSeq"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let edit_attr = if edit_seq > 0 {
+        let eat = p
+            .get("edited_at")
+            .or_else(|| p.get("editedAt"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" edited_at=\"{}\"", xml_escape_attr(s)))
+            .unwrap_or_default();
+        format!(" edit_seq=\"{edit_seq}\"{eat}")
+    } else {
+        String::new()
+    };
     let is_agreement = p
         .get("is_agreement")
         .or_else(|| p.get("isAgreement"))
@@ -1337,9 +1354,60 @@ fn format_post_xml(p: &Value, fallback_seq: u64, participants: &ParticipantDirec
         .map(|site| format!(" site=\"{}\"", xml_escape_attr(site)))
         .unwrap_or_default();
     format!(
-        "<post seq=\"{pseq}\" author=\"{}\"{site_attr}{reply_attr}{created_attr}{agreement_attr}{reviewer_attr}{fused_into_attr}{fused_sources_attr}>\n{inner}\n</post>",
+        "<post seq=\"{pseq}\" author=\"{}\"{site_attr}{reply_attr}{created_attr}{edit_attr}{agreement_attr}{reviewer_attr}{fused_into_attr}{fused_sources_attr}>\n{inner}\n</post>",
         xml_escape_attr(participants.short(author)),
     )
+}
+
+fn format_post_edit_history_xml(
+    p: &Value,
+    participants: &ParticipantDirectory,
+) -> Option<String> {
+    let edits = p.get("edits").and_then(Value::as_array)?;
+    if edits.is_empty() {
+        return None;
+    }
+    let pseq = p.get("seq").and_then(Value::as_u64).unwrap_or(0);
+    let author = p.get("author").and_then(Value::as_str).unwrap_or("unknown");
+    let created_at = p
+        .get("created_at")
+        .or_else(|| p.get("createdAt"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let orig_body = p
+        .get("original_body")
+        .or_else(|| p.get("originalBody"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut lines = vec![format!("<edit_history post_seq=\"{pseq}\">")];
+    lines.push(format!(
+        "<version edit_seq=\"0\" author=\"{}\" created_at=\"{}\">\n{}\n</version>",
+        xml_escape_attr(participants.short(author)),
+        xml_escape_attr(created_at),
+        xml_escape(orig_body.trim()),
+    ));
+    for e in edits {
+        let eseq = e
+            .get("edit_seq")
+            .or_else(|| e.get("editSeq"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let editor = e.get("editor").and_then(Value::as_str).unwrap_or(author);
+        let eat = e
+            .get("created_at")
+            .or_else(|| e.get("createdAt"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let body = e.get("body").and_then(Value::as_str).unwrap_or("");
+        lines.push(format!(
+            "<version edit_seq=\"{eseq}\" editor=\"{}\" created_at=\"{}\">\n{}\n</version>",
+            xml_escape_attr(participants.short(editor)),
+            xml_escape_attr(eat),
+            xml_escape(body.trim()),
+        ));
+    }
+    lines.push("</edit_history>".to_owned());
+    Some(lines.join("\n"))
 }
 
 fn handle_get_post(
@@ -1384,6 +1452,7 @@ fn handle_get_post(
         return BridgeResponse::json(200, &val);
     }
 
+    let include_history = query_bool(query, "history");
     let mut lines = Vec::new();
     if let Some(posts) = val.get("posts").and_then(Value::as_array) {
         for p in posts {
@@ -1400,6 +1469,11 @@ fn handle_get_post(
         }
         if let Some(post) = val.get("post").filter(|v| v.is_object()) {
             lines.push(format_post_xml(post, seq, &participants));
+            if include_history
+                && let Some(hist) = format_post_edit_history_xml(post, &participants)
+            {
+                lines.push(hist);
+            }
         }
         if let Some(replies) = val.get("replies").and_then(Value::as_array) {
             for p in replies {
@@ -1408,6 +1482,11 @@ fn handle_get_post(
         }
     } else {
         lines.push(format_post_xml(&val, seq, &participants));
+        if include_history
+            && let Some(hist) = format_post_edit_history_xml(&val, &participants)
+        {
+            lines.push(hist);
+        }
     }
     BridgeResponse::xml(200, lines.join("\n"))
 }

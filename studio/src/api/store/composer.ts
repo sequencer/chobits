@@ -1,7 +1,7 @@
-import type { PendingThreadSubmission, ThreadEventItem, ThreadPostItem } from '../../types/models';
+import type { Attachment, PendingThreadSubmission, PostEdit, ThreadEventItem, ThreadPostItem } from '../../types/models';
 import { updateThreadActivity } from '../../lib/threadActivity';
 import { formatStructuredQuoteBlock } from '../../lib/threadStream';
-import { formatMentionHandle, prettifyComposerText } from '../../lib/identityPrettifier';
+import { canonicalizeMentionsForWire, formatMentionHandle, prettifyComposerText } from '../../lib/identityPrettifier';
 import { isRemoteThread } from '../../lib/studioRouter';
 import { appendGrantReferences, cancelDraftSecretRetry, getDraftSecretGrants, submitDraftSecretLeases } from '../../lib/secretLeaseTokens';
 import { computeWakePlan, extractMentions } from '../wakePlan';
@@ -347,6 +347,117 @@ export function createComposerActions({
         }));
         restoreComposerDraft();
         return { ok: false, error };
+      }
+    },
+    async editPost(threadId, seq, input) {
+      const cur = read();
+      const thread = cur.threadsById.get(threadId);
+      if (!thread) return { ok: false };
+      const access = cur.getThreadAccess(thread);
+      if (thread.status !== 'open' || !access.canTalk) return { ok: false };
+      const targetPost = thread.items.find(
+        (item): item is ThreadPostItem => item.type === 'post' && item.seq === seq,
+      );
+      if (!targetPost || targetPost.isAgreement || targetPost.fusedIntoSeq != null) return { ok: false };
+      if (!sameIdentity(targetPost.author, cur.viewer)) return { ok: false };
+
+      const currentLoc = loc();
+      const wireBody = canonicalizeMentionsForWire(input.body, cur.identities);
+      const nextAttachments: Attachment[] = input.attachments !== undefined ? input.attachments : targetPost.attachments;
+      const expectedEditSeq = input.expectedEditSeq ?? (targetPost.editSeq ?? 0);
+
+      const applyEditToPost = (post: ThreadPostItem, edit: PostEdit): ThreadPostItem => {
+        const existingEdits = post.edits ?? [];
+        const deduped = existingEdits.some((e) => e.editSeq === edit.editSeq)
+          ? existingEdits.map((e) => (e.editSeq === edit.editSeq ? edit : e))
+          : [...existingEdits, edit];
+        return {
+          ...post,
+          originalBody: post.originalBody ?? post.body,
+          originalAttachments: post.originalAttachments ?? post.attachments,
+          body: edit.body,
+          mentions: edit.mentions,
+          attachments: edit.attachments,
+          editSeq: edit.editSeq,
+          editedAt: edit.createdAt,
+          edits: deduped,
+        };
+      };
+
+      if (!connected) {
+        const createdAt = nowTime();
+        const nextEdit: PostEdit = {
+          editSeq: expectedEditSeq + 1,
+          revision: (thread.revision ?? 0) + 1,
+          editor: cur.viewer,
+          body: wireBody,
+          mentions: extractMentions(wireBody, cur.identities),
+          attachments: nextAttachments,
+          silent: Boolean(input.silent),
+          ...(input.skippedTargets?.length ? { skippedTargets: input.skippedTargets } : {}),
+          createdAt,
+        };
+        mapThread(threadId, (t) => ({
+          ...t,
+          updatedAt: createdAt,
+          items: t.items.map((item) =>
+            item.type === 'post' && item.seq === seq ? applyEditToPost(item, nextEdit) : item,
+          ),
+        }));
+        return { ok: true };
+      }
+
+      try {
+        const res = await api.apiEditPost(threadId, seq, {
+          body: wireBody,
+          ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
+          ...(input.silent ? { silent: true } : {}),
+          ...(input.skippedTargets?.length ? { skippedTargets: input.skippedTargets } : {}),
+          expectedEditSeq,
+        });
+        if (res?.status === 'rejected') {
+          throw new Error(res.error ?? tStore(currentLoc, 'actionErrorFallback'));
+        }
+        if (res?.status === 'pending' || res?.pending) {
+          const opId = res.operationId ?? `op-${shortHex(12)}`;
+          const createdAt = nowTime();
+          mapThread(threadId, (t) => ({
+            ...t,
+            updatedAt: createdAt,
+            pendingSubmissions: [
+              ...(t.pendingSubmissions ?? []).filter((s) => s.operationId !== opId),
+              {
+                id: `pend-${opId}`,
+                operationId: opId,
+                kind: 'edit_post',
+                author: cur.viewer,
+                inReplyTo: seq,
+                body: wireBody,
+                createdAt,
+                status: 'pending',
+              },
+            ],
+          }));
+          return { ok: true };
+        }
+        if (res?.edit) {
+          const committedEdit = res.edit;
+          mapThread(threadId, (t) => ({
+            ...t,
+            updatedAt: committedEdit.createdAt || t.updatedAt,
+            ...(typeof res.revision === 'number' ? { revision: res.revision } : {}),
+            items: t.items.map((item) =>
+              item.type === 'post' && item.seq === seq ? applyEditToPost(item, committedEdit) : item,
+            ),
+          }));
+        }
+        return { ok: true };
+      } catch (err) {
+        const details = err instanceof api.ApiError && err.details && typeof err.details === 'object'
+          ? (err.details as { code?: string })
+          : undefined;
+        const conflict = err instanceof api.ApiError && err.status === 409 && details?.code === 'edit_conflict';
+        return { ok: false, error: formatActionError(err), ...(conflict ? { conflict: true } : {}) };
       }
     },
   } satisfies Partial<StudioApi>;

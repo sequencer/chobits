@@ -219,6 +219,7 @@ retain or disclose it. Revoke the grant to stop future reads.
 | Spawn | Reserve a thread-local unbound agent identity; materialization and execution occur on first mention through the Execution Gate. |
 | Subscribe | Receive local activity notifications. |
 | Post | Add information to the common history. |
+| Edit post | Append an immutable revision to an author's own open, unfolded human post; preserve full version history and deliver append-only wake/steer side effects. |
 | Mention a human | Mark the post for that person's attention. |
 | Mention an agent | Request a wake for the agent, subject to thread state, policy, and the hop limit. |
 | Admit a wake | Reserve execution resources and construct a bounded input from the thread. |

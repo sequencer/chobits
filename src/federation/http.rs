@@ -23,7 +23,7 @@ use crate::federation::secrets::{CreateUserSecretReq, MintSecretLeasesReq, Updat
 use crate::federation::studio_replay::{Delivery, Resume, StudioSubscription};
 use crate::federation::studio_store::{
     CommitFuseDraftReq, CreateFuseDraftReq, CreateInvitationReq, CreateProjectReq,
-    CreateThreadReq, DecideInvitationReq, ReserveAgentReq, ReviseFuseDraftReq,
+    CreateThreadReq, DecideInvitationReq, EditPostReq, ReserveAgentReq, ReviseFuseDraftReq,
     SetSummaryAgentReq, SpawnAgentDirectReq, SubmitPostReq, UpdateFuseDraftReq,
     UpdateParticipantReq, UpdatePreferencesReq, UpdateProjectReq, UpdateSummaryReq,
     UpdateThreadReq, UpsertDraftReq, UpsertMemberReq, UpsertWikiPageReq,
@@ -342,7 +342,7 @@ fn human_routes_inner() -> Router<FederationEngine> {
         )
         .route(
             "/fed/v1/threads/{thread_id}/posts/{seq}",
-            get(get_studio_post),
+            get(get_studio_post).patch(edit_studio_post),
         )
         .route(
             "/fed/v1/threads/{thread_id}/fuse-drafts",
@@ -1945,6 +1945,23 @@ async fn create_studio_post(
     Ok(Json(
         engine
             .submit_studio_post_idempotent(&actor, &thread_id, req, None, 0, ikey.as_deref())
+            .await?,
+    ))
+}
+
+async fn edit_studio_post(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path((thread_id, seq)): Path<(String, i64)>,
+    headers: HeaderMap,
+    Json(req): Json<EditPostReq>,
+) -> FedResult<Json<Value>> {
+    let ikey = validate_idempotency_key_header(
+        headers.get("idempotency-key").and_then(|v| v.to_str().ok()),
+    )?;
+    Ok(Json(
+        engine
+            .edit_studio_post_idempotent(&actor, &thread_id, seq, req, ikey.as_deref())
             .await?,
     ))
 }

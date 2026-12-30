@@ -1476,3 +1476,120 @@ html[data-vv-keyboard='true'] {
     transition: none;
   }
 }
+
+.cb-post-edited-badge {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0 $spacing-01;
+  color: var(--cds-text-helper);
+  font-family: var(--sans);
+  @include type.type-style('helper-text-01');
+  cursor: pointer;
+  &:hover {
+    color: var(--cds-link-primary);
+    text-decoration: underline;
+  }
+  &.is-inline {
+    margin-top: $spacing-01;
+    display: inline-block;
+  }
+}
+
+.cb-post-edit-box {
+  @include col($spacing-03);
+  margin-top: $spacing-02;
+  padding: $spacing-03;
+  background: var(--cds-layer-01);
+  border: 1px solid var(--cds-border-strong-01);
+  &.is-drag-active {
+    border-color: var(--cds-focus);
+    outline: 1px solid var(--cds-focus);
+  }
+}
+
+.cb-post-edit-header {
+  @include row($spacing-03, baseline, wrap);
+  justify-content: space-between;
+}
+
+.cb-post-edit-title {
+  font-family: var(--sans);
+  @include type.type-style('heading-compact-01');
+  color: var(--cds-text-primary);
+}
+
+.cb-post-edit-hint,
+.cb-post-edit-note {
+  margin: 0;
+  font-family: var(--sans);
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-post-edit-textarea-wrap {
+  position: relative;
+}
+
+.cb-post-edit-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 5rem;
+  padding: $spacing-03;
+  border: 1px solid var(--cds-border-subtle-01);
+  background: var(--cds-field-01);
+  color: var(--cds-text-primary);
+  font-family: var(--sans);
+  @include type.type-style('body-compact-01');
+  line-height: 1.5;
+  &:focus {
+    outline: 2px solid var(--cds-focus);
+    outline-offset: -2px;
+  }
+}
+
+.cb-post-edit-footer {
+  @include row($spacing-03, center, wrap);
+  justify-content: space-between;
+}
+
+.cb-post-edit-controls {
+  @include row($spacing-03, center, wrap);
+}
+
+.cb-post-edit-actions {
+  @include irow($spacing-02);
+}
+
+.cb-post-edit-history-list {
+  @include col($spacing-04);
+}
+
+.cb-post-edit-history-entry {
+  @include col($spacing-02);
+  padding: $spacing-03 $spacing-04;
+  background: var(--cds-layer-01);
+  border-left: 3px solid var(--cds-border-subtle-01);
+  &.is-current {
+    border-left-color: var(--cds-support-info);
+  }
+}
+
+.cb-post-edit-history-head {
+  @include row($spacing-03, center, wrap);
+  justify-content: space-between;
+}
+
+.cb-post-edit-history-meta {
+  @include row($spacing-02, center, wrap);
+}
+
+.cb-post-edit-history-time {
+  font-size: 0.75rem;
+  color: var(--cds-text-secondary);
+}
+
+.cb-post-edit-history-body {
+  color: var(--cds-text-primary);
+}

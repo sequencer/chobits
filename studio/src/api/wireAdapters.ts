@@ -6,6 +6,7 @@ import type {
   Identity,
   ParticipantSubscription,
   PendingThreadSubmission,
+  PostEdit,
   Project,
   ProjectWikiPage,
   SiteInfo,
@@ -178,6 +179,35 @@ export function toWireAttachments(attachments: readonly Attachment[] | undefined
   return { attachments: manifests };
 }
 
+export function normalizePostEditFromWire(raw: unknown): PostEdit {
+  const obj = isRecord(raw) ? raw : {};
+  const editSeq =
+    typeof obj.editSeq === 'number'
+      ? obj.editSeq
+      : typeof obj.edit_seq === 'number'
+        ? obj.edit_seq
+        : 0;
+  const revision = typeof obj.revision === 'number' ? obj.revision : 0;
+  const createdAt =
+    typeof obj.createdAt === 'string'
+      ? obj.createdAt
+      : typeof obj.created_at === 'string'
+        ? obj.created_at
+        : '';
+  const skippedRaw = obj.skippedTargets !== undefined ? obj.skippedTargets : obj.skipped_targets;
+  return {
+    editSeq,
+    revision,
+    editor: typeof obj.editor === 'string' ? obj.editor : '',
+    body: typeof obj.body === 'string' ? obj.body : '',
+    mentions: Array.isArray(obj.mentions) ? obj.mentions.filter((x): x is string => typeof x === 'string') : [],
+    attachments: Array.isArray(obj.attachments) ? obj.attachments.map(normalizeAttachmentFromWire) : [],
+    ...(typeof obj.silent === 'boolean' ? { silent: obj.silent } : {}),
+    ...(Array.isArray(skippedRaw) ? { skippedTargets: skippedRaw.filter((x): x is string => typeof x === 'string') } : {}),
+    createdAt,
+  };
+}
+
 export function normalizePostFromWire(raw: unknown): ThreadPostItem {
   const obj = isRecord(raw) ? raw : {};
   const seq = typeof obj.seq === 'number' ? obj.seq : 0;
@@ -188,8 +218,14 @@ export function normalizePostFromWire(raw: unknown): ThreadPostItem {
       : typeof obj.created_at === 'string'
         ? obj.created_at
         : '';
+  const isAgreementRaw = obj.isAgreement !== undefined ? obj.isAgreement : obj.is_agreement;
   const fusedIntoRaw = obj.fusedIntoSeq !== undefined ? obj.fusedIntoSeq : obj.fused_into_seq;
   const fusedSourcesRaw = obj.fusedSourceSeqs !== undefined ? obj.fusedSourceSeqs : obj.fused_source_seqs;
+  const editSeqRaw = obj.editSeq !== undefined ? obj.editSeq : obj.edit_seq;
+  const editedAtRaw = obj.editedAt !== undefined ? obj.editedAt : obj.edited_at;
+  const originalBodyRaw = obj.originalBody !== undefined ? obj.originalBody : obj.original_body;
+  const originalAttachmentsRaw =
+    obj.originalAttachments !== undefined ? obj.originalAttachments : obj.original_attachments;
   const attachments = Array.isArray(obj.attachments)
     ? obj.attachments.map(normalizeAttachmentFromWire)
     : [];
@@ -207,8 +243,18 @@ export function normalizePostFromWire(raw: unknown): ThreadPostItem {
     triggeredRuns: Array.isArray(obj.triggeredRuns)
       ? obj.triggeredRuns.filter((x): x is string => typeof x === 'string')
       : [],
+    ...(typeof isAgreementRaw === 'boolean' ? { isAgreement: isAgreementRaw } : {}),
     ...(typeof fusedIntoRaw === 'number' ? { fusedIntoSeq: fusedIntoRaw } : {}),
     ...(Array.isArray(fusedSourcesRaw) ? { fusedSourceSeqs: fusedSourcesRaw.filter((x): x is number => typeof x === 'number') } : {}),
+    ...(typeof editSeqRaw === 'number' && editSeqRaw > 0 ? { editSeq: editSeqRaw } : {}),
+    ...(typeof editedAtRaw === 'string' && editedAtRaw ? { editedAt: editedAtRaw } : {}),
+    ...(typeof originalBodyRaw === 'string' ? { originalBody: originalBodyRaw } : {}),
+    ...(Array.isArray(originalAttachmentsRaw)
+      ? { originalAttachments: originalAttachmentsRaw.map(normalizeAttachmentFromWire) }
+      : {}),
+    ...(Array.isArray(obj.edits) && obj.edits.length > 0
+      ? { edits: obj.edits.map(normalizePostEditFromWire) }
+      : {}),
     ...(Array.isArray(obj.unreadFor) ? { unreadFor: obj.unreadFor.filter((x): x is string => typeof x === 'string') } : {}),
     ...(Array.isArray(obj.unhandledMentionFor) ? { unhandledMentionFor: obj.unhandledMentionFor.filter((x): x is string => typeof x === 'string') } : {}),
   };
@@ -866,6 +912,55 @@ export function normalizeCreatePostResponse(raw: unknown): NormalizedCreatePostR
     ...(isRecord(obj.post) ? { post: normalizePostFromWire(obj.post) } : {}),
     ...(Array.isArray(obj.runs) ? { runs: obj.runs.map(normalizeRunFromWire) } : {}),
     ...(Array.isArray(obj.holds) ? { holds: obj.holds as ExecutionGateHold[] } : {}),
+    pending: status === 'pending' || Boolean(obj.pending),
+    ...(error ? { error } : {}),
+  };
+}
+
+export interface NormalizedEditPostResponse {
+  status?: 'committed' | 'pending' | 'rejected';
+  operationId?: string;
+  seq?: number;
+  editSeq?: number;
+  revision?: number;
+  edit?: PostEdit;
+  pending: boolean;
+  error?: string;
+}
+
+export function normalizeEditPostResponse(raw: unknown): NormalizedEditPostResponse {
+  const obj = isRecord(raw) ? raw : {};
+  const status =
+    obj.status === 'committed' || obj.status === 'pending' || obj.status === 'rejected'
+      ? obj.status
+      : undefined;
+  const operationId =
+    typeof obj.operationId === 'string' && obj.operationId
+      ? obj.operationId
+      : typeof obj.operation_id === 'string' && obj.operation_id
+        ? obj.operation_id
+        : undefined;
+  const seq = typeof obj.seq === 'number' ? obj.seq : undefined;
+  const editSeq =
+    typeof obj.editSeq === 'number'
+      ? obj.editSeq
+      : typeof obj.edit_seq === 'number'
+        ? obj.edit_seq
+        : undefined;
+  const revision = typeof obj.revision === 'number' ? obj.revision : undefined;
+  const error =
+    typeof obj.error === 'string' && obj.error
+      ? obj.error
+      : typeof obj.message === 'string' && obj.message
+        ? obj.message
+        : undefined;
+  return {
+    ...(status ? { status } : {}),
+    ...(operationId ? { operationId } : {}),
+    ...(seq !== undefined ? { seq } : {}),
+    ...(editSeq !== undefined ? { editSeq } : {}),
+    ...(revision !== undefined ? { revision } : {}),
+    ...(isRecord(obj.edit) ? { edit: normalizePostEditFromWire(obj.edit) } : {}),
     pending: status === 'pending' || Boolean(obj.pending),
     ...(error ? { error } : {}),
   };

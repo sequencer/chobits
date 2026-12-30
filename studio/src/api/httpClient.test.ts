@@ -257,6 +257,7 @@ describe('httpClient v2 wire contracts', () => {
       'run_updated',
       'run_frames',
       'post_created',
+      'post_edited',
       'hold_created',
       'hold_decided',
       'gate_policy_updated',

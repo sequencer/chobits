@@ -3058,6 +3058,11 @@ impl FederationEngine {
                         )
                         .unwrap_or_default(),
                         created_at: r.try_get("created_at")?,
+                        edit_seq: 0,
+                        edited_at: None,
+                        original_body: None,
+                        original_attachments: None,
+                        edits: Vec::new(),
                         unread_for: Vec::new(),
                         unhandled_mention_for: Vec::new(),
                     }),
@@ -3066,9 +3071,11 @@ impl FederationEngine {
             )
         };
 
-        let target = fetch_one_post(seq)
+        let mut target = fetch_one_post(seq)
             .await?
             .ok_or_else(|| FedError::NotFound(format!("Post #{seq} not found")))?;
+        self.attach_post_edits_to_dtos(tref, std::slice::from_mut(&mut target))
+            .await?;
 
         // Fetch ancestor chain in a single WITH RECURSIVE CTE instead of N+1 queries (R19).
         let mut chain_posts = Vec::new();
@@ -3120,10 +3127,16 @@ impl FederationEngine {
                     )
                     .unwrap_or_default(),
                     created_at: r.try_get("created_at")?,
+                    edit_seq: 0,
+                    edited_at: None,
+                    original_body: None,
+                    original_attachments: None,
+                    edits: Vec::new(),
                     unread_for: Vec::new(),
                     unhandled_mention_for: Vec::new(),
                 });
             }
+            self.attach_post_edits_to_dtos(tref, &mut chain_posts).await?;
         }
 
         // Paginate direct replies to avoid unbounded fan-out loads (R19).
@@ -3177,10 +3190,16 @@ impl FederationEngine {
                     )
                     .unwrap_or_default(),
                     created_at: r.try_get("created_at")?,
+                    edit_seq: 0,
+                    edited_at: None,
+                    original_body: None,
+                    original_attachments: None,
+                    edits: Vec::new(),
                     unread_for: Vec::new(),
                     unhandled_mention_for: Vec::new(),
                 });
             }
+            self.attach_post_edits_to_dtos(tref, &mut out).await?;
             out
         } else {
             Vec::new()

@@ -368,6 +368,7 @@ mod tests {
                 },
                 attachments: vec![],
                 thread_context: vec![],
+                post_edits: vec![],
                 omitted_thread_context_count: 0,
                 unseen_agreement_seqs: vec![],
                 permission_auth: PermissionAuthorization {

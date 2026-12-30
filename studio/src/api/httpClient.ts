@@ -64,6 +64,8 @@ import {
   normalizeAttachmentFromWire,
   normalizeExecutionHold,
   normalizeCreatePostResponse,
+  normalizeEditPostResponse,
+  type NormalizedEditPostResponse,
   normalizeCreateProjectResponse,
   normalizeCreateThreadResponse,
   normalizeFuseCommitResult,
@@ -328,7 +330,7 @@ const patch = <T>(path: string, body?: unknown, init?: RequestInit) => send<T>('
 const del = <T>(path: string, body?: unknown, init?: RequestInit) => send<T>('DELETE', path, body, init);
 
 const SSE_EVENTS = [
-  'hello', 'resync_required', 'run_updated', 'run_frames', 'post_created',
+  'hello', 'resync_required', 'run_updated', 'run_frames', 'post_created', 'post_edited',
   'hold_created', 'hold_updated', 'hold_decided', 'gate_policy_updated', 'completion_provider_updated',
   'thread_created', 'thread_updated', 'thread_pinned', 'thread_summary_updated',
   'thread_fuse_updated', 'thread_sync_updated', 'thread_repositories_updated',
@@ -589,6 +591,36 @@ export const apiCreatePost = async (
   };
   return normalizeCreatePostResponse(
     await post<unknown>(`/fed/v1/threads/${enc(threadId)}/posts`, payload, withIdempotencyKey(input.idempotencyKey)),
+  );
+};
+
+export const apiEditPost = async (
+  threadId: string,
+  seq: number,
+  input: {
+    body: string;
+    attachments?: Attachment[];
+    skippedTargets?: string[];
+    silent?: boolean;
+    expectedEditSeq?: number;
+    idempotencyKey?: string;
+  },
+): Promise<NormalizedEditPostResponse> => {
+  const hasAttachments = input.attachments !== undefined;
+  const { attachments } = toWireAttachments(input.attachments);
+  const payload = {
+    body: input.body,
+    ...(hasAttachments ? { attachments } : {}),
+    ...(input.skippedTargets?.length ? { skippedTargets: input.skippedTargets } : {}),
+    ...(input.silent ? { silent: true } : {}),
+    ...(input.expectedEditSeq !== undefined ? { expectedEditSeq: input.expectedEditSeq } : {}),
+  };
+  return normalizeEditPostResponse(
+    await patch<unknown>(
+      `/fed/v1/threads/${enc(threadId)}/posts/${seq}`,
+      payload,
+      withIdempotencyKey(input.idempotencyKey),
+    ),
   );
 };
 

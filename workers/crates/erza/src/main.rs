@@ -108,6 +108,9 @@ enum ThreadCommand {
         /// Include posts folded into a Thread Fuse agreement.
         #[arg(long)]
         include_folded: bool,
+        /// Include append-only edit history for the requested post.
+        #[arg(long)]
+        history: bool,
         /// Output structured JSON instead of XML.
         #[arg(long)]
         json: bool,
@@ -473,6 +476,7 @@ fn execute_command(
                     chain,
                     replies,
                     include_folded,
+                    history,
                     json,
                 },
         } => {
@@ -487,6 +491,9 @@ fn execute_command(
             }
             if include_folded {
                 params.push("include_folded=true".to_owned());
+            }
+            if history {
+                params.push("history=true".to_owned());
             }
             if json {
                 params.push("format=json".to_owned());
@@ -944,6 +951,7 @@ mod tests {
                     chain: true,
                     replies: true,
                     include_folded: false,
+                    history: false,
                     json: false,
                 },
             }

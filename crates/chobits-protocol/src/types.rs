@@ -842,6 +842,26 @@ pub struct ThreadContextPost {
     pub fused_source_seqs: Vec<u64>,
     pub attachments: Vec<AttachmentManifest>,
     pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub edit_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at: Option<DateTime<Utc>>,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Append-only post edit delta for an already-consumed post delivered inside `InputSnapshot.post_edits`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadContextPostEdit {
+    pub post_seq: u64,
+    pub edit_seq: u64,
+    pub editor: Address,
+    pub body: String,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentManifest>,
+    pub created_at: DateTime<Utc>,
 }
 
 /// Authoritative v3 input snapshot frozen on an admitted Turn (`worker-spec.md` §3.1).
@@ -853,6 +873,8 @@ pub struct InputSnapshot {
     pub payload: Payload,
     pub attachments: Vec<AttachmentManifest>,
     pub thread_context: Vec<ThreadContextPost>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub post_edits: Vec<ThreadContextPostEdit>,
     pub omitted_thread_context_count: u64,
     pub unseen_agreement_seqs: Vec<u64>,
     pub permission_auth: PermissionAuthorization,
