@@ -660,7 +660,7 @@ impl HttpWorkspaceClient {
                 FedError::aigis_unavailable(format!("Workspace preview catalog failed: {e}"))
             })?;
         if !resp.status().is_success() {
-            return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
+            return Err(decode_remote_error(resp, FedError::Unavailable).await);
         }
         resp.json().await.map_err(|e| {
             FedError::aigis_unavailable(format!("Invalid preview catalog response: {e}"))
@@ -692,7 +692,7 @@ impl HttpWorkspaceClient {
                 FedError::aigis_unavailable(format!("Workspace preview list failed: {e}"))
             })?;
         if !resp.status().is_success() {
-            return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
+            return Err(decode_remote_error(resp, FedError::Unavailable).await);
         }
         resp.json().await.map_err(|e| {
             FedError::aigis_unavailable(format!("Invalid preview list response: {e}"))
@@ -717,7 +717,7 @@ impl HttpWorkspaceClient {
                 FedError::aigis_unavailable(format!("Workspace preview start failed: {e}"))
             })?;
         if !resp.status().is_success() {
-            return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
+            return Err(decode_remote_error(resp, FedError::Unavailable).await);
         }
         resp.json().await.map_err(|e| {
             FedError::aigis_unavailable(format!("Invalid preview start response: {e}"))
@@ -742,7 +742,7 @@ impl HttpWorkspaceClient {
                 FedError::aigis_unavailable(format!("Workspace preview stop failed: {e}"))
             })?;
         if !resp.status().is_success() {
-            return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
+            return Err(decode_remote_error(resp, FedError::Unavailable).await);
         }
         resp.json().await.map_err(|e| {
             FedError::aigis_unavailable(format!("Invalid preview stop response: {e}"))
@@ -776,7 +776,7 @@ impl HttpWorkspaceClient {
                 FedError::aigis_unavailable(format!("Workspace preview ticket failed: {e}"))
             })?;
         if !resp.status().is_success() {
-            return Err(decode_remote_error(resp, FedError::aigis_unavailable).await);
+            return Err(decode_remote_error(resp, FedError::Unavailable).await);
         }
         resp.json().await.map_err(|e| {
             FedError::aigis_unavailable(format!("Invalid preview ticket response: {e}"))

@@ -171,6 +171,49 @@ async fn admin_allowlist_persists_and_launch_requires_workspace_access() {
 }
 
 #[tokio::test]
+async fn preview_launch_failure_is_not_reported_as_aigis_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut engine, owner, _, thread, _) = site(dir.path()).await;
+    engine
+        .set_preview_plugin_enabled("web", true)
+        .await
+        .unwrap();
+    let err = start(
+        State(engine.clone()),
+        Extension(owner.clone()),
+        Route(thread),
+        Json(Launch {
+            name: "Broken".into(),
+            plugin: "web".into(),
+            inputs: BTreeMap::from([("command".into(), json!("exit 1"))]),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status_code(), 503);
+    assert!(
+        !err.is_aigis_unavailable(),
+        "preview launch failure must not be tagged aigis_unavailable: {err:?}"
+    );
+    assert!(err.into_error_envelope().details.is_none());
+
+    // Genuine Aigis RPC transport outage still reports `aigis_unavailable`.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let (core, _, _) = generate_in_memory_internal_bundle("test", "chobits.local");
+    engine.workspace_rpc = Some(Arc::new(
+        HttpWorkspaceClient::new(closed_addr, "test", &core, InternalRpcBudgets::default())
+            .unwrap(),
+    ));
+    let outage_err = catalog(State(engine), Extension(owner)).await.unwrap_err();
+    assert!(
+        outage_err.is_aigis_unavailable(),
+        "expected aigis_unavailable on unreachable Aigis RPC, got: {outage_err:?}"
+    );
+}
+
+#[tokio::test]
 #[ignore = "requires Linux user namespaces, bubblewrap and python3"]
 async fn isolated_server_requires_one_time_ticket_and_stops_on_disable() {
     let dir = tempfile::tempdir().unwrap();
@@ -179,6 +222,23 @@ async fn isolated_server_requires_one_time_ticket_and_stops_on_disable() {
         .set_preview_plugin_enabled("web", true)
         .await
         .unwrap();
+    let fail_err = start(
+        State(engine.clone()),
+        Extension(owner.clone()),
+        Route(thread.clone()),
+        Json(Launch {
+            name: "Failing".into(),
+            plugin: "web".into(),
+            inputs: BTreeMap::from([("command".into(), json!("exit 1"))]),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(!fail_err.is_aigis_unavailable());
+    assert_eq!(
+        fail_err.into_error_envelope().error,
+        "Preview exited during startup. Check the command, installed tools and workspace dependencies."
+    );
     let launch = Launch {
         name: "Server".into(),
         plugin: "web".into(),

@@ -1,11 +1,11 @@
 // @vitest-environment happy-dom
 import '../../lib/carbonSetup';
-import { act } from 'react';
+import { act, useEffect, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
-import { previewApi, type PreviewPlugin } from '../../api/httpClient';
+import { ApiError, previewApi, type PreviewPlugin } from '../../api/httpClient';
 import { getDevtoolsCaptureSnapshot } from '../../api/devtoolsRecorder';
-import { I18nProvider } from '../../i18n';
+import { I18nProvider, useI18n } from '../../i18n';
 import { parseStudioLocation } from '../../lib/studioRouter';
 import { historyKey, ordered, readHistory, remember } from './history';
 import PreviewPane from './PreviewPane';
@@ -63,5 +63,41 @@ it('opens only enabled plugins and reviews saved inputs without auto-starting', 
     expect(document.querySelector<HTMLInputElement>('#preview-path')?.value).toBe('saved-path');
     expect(document.querySelector<HTMLInputElement>('#preview-token')?.value).toBe('');
     expect(launch).not.toHaveBeenCalled();
+  } finally { await act(async () => root.unmount()); }
+});
+
+function EnglishI18n({ children }: { children: ReactNode }) {
+  const { setLocale } = useI18n();
+  useEffect(() => { setLocale('en'); }, [setLocale]);
+  return <>{children}</>;
+}
+
+it('displays preview startup errors directly while preserving Aigis outage notices', async () => {
+  vi.spyOn(previewApi, 'catalog').mockResolvedValue({
+    installed: true,
+    plugins: [{ enabled: true, manifest: plugin }],
+  });
+  vi.spyOn(previewApi, 'list').mockResolvedValue(workspace);
+  const startupMsg = 'Preview exited during startup. Check the command, installed tools and workspace dependencies.';
+  vi.spyOn(previewApi, 'launch')
+    .mockRejectedValueOnce(new ApiError(503, startupMsg, null))
+    .mockRejectedValueOnce(new ApiError(503, 'Workspace preview start failed: connection refused', { code: 'aigis_unavailable' }));
+  const root = createRoot(document.body.appendChild(document.createElement('div')));
+  try {
+    await act(async () => root.render(
+      <I18nProvider><EnglishI18n><PreviewPane threadId="thread" visible /></EnglishI18n></I18nProvider>,
+    ));
+    await act(async () => document.querySelector<HTMLButtonElement>('.cb-preview-plugin')!.click());
+    const clickPrimary = async () => {
+      const btn = document.querySelector<HTMLButtonElement>('.cds--modal-footer .cds--btn--primary')!;
+      expect(btn).toBeTruthy();
+      await act(async () => btn.click());
+    };
+    await clickPrimary();
+    expect(document.body.textContent).toContain(startupMsg);
+    expect(document.body.textContent).not.toContain('Aigis workspace service is temporarily unavailable');
+
+    await clickPrimary();
+    expect(document.body.textContent).toContain('Aigis workspace service is temporarily unavailable');
   } finally { await act(async () => root.unmount()); }
 });

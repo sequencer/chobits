@@ -313,7 +313,10 @@ impl PreviewManager {
         let id = Uuid::new_v4().simple().to_string();
         let mut process = plugin
             .spawn(&root, &self.origin(&id), validated_inputs)
-            .map_err(FedError::Internal)?;
+            .map_err(|e| {
+                tracing::warn!(error = %e, plugin = %plugin_id, "Failed to spawn preview sandbox");
+                FedError::Unavailable("Could not start preview sandbox on this site.".into())
+            })?;
         let fragment = tokio::time::timeout(Duration::from_secs(45), process.ready())
             .await
             .map_err(|_| {
