@@ -976,6 +976,15 @@ $proj-colors: (
   [data-streamdown='table-header-cell'] { background: var(--cds-layer-02); text-align: left; font-weight: 600; padding: $spacing-03 $spacing-04; border-bottom: 1px solid var(--cds-border-subtle-01); }
   [data-streamdown='table-cell'] { padding: $spacing-03 $spacing-04; border-bottom: 1px solid var(--cds-border-subtle-00); }
   img.md-image { max-width: 100%; height: auto; border: 1px solid var(--cds-border-subtle-01); }
+  video.md-video {
+    display: block;
+    max-width: 100%;
+    max-height: 24rem;
+    height: auto;
+    border: 1px solid var(--cds-border-subtle-01);
+    background: var(--cds-layer-01);
+  }
+  audio.md-audio { display: block; width: min(100%, 28rem); max-width: 100%; }
 }
 
 .chobits-streamdown-root [data-streamdown='inline-code'], code.md-inline-code {

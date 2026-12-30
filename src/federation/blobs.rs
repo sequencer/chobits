@@ -547,9 +547,19 @@ mod tests {
         assert_eq!(guess_media_type("a.avif"), "image/avif");
         assert_eq!(guess_media_type("b.bmp"), "image/bmp");
         assert_eq!(guess_media_type("c.ico"), "image/x-icon");
+        assert_eq!(guess_media_type("d.apng"), "image/apng");
+        assert_eq!(guess_media_type("voice.mp3"), "audio/mpeg");
+        assert_eq!(guess_media_type("clip.wav"), "audio/wav");
+        assert_eq!(guess_media_type("track.ogg"), "audio/ogg");
+        assert_eq!(guess_media_type("memo.m4a"), "audio/mp4");
+        assert_eq!(guess_media_type("demo.mp4"), "video/mp4");
+        assert_eq!(guess_media_type("screen.webm"), "video/webm");
+        assert_eq!(guess_media_type("capture.mov"), "video/quicktime");
         assert!(is_image_filename("plot.PNG"));
         assert!(is_image_filename("photo.avif"));
         assert!(!is_image_filename("notes.txt"));
         assert!(!is_image_filename("archive.zip"));
+        assert!(!is_image_filename("demo.mp4"));
+        assert!(!is_image_filename("voice.mp3"));
     }
 }

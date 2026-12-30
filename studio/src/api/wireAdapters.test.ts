@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  normalizeAttachmentFromWire,
   normalizeCreatePostResponse,
   normalizeCreateProjectResponse,
   normalizeCreateThreadResponse,
@@ -185,5 +186,17 @@ describe('Studio v3 wire adapters (Findings 12 & 13)', () => {
       tooLarge: false,
       contentLoaded: false,
     });
+  });
+
+  it('classifies audio, video, and avif image attachments and upgrades legacy binary media kinds', () => {
+    const sha = 'c'.repeat(64);
+    expect(normalizeAttachmentFromWire({ name: 'voice.mp3', media_type: 'audio/mpeg', size_bytes: 100, sha256: sha }).kind).toBe('audio');
+    expect(normalizeAttachmentFromWire({ name: 'sound.wav', media_type: 'application/octet-stream', size_bytes: 100, sha256: sha }).kind).toBe('audio');
+    expect(normalizeAttachmentFromWire({ name: 'memo.m4a', media_type: 'audio/mp4', size_bytes: 100, sha256: sha }).kind).toBe('audio');
+    expect(normalizeAttachmentFromWire({ name: 'clip.mp4', media_type: 'video/mp4', size_bytes: 100, sha256: sha }).kind).toBe('video');
+    expect(normalizeAttachmentFromWire({ name: 'movie.ogg', media_type: 'video/ogg', size_bytes: 100, sha256: sha }).kind).toBe('video');
+    expect(normalizeAttachmentFromWire({ name: 'photo.avif', media_type: 'application/octet-stream', size_bytes: 100, sha256: sha }).kind).toBe('image');
+    expect(normalizeAttachmentFromWire({ name: 'legacy.mp4', kind: 'binary', media_type: 'video/mp4', size_bytes: 100, sha256: sha }).kind).toBe('video');
+    expect(normalizeAttachmentFromWire({ name: 'legacy.mp3', kind: 'binary', media_type: 'audio/mpeg', size_bytes: 100, sha256: sha }).kind).toBe('audio');
   });
 });

@@ -1,0 +1,444 @@
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type RefCallback } from 'react';
+import { registerSessionCleanup } from '../api/sessionCleanup';
+import {
+  buildMediaStreamUrl,
+  isMediaServiceWorkerReady,
+  subscribeMediaServiceWorker,
+  type MediaStreamDescriptor,
+} from './mediaServiceWorker';
+import {
+  AUTO_INLINE_MEDIA_MAX_BYTES,
+  classifyExternalHttpsMediaKind,
+  listAllowlistedStreamMimes,
+  normalizeBaseMimeType,
+  resolveSafeMediaInfo,
+  type MediaPreviewKind,
+  type SafeMediaInfo,
+} from './mediaTypes';
+
+export type { MediaPreviewKind, MediaStreamDescriptor, SafeMediaInfo };
+export {
+  AUTO_INLINE_MEDIA_MAX_BYTES,
+  classifyExternalHttpsMediaKind,
+  listAllowlistedStreamMimes,
+  resolveSafeMediaInfo,
+};
+
+const MAX_CACHED_IDLE_ITEMS = 32;
+const MAX_CACHED_IDLE_BYTES = 96 * 1024 * 1024;
+
+interface CacheEntry {
+  key: string;
+  url: string | null;
+  byteSize: number;
+  refCount: number;
+  lastUsedAt: number;
+  inFlight: Promise<string> | null;
+}
+
+const mediaUrlCache = new Map<string, CacheEntry>();
+
+function revokeObjectUrlSafe(url: string | null): void {
+  if (!url) return;
+  if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      /* ignore revoke errors */
+    }
+  }
+}
+
+function evictIdleEntries(): void {
+  const idle: CacheEntry[] = [];
+  let idleBytes = 0;
+  for (const entry of mediaUrlCache.values()) {
+    if (entry.refCount === 0 && entry.url) {
+      idle.push(entry);
+      idleBytes += entry.byteSize;
+    }
+  }
+  if (idle.length <= MAX_CACHED_IDLE_ITEMS && idleBytes <= MAX_CACHED_IDLE_BYTES) return;
+  idle.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+  let remainingItems = idle.length;
+  let remainingBytes = idleBytes;
+  for (const entry of idle) {
+    if (remainingItems <= MAX_CACHED_IDLE_ITEMS && remainingBytes <= MAX_CACHED_IDLE_BYTES) break;
+    mediaUrlCache.delete(entry.key);
+    revokeObjectUrlSafe(entry.url);
+    remainingItems -= 1;
+    remainingBytes -= entry.byteSize;
+  }
+}
+
+export function invalidateMediaObjectUrl(cacheKey: string): void {
+  const entry = mediaUrlCache.get(cacheKey);
+  if (!entry) return;
+  mediaUrlCache.delete(cacheKey);
+  if (entry.refCount <= 1) {
+    revokeObjectUrlSafe(entry.url);
+  }
+}
+
+export function clearMediaObjectUrlCache(): void {
+  for (const entry of mediaUrlCache.values()) {
+    revokeObjectUrlSafe(entry.url);
+  }
+  mediaUrlCache.clear();
+}
+
+registerSessionCleanup(clearMediaObjectUrlCache);
+
+function stampSafeBlobMime(blob: Blob, mimeType: string): Blob {
+  if (normalizeBaseMimeType(blob.type) === mimeType) return blob;
+  if (typeof blob.slice === 'function') {
+    return blob.slice(0, blob.size, mimeType);
+  }
+  return new Blob([blob], { type: mimeType });
+}
+
+/**
+ * Acquire a ref-counted, deduplicated `blob:` object URL for an authorized media resource.
+ * Stamps the allowlisted MIME type zero-copy via `blob.slice` before calling `URL.createObjectURL`.
+ */
+export function acquireMediaObjectUrl(
+  cacheKey: string,
+  mimeType: string,
+  loader: () => Promise<Blob>,
+): { promise: Promise<string>; release: () => void } {
+  let entry = mediaUrlCache.get(cacheKey);
+  if (!entry) {
+    entry = {
+      key: cacheKey,
+      url: null,
+      byteSize: 0,
+      refCount: 0,
+      lastUsedAt: Date.now(),
+      inFlight: null,
+    };
+    mediaUrlCache.set(cacheKey, entry);
+  }
+  entry.refCount += 1;
+  entry.lastUsedAt = Date.now();
+
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    const current = mediaUrlCache.get(cacheKey);
+    if (!current || current !== entry) return;
+    current.refCount = Math.max(0, current.refCount - 1);
+    current.lastUsedAt = Date.now();
+    if (current.refCount === 0 && !current.url && !current.inFlight) {
+      mediaUrlCache.delete(cacheKey);
+      return;
+    }
+    evictIdleEntries();
+  };
+
+  if (entry.url) {
+    return { promise: Promise.resolve(entry.url), release };
+  }
+
+  let promise = entry.inFlight;
+  if (!promise) {
+    const activeEntry = entry;
+    promise = loader()
+      .then((rawBlob) => {
+        if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+          throw new Error('Object URLs are unavailable in this environment');
+        }
+        const typed = stampSafeBlobMime(rawBlob, mimeType);
+        const createdUrl = URL.createObjectURL(typed);
+        // If cache was cleared or invalidated while in-flight, revoke immediately and do not reinsert.
+        if (mediaUrlCache.get(cacheKey) !== activeEntry) {
+          revokeObjectUrlSafe(createdUrl);
+          throw new Error('Media session was reset');
+        }
+        activeEntry.url = createdUrl;
+        activeEntry.byteSize = typed.size;
+        activeEntry.inFlight = null;
+        activeEntry.lastUsedAt = Date.now();
+        if (activeEntry.refCount === 0) {
+          evictIdleEntries();
+        }
+        return createdUrl;
+      })
+      .catch((err) => {
+        if (mediaUrlCache.get(cacheKey) === activeEntry) {
+          activeEntry.inFlight = null;
+          if (!activeEntry.url) {
+            mediaUrlCache.delete(cacheKey);
+          }
+        }
+        throw err;
+      });
+    activeEntry.inFlight = promise;
+  }
+
+  return { promise, release };
+}
+
+export type MediaObjectUrlStatus = 'idle' | 'deferred' | 'loading' | 'ready' | 'error';
+
+export interface UseMediaObjectUrlOptions {
+  cacheKey: string | null;
+  mimeType: string | null;
+  enabled: boolean;
+  fallbackUrl: string | null;
+  sizeBytes?: number;
+  lazy?: boolean;
+  stream?: MediaStreamDescriptor | null;
+  loader: () => Promise<Blob>;
+  formatError?: (err: unknown) => string;
+}
+
+export interface UseMediaObjectUrlResult {
+  status: MediaObjectUrlStatus;
+  url: string | null;
+  error: string | null;
+  containerRef: RefCallback<HTMLElement>;
+  loadNow: () => void;
+  retry: () => void;
+  onMediaError: () => void;
+}
+
+export function useMediaObjectUrl({
+  cacheKey,
+  mimeType,
+  enabled,
+  fallbackUrl,
+  sizeBytes,
+  lazy = true,
+  stream,
+  loader,
+  formatError,
+}: UseMediaObjectUrlOptions): UseMediaObjectUrlResult {
+  const swReady = useSyncExternalStore(
+    subscribeMediaServiceWorker,
+    isMediaServiceWorkerReady,
+    () => false,
+  );
+  const [swFallbackKey, setSwFallbackKey] = useState<string | null>(null);
+  const useSwStreaming = Boolean(
+    enabled &&
+      swReady &&
+      stream &&
+      mimeType &&
+      mimeType !== 'image/svg+xml' &&
+      swFallbackKey !== cacheKey,
+  );
+
+  // Vite statically folds `import.meta.env.MODE === 'test'` to `false` in production builds.
+  const supportsObserver =
+    lazy &&
+    import.meta.env.MODE !== 'test' &&
+    typeof window !== 'undefined' &&
+    typeof IntersectionObserver !== 'undefined';
+
+  const [isVisible, setIsVisible] = useState(!supportsObserver);
+  const [manualLoadKey, setManualLoadKey] = useState<string | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
+  const [state, setState] = useState<{
+    requestKey: string | null;
+    status: MediaObjectUrlStatus;
+    url: string | null;
+    error: string | null;
+  }>({ requestKey: null, status: 'idle', url: null, error: null });
+
+  const loaderRef = useRef(loader);
+  const formatErrorRef = useRef(formatError);
+  const isVisibleRef = useRef(!supportsObserver);
+  useEffect(() => {
+    loaderRef.current = loader;
+    formatErrorRef.current = formatError;
+    isVisibleRef.current = isVisible;
+  });
+
+  const observerRef = useRef<IntersectionObserver | null>(null);
+  const containerRef = useCallback<RefCallback<HTMLElement>>(
+    (node) => {
+      if (observerRef.current) {
+        observerRef.current.disconnect();
+        observerRef.current = null;
+      }
+      if (!node || !supportsObserver || isVisibleRef.current) return;
+      const obs = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((e) => e.isIntersecting)) {
+            isVisibleRef.current = true;
+            setIsVisible(true);
+            obs.disconnect();
+            if (observerRef.current === obs) observerRef.current = null;
+          }
+        },
+        { rootMargin: '300px' },
+      );
+      observerRef.current = obs;
+      obs.observe(node);
+    },
+    [supportsObserver],
+  );
+
+  useEffect(
+    () => () => {
+      observerRef.current?.disconnect();
+      observerRef.current = null;
+    },
+    [],
+  );
+
+  const isOversized =
+    typeof sizeBytes === 'number' && sizeBytes > AUTO_INLINE_MEDIA_MAX_BYTES;
+  const userRequested = Boolean(cacheKey && manualLoadKey === cacheKey);
+  const shouldFetch = Boolean(
+    !useSwStreaming && enabled && cacheKey && mimeType && (userRequested || (!isOversized && isVisible)),
+  );
+  const requestKey = cacheKey ? `${cacheKey}::${retryCount}` : null;
+
+  useEffect(() => {
+    if (!shouldFetch || !cacheKey || !mimeType || !requestKey) return undefined;
+    let cancelled = false;
+
+    const { promise, release } = acquireMediaObjectUrl(cacheKey, mimeType, () =>
+      loaderRef.current(),
+    );
+
+    void promise.then(
+      (objectUrl) => {
+        if (cancelled) return;
+        setState({ requestKey, status: 'ready', url: objectUrl, error: null });
+      },
+      (err: unknown) => {
+        if (cancelled) return;
+        const msg = formatErrorRef.current
+          ? formatErrorRef.current(err)
+          : err instanceof Error
+            ? err.message
+            : String(err);
+        setState({ requestKey, status: 'error', url: null, error: msg });
+      },
+    );
+
+    return () => {
+      cancelled = true;
+      release();
+    };
+  }, [shouldFetch, cacheKey, mimeType, requestKey]);
+
+  const loadNow = useCallback(() => {
+    if (cacheKey) setManualLoadKey(cacheKey);
+  }, [cacheKey]);
+
+  const retry = useCallback(() => {
+    if (useSwStreaming && cacheKey) {
+      setSwFallbackKey(cacheKey);
+      setManualLoadKey(cacheKey);
+      return;
+    }
+    if (cacheKey) {
+      invalidateMediaObjectUrl(cacheKey);
+      setManualLoadKey(cacheKey);
+    }
+    setRetryCount((n) => n + 1);
+  }, [cacheKey, useSwStreaming]);
+
+  const onMediaError = useCallback(() => {
+    if (useSwStreaming && cacheKey) {
+      setSwFallbackKey(cacheKey);
+      // Respect the 32 MiB OOM guard: auto-fallback to `blob:` only when within inline limits;
+      // oversized media transitions to `'deferred'` until the user explicitly clicks Load preview.
+      if (!isOversized) {
+        isVisibleRef.current = true;
+        setIsVisible(true);
+      }
+      return;
+    }
+    if (cacheKey && requestKey) {
+      invalidateMediaObjectUrl(cacheKey);
+      setState({ requestKey, status: 'error', url: null, error: null });
+    }
+  }, [cacheKey, isOversized, requestKey, useSwStreaming]);
+
+  if (!enabled) {
+    return {
+      status: fallbackUrl ? 'ready' : 'idle',
+      url: fallbackUrl,
+      error: null,
+      containerRef,
+      loadNow,
+      retry,
+      onMediaError,
+    };
+  }
+
+  if (useSwStreaming && stream && mimeType) {
+    return {
+      status: 'ready',
+      url: buildMediaStreamUrl(stream, mimeType),
+      error: null,
+      containerRef,
+      loadNow,
+      retry,
+      onMediaError,
+    };
+  }
+
+  if (!cacheKey || !mimeType || !requestKey) {
+    return {
+      status: 'idle',
+      url: null,
+      error: null,
+      containerRef,
+      loadNow,
+      retry,
+      onMediaError,
+    };
+  }
+
+  if (isOversized && !userRequested) {
+    return {
+      status: 'deferred',
+      url: null,
+      error: null,
+      containerRef,
+      loadNow,
+      retry,
+      onMediaError,
+    };
+  }
+
+  if (!shouldFetch) {
+    return {
+      status: 'idle',
+      url: null,
+      error: null,
+      containerRef,
+      loadNow,
+      retry,
+      onMediaError,
+    };
+  }
+
+  if (state.requestKey !== requestKey) {
+    return {
+      status: 'loading',
+      url: null,
+      error: null,
+      containerRef,
+      loadNow,
+      retry,
+      onMediaError,
+    };
+  }
+
+  return {
+    status: state.status,
+    url: state.url,
+    error: state.error,
+    containerRef,
+    loadNow,
+    retry,
+    onMediaError,
+  };
+}

@@ -1260,7 +1260,20 @@ selection, download and extraction.
   `intent.name` and `intent.media_type` from the committed manifest so
   deduplicated blobs serve accurate `Content-Disposition` and `Content-Type`
   headers. POST returns a verified manifest for the post's `attachments` array.
-  GET returns the authorized bytes using `Authorization: Bearer <grant>`. For
+  GET returns the authorized bytes using `Authorization: Bearer <grant>`. Both
+  `GET {babylonOrigin}/fed/v1/blobs/{sha256}` and raw binary
+  `GET {aigisOrigin}/fed/v1/threads/{id}/files/{path}` (with
+  `Accept: application/octet-stream`) advertise `Accept-Ranges: bytes`, emit
+  strong quoted SHA-256 `ETag` headers, and honor RFC 9110 single-range
+  `Range: bytes=...` and strong-ETag `If-Range` headers (`206 Partial Content`
+  with `Content-Range: bytes <start>-<end>/<total>` and slice `Content-Length`,
+  `416 Range Not Satisfiable` with `Content-Range: bytes */<total>` when out
+  of bounds, or `200 OK` full representation when `Range` is absent, malformed,
+  multi-part, or invalidated by a stale/weak `If-Range`). Studio may stream
+  `<video>`, `<audio>`, and `<img>`
+  subresources through a local Service Worker that injects
+  `Authorization: Bearer <grant>` from memory while keeping grant credentials
+  out of URLs and persistent browser storage. For
   large browser downloads (up to 512 MiB) without buffering the full response
   in JavaScript memory or placing credentials in URLs, Studio may submit a
   single-use, 30-second grant in a form `POST` body to
@@ -1476,9 +1489,11 @@ published artifact uses the following form.
   body in [§7.2](#share-server-access)) only at the selected origin. Keep
   grant secrets out of URLs, logs, persistent state and child environments.
   When `aigisOrigin` or `babylonOrigin` differs from Studio's origin, allow
-  CORS and preflight only for the exact Studio origin, supported methods and
-  required headers (`Authorization`, `Content-Type`, `If-None-Match`,
-  `Accept`), and expose `ETag`, `Content-Disposition`, and `Content-Length`.
+  CORS and preflight only for the exact Studio origin, supported methods
+  (`GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `OPTIONS`) and required headers
+  (`Authorization`, `Content-Type`, `If-None-Match`, `Accept`, `Range`,
+  `If-Range`), and expose `ETag`, `Content-Disposition`,
+  `Content-Length`, `Content-Range`, and `Accept-Ranges`.
   Preflight grants no access. Reject browser requests from preview origins.
 
 Workspace dispatches by authority before path matching on one ingress
@@ -1686,11 +1701,11 @@ Do not expose peer credentials to browsers or harnesses.
 | `/studio/workers`, `/studio/agents`, `/agent/spawn`, `/agent/thread/status` | Resource discovery, namespace reservations, thread status |
 | `/gate/holds`, `/gate/holds/{id}/decision`, `/resources/shares` | Execution approvals and time-limited grants |
 | `GET /threads/{id}/files`, `GET /threads/{id}/git/status` | List local entries or inspect Git status |
-| `GET /threads/{id}/files/{path}` | Read text as JSON or download raw bytes with `Accept: application/octet-stream` |
+| `GET /threads/{id}/files/{path}` | Read text as JSON or stream raw bytes (`200` / single-range `206`) with `Accept: application/octet-stream` |
 | `PUT /threads/{id}/files/{path}` | [Create by raw upload only](#studio-workspace-uploads) |
 | `POST /threads/{id}/folders`, `POST /threads/{id}/files-rename` | JSON `{path}` or `{from,to}` respectively. Return 200 `{"ok":true}` or 409 on a rename collision |
 | `DELETE /threads/{id}/files/{path}`, `DELETE /threads/{id}/files` | Single path or JSON `{paths:[...]}` respectively. Return 200 `{"deleted":true}` on success. Refresh the listing after a partial batch failure |
-| `POST /blobs`, `GET /blobs/{sha256}`, `POST /blobs/{sha256}/download` | Stage raw bytes and return 200 with the verified manifest, retrieve authorized bytes with Bearer grant, or stream a browser download via single-use form-POST grant on the Share Server |
+| `POST /blobs`, `GET /blobs/{sha256}`, `POST /blobs/{sha256}/download` | Stage raw bytes and return 200 with the verified manifest, retrieve authorized bytes (`200` / single-range `206`) with Bearer grant, or stream a browser download via single-use form-POST grant on the Share Server |
 | `POST /worker/claim`, `POST /worker/attempts/{attempt_id}/checkpoint` | Worker protocol only |
 
 The optional preview gateway shares [workspace ingress](#direct-studio-requests).

@@ -107,7 +107,7 @@ export interface Project {
 
 export interface Attachment {
   name: string; uri: string; path: string; size: string;
-  kind: 'code' | 'diff' | 'text' | 'image' | 'binary'; isText: boolean;
+  kind: 'code' | 'diff' | 'text' | 'image' | 'audio' | 'video' | 'binary'; isText: boolean;
   sha256?: string; mediaType?: string; sizeBytes?: number;
   format?: string; fileCount?: number; baseCommit?: string | null;
 }

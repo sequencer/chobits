@@ -1,4 +1,5 @@
 import type { DemoVirtualServer, VirtualSseMessage } from './virtualServer';
+import { acquireMediaServiceWorkerDisable } from '../lib/mediaServiceWorker';
 
 const fedPathname = (rawUrl: string): string => {
   try { return new URL(rawUrl, 'http://demo.chobits.local').pathname; } catch { return rawUrl; }
@@ -56,6 +57,7 @@ export function installDemoTransport(
 ): InstalledDemoTransport {
   const originalFetch = globalThis.fetch;
   const OriginalEventSource = globalThis.EventSource;
+  const releaseSwDisable = acquireMediaServiceWorkerDisable();
   const latencyMs = options?.latencyMs ?? 12;
 
   globalThis.fetch = (async (input, init) => {
@@ -114,5 +116,11 @@ export function installDemoTransport(
   }
   globalThis.EventSource = PatchedEventSource as unknown as typeof EventSource;
 
-  return { restore: () => { globalThis.fetch = originalFetch; globalThis.EventSource = OriginalEventSource; } };
+  return {
+    restore: () => {
+      releaseSwDisable();
+      globalThis.fetch = originalFetch;
+      globalThis.EventSource = OriginalEventSource;
+    },
+  };
 }

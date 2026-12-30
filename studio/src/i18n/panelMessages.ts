@@ -149,6 +149,7 @@ export const PANEL_MESSAGES = definePairs({
   tabCopyContent: ["复制文件内容", "Copy file content"], tabSplitMarkdown: ["分屏预览 Markdown", "Split Markdown view"],
   tabCopyPath: ["复制工作区路径", "Copy path"], tabRevealInFiles: ["在文件树中定位", "Reveal in Files"], tabDownloadFile: ["下载文件", "Download"],
   tabCompareHead: ["与 HEAD 对比差异", "Changes since HEAD"], tabEditFile: ["查看源码", "View source"], tabPreviewMd: ["预览 Markdown", "Preview Markdown"],
+  tabPreviewSvg: ["预览 SVG", "Preview SVG"], tabSplitSvg: ["分屏预览 SVG", "Split SVG view"],
   diffPrevChange: ["上一处差异", "Previous change"], diffNextChange: ["下一处差异", "Next change"], diffSideBySide: ["并排对比视图", "Side-by-side diff"],
   moreActions: ["更多操作", "More actions"],
   binaryFileTitle: ["二进制文件无法在文本编辑器中预览", "Binary file cannot be previewed in the text editor"],

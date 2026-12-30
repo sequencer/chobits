@@ -1315,18 +1315,31 @@ pub struct OpenedWorkspaceBinaryFile {
     pub etag: String,
 }
 
-/// Open any contained regular workspace file (binary or oversized) via `openat2`,
-/// stream-compute its SHA-256 ETag in 64 KiB chunks, and rewind to byte 0.
-pub async fn open_workspace_file_binary_read(
+/// Open any contained regular workspace file (binary or oversized) via `openat2` without
+/// hashing its contents yet so callers can release per-workspace locks before streaming I/O.
+pub async fn open_contained_workspace_binary_handle(
     workspaces_dir: &Path,
     workspace_key: &str,
     rel_path: &str,
-) -> FedResult<OpenedWorkspaceBinaryFile> {
+) -> FedResult<(std::fs::File, String)> {
     let clean_rel = sanitize_rel_path(rel_path)?;
     let ws_root_base = workspaces_dir.to_path_buf();
     let ws_key = workspace_key.to_owned();
+    tokio::task::spawn_blocking(move || -> FedResult<(std::fs::File, String)> {
+        let file = open_contained_workspace_file_read(&ws_root_base, &ws_key, &clean_rel)?;
+        Ok((file, clean_rel))
+    })
+    .await
+    .map_err(|e| FedError::Internal(e.into()))?
+}
+
+/// Stream-compute the SHA-256 ETag and byte length of an already-opened workspace file handle,
+/// then rewind to byte 0.
+pub async fn hash_and_rewind_opened_workspace_file(
+    mut file: std::fs::File,
+    clean_rel: String,
+) -> FedResult<OpenedWorkspaceBinaryFile> {
     tokio::task::spawn_blocking(move || -> FedResult<OpenedWorkspaceBinaryFile> {
-        let mut file = open_contained_workspace_file_read(&ws_root_base, &ws_key, &clean_rel)?;
         let (sha, size_bytes) = stream_hash_file(&mut file, &clean_rel)?;
         file.seek(SeekFrom::Start(0)).map_err(|e| {
             FedError::Internal(anyhow::anyhow!(
@@ -1342,6 +1355,18 @@ pub async fn open_workspace_file_binary_read(
     })
     .await
     .map_err(|e| FedError::Internal(e.into()))?
+}
+
+/// Open any contained regular workspace file (binary or oversized) via `openat2`,
+/// stream-compute its SHA-256 ETag in 64 KiB chunks, and rewind to byte 0.
+pub async fn open_workspace_file_binary_read(
+    workspaces_dir: &Path,
+    workspace_key: &str,
+    rel_path: &str,
+) -> FedResult<OpenedWorkspaceBinaryFile> {
+    let (file, clean_rel) =
+        open_contained_workspace_binary_handle(workspaces_dir, workspace_key, rel_path).await?;
+    hash_and_rewind_opened_workspace_file(file, clean_rel).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

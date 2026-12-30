@@ -698,18 +698,249 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
     .json()
     .await
     .unwrap();
-    let dl_bytes = http
+    let dl_token = dl_grant["grant"].as_str().unwrap();
+    let dl_resp = http
         .get(format!("{}/fed/v1/blobs/{patch_sha}", site.share_url()))
-        .bearer_auth(dl_grant["grant"].as_str().unwrap())
+        .bearer_auth(dl_token)
         .send()
         .await
         .unwrap()
         .error_for_status()
-        .unwrap()
-        .bytes()
+        .unwrap();
+    assert_eq!(
+        dl_resp
+            .headers()
+            .get("accept-ranges")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    let dl_bytes = dl_resp.bytes().await.unwrap();
+    assert_eq!(dl_bytes.as_ref(), patch_bytes);
+
+    // Share Server RFC 9110 single-range reads (`206 Partial Content` & `416 Range Not Satisfiable`),
+    // reusing the same short-lived multi-use read grant.
+    for (range_hdr, expected_slice, expected_cr) in [
+        (
+            "bytes=0-1",
+            &patch_bytes[0..2],
+            format!("bytes 0-1/{}", patch_bytes.len()),
+        ),
+        (
+            "bytes=4-11",
+            &patch_bytes[4..12],
+            format!("bytes 4-11/{}", patch_bytes.len()),
+        ),
+        (
+            "bytes=-5",
+            &patch_bytes[patch_bytes.len() - 5..],
+            format!(
+                "bytes {}-{}/{}",
+                patch_bytes.len() - 5,
+                patch_bytes.len() - 1,
+                patch_bytes.len()
+            ),
+        ),
+    ] {
+        let r = http
+            .get(format!("{}/fed/v1/blobs/{patch_sha}", site.share_url()))
+            .bearer_auth(dl_token)
+            .header(reqwest::header::RANGE, range_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 206, "share range {range_hdr}");
+        assert_eq!(
+            r.headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_cr.as_str())
+        );
+        assert_eq!(
+            r.headers()
+                .get("accept-ranges")
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        assert_eq!(r.bytes().await.unwrap().as_ref(), expected_slice);
+    }
+    let share_416 = http
+        .get(format!("{}/fed/v1/blobs/{patch_sha}", site.share_url()))
+        .bearer_auth(dl_token)
+        .header(reqwest::header::RANGE, "bytes=999999-")
+        .send()
         .await
         .unwrap();
-    assert_eq!(dl_bytes.as_ref(), patch_bytes);
+    assert_eq!(share_416.status().as_u16(), 416);
+    assert_eq!(
+        share_416
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("bytes */{}", patch_bytes.len()).as_str())
+    );
+
+    // Share Server strong ETag + If-Range + zero-I/O HEAD range probe.
+    let share_etag = format!("\"{patch_sha}\"");
+    let share_if_range_ok = http
+        .get(format!("{}/fed/v1/blobs/{patch_sha}", site.share_url()))
+        .bearer_auth(dl_token)
+        .header(reqwest::header::RANGE, "bytes=0-1")
+        .header(reqwest::header::IF_RANGE, &share_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(share_if_range_ok.status().as_u16(), 206);
+    assert_eq!(
+        share_if_range_ok
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok()),
+        Some(share_etag.as_str())
+    );
+    assert_eq!(share_if_range_ok.bytes().await.unwrap().as_ref(), &patch_bytes[0..2]);
+
+    let share_if_range_stale = http
+        .get(format!("{}/fed/v1/blobs/{patch_sha}", site.share_url()))
+        .bearer_auth(dl_token)
+        .header(reqwest::header::RANGE, "bytes=0-1")
+        .header(reqwest::header::IF_RANGE, "\"stale-blob-etag\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(share_if_range_stale.status().as_u16(), 200);
+    assert_eq!(share_if_range_stale.bytes().await.unwrap().as_ref(), patch_bytes);
+
+    let share_head = http
+        .head(format!("{}/fed/v1/blobs/{patch_sha}", site.share_url()))
+        .bearer_auth(dl_token)
+        .header(reqwest::header::RANGE, "bytes=0-1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(share_head.status().as_u16(), 206);
+    assert_eq!(
+        share_head
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some("2")
+    );
+    assert_eq!(
+        share_head
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok()),
+        Some(share_etag.as_str())
+    );
+    assert!(share_head.bytes().await.unwrap().is_empty());
+
+    // Workspace binary RFC 9110 single-range reads (`206 Partial Content`, `If-Range`, & `416`).
+    let ws_full_resp = http
+        .get(format!(
+            "{}/fed/v1/threads/{tid}/files/src/lib.rs",
+            site.ws_url()
+        ))
+        .bearer_auth(&read_token)
+        .header(reqwest::header::ACCEPT, "application/octet-stream")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let ws_etag = ws_full_resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_owned();
+    let ws_full = ws_full_resp.bytes().await.unwrap();
+    let ws_206 = http
+        .get(format!(
+            "{}/fed/v1/threads/{tid}/files/src/lib.rs",
+            site.ws_url()
+        ))
+        .bearer_auth(&read_token)
+        .header(reqwest::header::ACCEPT, "application/octet-stream")
+        .header(reqwest::header::RANGE, "bytes=0-1")
+        .header(reqwest::header::IF_RANGE, &ws_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_206.status().as_u16(), 206);
+    assert_eq!(
+        ws_206
+            .headers()
+            .get("accept-ranges")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    assert_eq!(
+        ws_206
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("bytes 0-1/{}", ws_full.len()).as_str())
+    );
+    assert_eq!(ws_206.bytes().await.unwrap().as_ref(), &ws_full[0..2]);
+
+    // Mismatched If-Range MUST ignore Range and serve full 200 OK per RFC 9110 §13.1.5.
+    let ws_if_range_mismatch = http
+        .get(format!(
+            "{}/fed/v1/threads/{tid}/files/src/lib.rs",
+            site.ws_url()
+        ))
+        .bearer_auth(&read_token)
+        .header(reqwest::header::ACCEPT, "application/octet-stream")
+        .header(reqwest::header::RANGE, "bytes=0-1")
+        .header(reqwest::header::IF_RANGE, "\"stale-etag\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_if_range_mismatch.status().as_u16(), 200);
+    assert_eq!(
+        ws_if_range_mismatch.bytes().await.unwrap().as_ref(),
+        ws_full.as_ref()
+    );
+    let ws_416 = http
+        .get(format!(
+            "{}/fed/v1/threads/{tid}/files/src/lib.rs",
+            site.ws_url()
+        ))
+        .bearer_auth(&read_token)
+        .header(reqwest::header::ACCEPT, "application/octet-stream")
+        .header(reqwest::header::RANGE, "bytes=999999-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_416.status().as_u16(), 416);
+
+    let ws_head = http
+        .head(format!(
+            "{}/fed/v1/threads/{tid}/files/src/lib.rs",
+            site.ws_url()
+        ))
+        .bearer_auth(&read_token)
+        .header(reqwest::header::ACCEPT, "application/octet-stream")
+        .header(reqwest::header::RANGE, "bytes=0-1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_head.status().as_u16(), 206);
+    assert_eq!(
+        ws_head
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some("2")
+    );
+    assert_eq!(
+        ws_head
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok()),
+        Some(ws_etag.as_str())
+    );
+    assert!(ws_head.bytes().await.unwrap().is_empty());
 
     // 5. Unified Workspace + Preview host ingress authority dispatch & strict Studio CORS.
     // 5a. Exact Studio origin receives CORS headers; preview/arbitrary origins do NOT.
@@ -719,16 +950,48 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
             format!("{}/fed/v1/threads/{tid}/files", site.ws_url()),
         )
         .header(reqwest::header::ORIGIN, STUDIO_ORIGIN)
-        .header("Access-Control-Request-Method", "PUT")
+        .header("Access-Control-Request-Method", "GET")
+        .header(
+            "Access-Control-Request-Headers",
+            "authorization, accept, range, if-range",
+        )
         .send()
         .await
         .unwrap();
+    assert_eq!(cors_ok.status().as_u16(), 204);
     assert_eq!(
         cors_ok
             .headers()
             .get("access-control-allow-origin")
             .and_then(|v| v.to_str().ok()),
         Some(STUDIO_ORIGIN)
+    );
+    let allow_methods = cors_ok
+        .headers()
+        .get("access-control-allow-methods")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        allow_methods.contains("HEAD"),
+        "CORS allow-methods must include HEAD: {allow_methods}"
+    );
+    let allow_headers = cors_ok
+        .headers()
+        .get("access-control-allow-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        allow_headers.contains("Range") && allow_headers.contains("If-Range"),
+        "CORS allow-headers must include Range and If-Range: {allow_headers}"
+    );
+    let expose_headers = cors_ok
+        .headers()
+        .get("access-control-expose-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        expose_headers.contains("Content-Range") && expose_headers.contains("Accept-Ranges"),
+        "CORS expose-headers must include Content-Range and Accept-Ranges: {expose_headers}"
     );
 
     let cors_bad = http

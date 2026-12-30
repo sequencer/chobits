@@ -234,6 +234,25 @@ describe('MarkdownBody Streamdown GFM rendering', () => {
     expect(gfmHtml).toContain('title="owner alice@laptop"');
   });
 
+  it('renders https:// Markdown video and audio embeds as native players while keeping links and unsafe schemes unchanged', () => {
+    const md = [
+      '![Demo clip](https://cdn.example.com/clip.mp4)',
+      '![Voice note](https://cdn.example.com/voice.mp3)',
+      'Ordinary link: [clip](https://cdn.example.com/clip.mp4)',
+      'Blocked http: ![Insecure](http://cdn.example.com/clip.mp4)',
+      'Blocked file: ![Local](file:///clip.mp4)',
+    ].join('\n\n');
+
+    const html = renderBody(md);
+    expect(html).toContain('<video src="https://cdn.example.com/clip.mp4"');
+    expect(html).toContain('class="md-video"');
+    expect(html).toContain('<audio src="https://cdn.example.com/voice.mp3"');
+    expect(html).toContain('class="md-audio"');
+    expect(html).toContain('<a href="https://cdn.example.com/clip.mp4"');
+    expect(html).not.toContain('src="http://cdn.example.com/clip.mp4"');
+    expect(html).not.toContain('src="file:///clip.mp4"');
+  });
+
   it('assigns distinct Wiki TOC heading IDs and task-list classes in GfmMarkdown for both static and streaming modes', () => {
     const wikiMd = [
       '# Overview',

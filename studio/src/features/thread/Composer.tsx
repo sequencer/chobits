@@ -35,6 +35,7 @@ import { getThreadMaxPostSeq } from '../../lib/threadSummaryController';
 import { extractPlainSnippet, extractPostQuotes, formatStructuredQuoteBlock } from '../../lib/threadStream';
 import { extractSiteFromAddress, formatWorkspaceLink } from '../../lib/workspaceLink';
 import type { Attachment, ComposerQuoteItem, Thread, WakeEntry, WorkspaceFile } from '../../types/models';
+import { PostAttachments } from './PostAttachments';
 import '../../styles/carbon-tooltip.scss';
 import './thread.scss';
 
@@ -559,6 +560,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                 {previewOpen && (
                   <div className="cb-composer-preview" role="region" aria-label={t('tabPreview')} tabIndex={0}>
                     <MarkdownBody text={draft} attachments={attachments} authorSite={viewerSite} localSite={viewerSite} mode="static" />
+                    <PostAttachments attachments={attachments} threadId={thread.id} onError={(err) => setUploadError(err.message)} />
                   </div>
                 )}
                 {submitError && (
@@ -643,7 +645,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                       </IconButton>
                     )}
                     <IconButton kind={previewOpen ? 'tertiary' : 'ghost'} size="sm" label={t('togglePreviewTitle')}
-                      disabled={!draft.trim()} aria-pressed={previewOpen} onClick={() => setPreviewOpen((open) => !open)}>
+                      disabled={!draft.trim() && attachments.length === 0} aria-pressed={previewOpen} onClick={() => setPreviewOpen((open) => !open)}>
                       <View size={16} />
                     </IconButton>
                     <IconButton kind={silentMode ? 'tertiary' : 'ghost'} size="sm" label={t('silentModeTitle')} aria-pressed={silentMode} onClick={() => setSilentMode((v) => !v)}><NotificationOff size={16} /></IconButton>

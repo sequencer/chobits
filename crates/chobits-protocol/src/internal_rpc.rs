@@ -687,15 +687,19 @@ fn apply_cors_headers(headers: &mut HeaderMap, origin: &str) {
     headers.append(header::VARY, HeaderValue::from_static("Origin"));
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
+        HeaderValue::from_static("GET, HEAD, POST, PUT, DELETE, OPTIONS"),
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Authorization, Content-Type, If-None-Match, Accept"),
+        HeaderValue::from_static(
+            "Authorization, Content-Type, If-None-Match, Accept, Range, If-Range",
+        ),
     );
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("ETag, Content-Disposition, Content-Length"),
+        HeaderValue::from_static(
+            "ETag, Content-Disposition, Content-Length, Content-Range, Accept-Ranges",
+        ),
     );
     headers.insert(
         header::ACCESS_CONTROL_MAX_AGE,

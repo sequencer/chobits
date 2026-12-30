@@ -1,0 +1,179 @@
+// @vitest-environment happy-dom
+import { act, useContext, useMemo } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { INITIAL_IDENTITIES, INITIAL_PROJECTS, INITIAL_THREADS } from '../../__tests__/fixtures';
+import * as httpClient from '../../api/httpClient';
+import { StudioStoreContext } from '../../api/studioContext';
+import { StudioProvider } from '../../api/studioStore';
+import { I18nProvider } from '../../i18n';
+import { AUTO_INLINE_MEDIA_MAX_BYTES, clearMediaObjectUrlCache } from '../../lib/mediaPreview';
+import type { Attachment } from '../../types/models';
+import { PostAttachments } from './PostAttachments';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+function createConnectedStoreProxy(parent: NonNullable<React.ContextType<typeof StudioStoreContext>>) {
+  let cachedBase: ReturnType<typeof parent.getSnapshot> | null = null;
+  let cachedSnap: ReturnType<typeof parent.getSnapshot> | null = null;
+  return {
+    ...parent,
+    getSnapshot: () => {
+      const base = parent.getSnapshot();
+      if (base === cachedBase && cachedSnap) return cachedSnap;
+      cachedBase = base;
+      cachedSnap = { ...base, backendConnected: true };
+      return cachedSnap;
+    },
+  };
+}
+
+function ConnectedWrapper({ children }: { children: React.ReactNode }) {
+  const parent = useContext(StudioStoreContext)!;
+  const wrapped = useMemo(() => createConnectedStoreProxy(parent), [parent]);
+  return (
+    <StudioStoreContext.Provider value={wrapped}>
+      {children}
+    </StudioStoreContext.Provider>
+  );
+}
+
+const container = document.createElement('div');
+let root: ReturnType<typeof createRoot> | null = null;
+
+afterEach(async () => {
+  if (root && container.isConnected) {
+    await act(async () => root!.unmount());
+  }
+  root = null;
+  container.remove();
+  clearMediaObjectUrlCache();
+  vi.restoreAllMocks();
+});
+
+async function renderConnected(attachments: Attachment[]) {
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root!.render(
+      <I18nProvider>
+        <StudioProvider
+          initialBootstrap={{
+            viewer: 'alice@laptop',
+            identities: INITIAL_IDENTITIES,
+            projects: INITIAL_PROJECTS,
+            threads: INITIAL_THREADS,
+          }}
+        >
+          <ConnectedWrapper>
+            <PostAttachments attachments={attachments} threadId="th-42" />
+          </ConnectedWrapper>
+        </StudioProvider>
+      </I18nProvider>,
+    );
+  });
+}
+
+describe('PostAttachments inline image, audio, and video rendering', () => {
+  it('fetches authorized blobs via apiDownloadBlob and renders image, audio, and video elements inline', async () => {
+    const shaImg = '1'.repeat(64);
+    const shaSvg = '2'.repeat(64);
+    const shaAudio = '3'.repeat(64);
+    const shaVideo = '4'.repeat(64);
+    const shaBin = '5'.repeat(64);
+
+    let seq = 0;
+    const createdMimeTypes: string[] = [];
+    vi.spyOn(URL, 'createObjectURL').mockImplementation((blob: Blob | MediaSource) => {
+      createdMimeTypes.push((blob as Blob).type);
+      return `blob:test-media-${++seq}`;
+    });
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    const dlSpy = vi.spyOn(httpClient, 'apiDownloadBlob').mockImplementation(async (sha: string) => {
+      return new Blob([`bytes-${sha.slice(0, 4)}`], { type: 'application/octet-stream' });
+    });
+
+    const attachments: Attachment[] = [
+      { name: 'chart.png', uri: `/fed/v1/blobs/${shaImg}`, path: 'chart.png', size: '12 KB', kind: 'image', isText: false, sha256: shaImg, mediaType: 'image/png', sizeBytes: 12000 },
+      { name: 'diagram.svg', uri: `/fed/v1/blobs/${shaSvg}`, path: 'diagram.svg', size: '4 KB', kind: 'image', isText: false, sha256: shaSvg, mediaType: 'image/svg+xml', sizeBytes: 4000 },
+      { name: 'voice.mp3', uri: `/fed/v1/blobs/${shaAudio}`, path: 'voice.mp3', size: '80 KB', kind: 'audio', isText: false, sha256: shaAudio, mediaType: 'audio/mpeg', sizeBytes: 80000 },
+      { name: 'clip.mp4', uri: `/fed/v1/blobs/${shaVideo}`, path: 'clip.mp4', size: '1.2 MB', kind: 'video', isText: false, sha256: shaVideo, mediaType: 'video/mp4', sizeBytes: 1200000 },
+      { name: 'archive.tar.zst', uri: `/fed/v1/blobs/${shaBin}`, path: 'archive.tar.zst', size: '2 MB', kind: 'binary', isText: false, sha256: shaBin, mediaType: 'application/zstd', sizeBytes: 2000000 },
+    ];
+
+    await renderConnected(attachments);
+
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll('img.cb-image-thumb')).toHaveLength(2);
+      expect(container.querySelector('audio.cb-audio-player')).toBeTruthy();
+      expect(container.querySelector('video.cb-video-player')).toBeTruthy();
+    });
+
+    expect(dlSpy).toHaveBeenCalledWith(shaImg, 'th-42');
+    expect(dlSpy).toHaveBeenCalledWith(shaSvg, 'th-42');
+    expect(dlSpy).toHaveBeenCalledWith(shaAudio, 'th-42');
+    expect(dlSpy).toHaveBeenCalledWith(shaVideo, 'th-42');
+    expect(dlSpy).not.toHaveBeenCalledWith(shaBin, 'th-42');
+
+    // Verify stamped MIME types include image/svg+xml, audio/mpeg, video/mp4
+    expect(createdMimeTypes).toContain('image/png');
+    expect(createdMimeTypes).toContain('image/svg+xml');
+    expect(createdMimeTypes).toContain('audio/mpeg');
+    expect(createdMimeTypes).toContain('video/mp4');
+
+    // Never emit unauthenticated /fed/v1/blobs src on media elements
+    const imgs = Array.from(container.querySelectorAll('img.cb-image-thumb'));
+    for (const img of imgs) {
+      expect(img.getAttribute('src')).toMatch(/^blob:test-media-/);
+    }
+    expect(container.querySelector('audio.cb-audio-player')?.getAttribute('src')).toMatch(/^blob:test-media-/);
+    expect(container.querySelector('video.cb-video-player')?.getAttribute('src')).toMatch(/^blob:test-media-/);
+
+    // Clicking an image card opens the in-page Carbon Modal lightbox rather than triggering a download
+    const imageBtn = container.querySelector('button.cb-image-card')!;
+    const callsBeforeClick = dlSpy.mock.calls.length;
+    await act(async () => {
+      imageBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(dlSpy.mock.calls.length).toBe(callsBeforeClick);
+    expect(document.body.querySelector('.cb-image-lightbox-img')?.getAttribute('src')).toMatch(/^blob:test-media-/);
+  });
+
+  it('defers auto-loading media larger than 32 MiB until the user clicks Load preview', async () => {
+    const shaBig = '9'.repeat(64);
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:big-video');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const dlSpy = vi.spyOn(httpClient, 'apiDownloadBlob').mockResolvedValue(new Blob(['vid'], { type: 'video/mp4' }));
+
+    await renderConnected([
+      {
+        name: 'recording.mp4',
+        uri: `/fed/v1/blobs/${shaBig}`,
+        path: 'recording.mp4',
+        size: '48.0 MB',
+        kind: 'video',
+        isText: false,
+        sha256: shaBig,
+        mediaType: 'video/mp4',
+        sizeBytes: AUTO_INLINE_MEDIA_MAX_BYTES + 1024,
+      },
+    ]);
+
+    expect(dlSpy).not.toHaveBeenCalled();
+    expect(container.querySelector('video.cb-video-player')).toBeNull();
+    const loadBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('48.0 MB'),
+    );
+    expect(loadBtn).toBeTruthy();
+
+    await act(async () => {
+      loadBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('video.cb-video-player')?.getAttribute('src')).toBe('blob:big-video');
+    });
+    expect(dlSpy).toHaveBeenCalledWith(shaBig, 'th-42');
+  });
+});

@@ -10,13 +10,10 @@ import { FastIconButton as IconButton, FastTabs } from '../../components/FastCar
 import { FloatingContextMenu, menuAction, type ContextMenuAction } from '../../components/FloatingContextMenu';
 import { matchesThreadIdentity } from '../../types/models';
 import {
-  Branch, Checkmark, ChevronDown, ChevronRight, Close, Code, Download,
-  Image as ImageIcon, Launch, Layers, ListChecked, Quotes, Reply, StopFilled,
+  Branch, Checkmark, ChevronDown, ChevronRight, Close,
+  Launch, Layers, ListChecked, Quotes, Reply, StopFilled,
 } from '@carbon/icons-react';
-import { apiDownloadBlob } from '../../api/httpClient';
-import { formatServiceErrorMessage } from '../../api/studioHelpers';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
-import { downloadBlobFile } from '../editor/editorUtils';
 import { useStudioDom } from '../../api/studioDomContext';
 import { timelineThread } from '../../lib/threadHistory';
 import { useSafeTimeout } from '../../lib/useTimers';
@@ -26,7 +23,6 @@ import { translateRunStatus } from '../../i18n/common';
 import { useI18n, useSliceT } from '../../i18n/index';
 import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
-import { getBlobDownloadUrl } from '../../lib/blobUri';
 import {
   formatVisibleAddress, formatVisibleName, prettifyComposerText, prettifyPlainTextMentions,
 } from '../../lib/identityPrettifier';
@@ -46,6 +42,7 @@ import type {
 } from '../../types/models';
 import { FuseReviewModal } from './FuseReviewModal';
 import { FuseSelectBar } from './FuseSelectBar';
+import { PostAttachments } from './PostAttachments';
 import { ScrollAnchorBoundary } from './ScrollAnchorBoundary';
 import { useFuseSelection } from './useFuseSelection';
 import { ExecutionGateHoldCard } from './ExecutionGateHoldCard';
@@ -77,7 +74,7 @@ interface TimelineTurnHandlers {
 
 function shouldAllowNativeContextMenu(e: ReactMouseEvent<HTMLElement>): boolean {
   if (e.shiftKey) return true;
-  if ((e.target as HTMLElement | null)?.closest('a, img')) return true;
+  if ((e.target as HTMLElement | null)?.closest('a, img, audio, video')) return true;
   if (typeof window !== 'undefined' && typeof window.getSelection === 'function') {
     const sel = window.getSelection();
     if (sel && sel.rangeCount > 0 && !sel.isCollapsed && sel.toString().trim()) {
@@ -286,101 +283,6 @@ const RunActivityItem = memo(function RunActivityItem({
   );
 });
 
-const PostAttachments = memo(function PostAttachments({
-  post, threadId, onError,
-}: { post: ThreadPostItem; threadId: string; onError: (err: TimelineError) => void }) {
-  const actions = useStudioActions();
-  const backendConnected = useStudioSelector((s) => s.backendConnected);
-  const { locale } = useI18n();
-  const t = useSliceT(THREAD_MESSAGES);
-  if (post.attachments.length === 0) return null;
-
-  const handleDownloadBlobClick = (
-    e: ReactMouseEvent<HTMLAnchorElement>,
-    sha256: string | undefined,
-    name: string,
-  ) => {
-    if (!backendConnected || !sha256) return;
-    e.preventDefault();
-    void apiDownloadBlob(sha256, threadId)
-      .then((blob) => downloadBlobFile(name || 'attachment.bin', blob))
-      .catch((err) => {
-        onError({ title: t('downloadFailedTitle'), message: formatServiceErrorMessage(err, locale) });
-      });
-  };
-
-  const imageAttachments = post.attachments
-    .map((att, idx) => {
-      if (att.kind !== 'image') return null;
-      const blobUrl = getBlobDownloadUrl(att.sha256);
-      return blobUrl ? { att, blobUrl, key: `img-${att.sha256 ?? att.name}-${idx}` } : null;
-    })
-    .filter((x): x is { att: (typeof post.attachments)[number]; blobUrl: string; key: string } => x !== null);
-
-  return (
-    <div className="dl-atts">
-      {imageAttachments.length > 0 && (
-        <div className="cb-image-gallery">
-          {imageAttachments.map(({ att, blobUrl, key }) => (
-            <a
-              key={key}
-              href={blobUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="cb-image-card"
-              title={att.name}
-              onClick={(e) => handleDownloadBlobClick(e, att.sha256, att.name || 'image.bin')}
-            >
-              <img src={blobUrl} alt={att.name} className="cb-image-thumb" loading="lazy" />
-            </a>
-          ))}
-        </div>
-      )}
-      <div className="cb-att-list">
-        {post.attachments.map((att, idx) => {
-          const blobUrl = getBlobDownloadUrl(att.sha256);
-          const isSnapshot = Boolean(att.format || att.fileCount !== undefined || att.baseCommit);
-          const key = `att-${att.sha256 ?? att.uri ?? att.name}-${idx}`;
-          const label = (
-            <>
-              <span className="cb-att-name">{att.name || att.path}</span>
-              <span className="cb-att-size">{att.size}</span>
-              {att.format && <Tag size="sm" type="cool-gray">{att.format}</Tag>}
-              {typeof att.fileCount === 'number' && <Tag size="sm" type="gray">{t('snapshotFileCountLabel', { count: att.fileCount })}</Tag>}
-              {att.baseCommit && <Tag size="sm" type="teal">{t('snapshotBaseCommitLabel', { commit: att.baseCommit.slice(0, 7) })}</Tag>}
-            </>
-          );
-          if (blobUrl) {
-            return (
-              <a
-                key={key}
-                href={blobUrl}
-                target="_blank"
-                rel="noreferrer"
-                download={att.kind === 'image' ? undefined : att.name}
-                className="gl-att-chip"
-                title={isSnapshot ? `${att.name} (${att.format ?? 'archive'})` : att.name}
-                data-blob-download={att.sha256 ?? blobUrl}
-                onClick={(e) => handleDownloadBlobClick(e, att.sha256, att.name || att.path || 'attachment.bin')}
-              >
-                {att.kind === 'image' ? <ImageIcon size={14} aria-hidden="true" /> : <Download size={14} aria-hidden="true" />}{label}
-              </a>
-            );
-          }
-          if (att.isText) {
-            return (
-              <button key={key} type="button" className="gl-att-chip" title={t('openAttachmentTitle', { path: att.path })} onClick={() => actions.openAttachmentInEditor(threadId, att.path)}>
-                <Code size={14} aria-hidden="true" />{label}
-              </button>
-            );
-          }
-          return <span key={key} className="gl-att-chip">{label}</span>;
-        })}
-      </div>
-    </div>
-  );
-});
-
 // Keep memoized rows independent of the stream's lazy child lookups. Retaining
 // those getters would keep an old copy of the entire reply tree alive per row.
 function turnContent(entry: StreamPostEntry, showDownstream: boolean) {
@@ -427,7 +329,7 @@ const TimelineTurn = memo(
     const [foldedOpen, setFoldedOpen] = useState(false);
 
     const handleDoubleClick = (e: ReactMouseEvent<HTMLElement>) => {
-      if (selectMode || !canTalk || (e.target as HTMLElement | null)?.closest('button, a, input, textarea, pre, code')) return;
+      if (selectMode || !canTalk || (e.target as HTMLElement | null)?.closest('button, a, input, textarea, pre, code, img, audio, video')) return;
       const sel = typeof window !== 'undefined' && typeof window.getSelection === 'function' ? window.getSelection() : null;
       if (sel && !sel.isCollapsed && sel.toString().trim()) return;
       handlers.reply(post, isChain);
@@ -608,6 +510,7 @@ const TimelineTurn = memo(
                             localSite={localSite}
                             onOpenFile={(path) => actions.openAttachmentInEditor(threadId, path)}
                           />
+                          <PostAttachments attachments={fp.attachments} threadId={threadId} onError={handlers.onError} />
                         </div>
                       </div>
                     ))}
@@ -616,7 +519,7 @@ const TimelineTurn = memo(
               </div>
             )}
 
-            <PostAttachments post={post} threadId={threadId} onError={handlers.onError} />
+            <PostAttachments attachments={post.attachments} threadId={threadId} onError={handlers.onError} />
 
             {hasSubItems && (
               <div className="dl-sub-items" aria-live="polite">

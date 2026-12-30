@@ -19,6 +19,22 @@ pub fn purge_staging_dir(staging_root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Outcome of opening a content-addressed blob stream with an optional RFC 9110 `Range` header.
+pub enum BlobRangeStream {
+    Full {
+        total_bytes: u64,
+        rx: tokio::sync::mpsc::Receiver<std::result::Result<Bytes, std::io::Error>>,
+    },
+    Partial {
+        total_bytes: u64,
+        slice: ByteRangeSlice,
+        rx: tokio::sync::mpsc::Receiver<std::result::Result<Bytes, std::io::Error>>,
+    },
+    Unsatisfiable {
+        total_bytes: u64,
+    },
+}
+
 #[derive(Clone)]
 pub struct BlobStore {
     op: Operator,
@@ -412,6 +428,125 @@ impl BlobStore {
         Ok(total_bytes)
     }
 
+    /// Open a 64 KiB chunk receiver for streaming reads with optional RFC 9110 `Range` / `If-Range`
+    /// handling. When `include_body` is `false` (for `HEAD`), returns exact range metadata with an
+    /// already-closed receiver without spawning a background OpenDAL reader task.
+    pub async fn open_range_chunk_receiver_with_options(
+        &self,
+        sha256: &str,
+        range_header: Option<&str>,
+        if_range_header: Option<&str>,
+        include_body: bool,
+    ) -> FedResult<Option<BlobRangeStream>> {
+        let expected = sha256.trim().to_ascii_lowercase();
+        let key = Self::blob_key(&expected)?;
+        let Some(total_bytes) = self.stat_size(&expected).await? else {
+            return Ok(None);
+        };
+        let etag = format!("\"{expected}\"");
+        let parsed = resolve_http_byte_range(range_header, if_range_header, Some(&etag), total_bytes);
+        if matches!(parsed, ParsedByteRange::Unsatisfiable) {
+            return Ok(Some(BlobRangeStream::Unsatisfiable { total_bytes }));
+        }
+
+        let (start_offset, end_exclusive, verify_full_sha, partial_slice) = match parsed {
+            ParsedByteRange::Full => (0, total_bytes, true, None),
+            ParsedByteRange::Partial(slice) => (
+                slice.start,
+                slice.end_inclusive + 1,
+                slice.start == 0 && slice.len() == total_bytes,
+                Some(slice),
+            ),
+            ParsedByteRange::Unsatisfiable => unreachable!(),
+        };
+
+        let rx = if !include_body {
+            let (_tx, rx) = tokio::sync::mpsc::channel(1);
+            rx
+        } else {
+            let op = self.op.clone();
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(async move {
+                let reader = match op.reader(&key).await {
+                    Ok(r) => r,
+                    Err(err) => {
+                        let _ = tx
+                            .send(Err(std::io::Error::other(format!(
+                                "OpenDAL reader failed for {expected}: {err}"
+                            ))))
+                            .await;
+                        return;
+                    }
+                };
+                let mut hasher = verify_full_sha.then(Sha256::new);
+                let mut offset = start_offset;
+                while offset < end_exclusive {
+                    let end = (offset + BLOB_STREAM_CHUNK_BYTES as u64).min(end_exclusive);
+                    match reader.read(offset..end).await {
+                        Ok(chunk) => {
+                            let bytes = chunk.to_bytes();
+                            if bytes.is_empty() {
+                                let _ = tx
+                                    .send(Err(std::io::Error::new(
+                                        std::io::ErrorKind::UnexpectedEof,
+                                        format!("Unexpected EOF reading blob {expected}"),
+                                    )))
+                                    .await;
+                                return;
+                            }
+                            if let Some(ref mut h) = hasher {
+                                h.update(&bytes);
+                            }
+                            offset += bytes.len() as u64;
+                            if tx.send(Ok(bytes)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(Err(std::io::Error::other(format!(
+                                    "OpenDAL read failed for {expected}: {err}"
+                                ))))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+                if let Some(h) = hasher {
+                    let actual = hex::encode(h.finalize());
+                    if actual != expected {
+                        let _ = tx
+                            .send(Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("Stored blob {expected} integrity mismatch (got {actual})"),
+                            )))
+                            .await;
+                    }
+                }
+            });
+            rx
+        };
+
+        Ok(Some(match partial_slice {
+            Some(slice) => BlobRangeStream::Partial {
+                total_bytes,
+                slice,
+                rx,
+            },
+            None => BlobRangeStream::Full { total_bytes, rx },
+        }))
+    }
+
+    /// Open a 64 KiB chunk receiver for streaming reads with optional RFC 9110 byte-range slicing.
+    pub async fn open_range_chunk_receiver(
+        &self,
+        sha256: &str,
+        range_header: Option<&str>,
+    ) -> FedResult<Option<BlobRangeStream>> {
+        self.open_range_chunk_receiver_with_options(sha256, range_header, None, true)
+            .await
+    }
+
     /// Open a 64 KiB chunk receiver for streaming verified reads without buffering the blob in memory.
     pub async fn open_chunk_receiver(
         &self,
@@ -422,69 +557,10 @@ impl BlobStore {
             tokio::sync::mpsc::Receiver<std::result::Result<Bytes, std::io::Error>>,
         )>,
     > {
-        let expected = sha256.trim().to_ascii_lowercase();
-        let key = Self::blob_key(&expected)?;
-        let Some(total_bytes) = self.stat_size(&expected).await? else {
-            return Ok(None);
-        };
-        let op = self.op.clone();
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tokio::spawn(async move {
-            let reader = match op.reader(&key).await {
-                Ok(r) => r,
-                Err(err) => {
-                    let _ = tx
-                        .send(Err(std::io::Error::other(format!(
-                            "OpenDAL reader failed for {expected}: {err}"
-                        ))))
-                        .await;
-                    return;
-                }
-            };
-            let mut hasher = Sha256::new();
-            let mut offset = 0u64;
-            while offset < total_bytes {
-                let end = (offset + BLOB_STREAM_CHUNK_BYTES as u64).min(total_bytes);
-                match reader.read(offset..end).await {
-                    Ok(chunk) => {
-                        let bytes = chunk.to_bytes();
-                        if bytes.is_empty() {
-                            let _ = tx
-                                .send(Err(std::io::Error::new(
-                                    std::io::ErrorKind::UnexpectedEof,
-                                    format!("Unexpected EOF reading blob {expected}"),
-                                )))
-                                .await;
-                            return;
-                        }
-                        hasher.update(&bytes);
-                        offset += bytes.len() as u64;
-                        if tx.send(Ok(bytes)).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(err) => {
-                        let _ = tx
-                            .send(Err(std::io::Error::other(format!(
-                                "OpenDAL read failed for {expected}: {err}"
-                            ))))
-                            .await;
-                        return;
-                    }
-                }
-            }
-            let actual = hex::encode(hasher.finalize());
-            if actual != expected {
-                let _ = tx
-                    .send(Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("Stored blob {expected} integrity mismatch (got {actual})"),
-                    )))
-                    .await;
-            }
-        });
-
-        Ok(Some((total_bytes, rx)))
+        Ok(match self.open_range_chunk_receiver(sha256, None).await? {
+            Some(BlobRangeStream::Full { total_bytes, rx }) => Some((total_bytes, rx)),
+            _ => None,
+        })
     }
 
     /// Open a 64 KiB chunk stream for HTTP responses without buffering the blob in memory.
@@ -545,6 +621,39 @@ mod tests {
             .unwrap();
         assert_eq!(copied, big_payload.len() as u64);
         assert_eq!(std::fs::read(&big_dest).unwrap(), big_payload);
+
+        // Verify byte-range slicing across 64 KiB chunk boundaries and suffix / 416 cases
+        for (hdr, expected_slice) in [
+            ("bytes=0-1", &big_payload[0..2]),
+            ("bytes=65530-65550", &big_payload[65530..65551]),
+            ("bytes=-17", &big_payload[big_payload.len() - 17..]),
+        ] {
+            let Some(BlobRangeStream::Partial {
+                total_bytes,
+                slice,
+                mut rx,
+            }) = store
+                .open_range_chunk_receiver(&big_hash, Some(hdr))
+                .await
+                .unwrap()
+            else {
+                panic!("expected Partial for {hdr}");
+            };
+            assert_eq!(total_bytes, big_payload.len() as u64);
+            assert_eq!(slice.len(), expected_slice.len() as u64);
+            let mut got = Vec::new();
+            while let Some(chunk) = rx.recv().await {
+                got.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(got.as_slice(), expected_slice, "mismatch for {hdr}");
+        }
+        assert!(matches!(
+            store
+                .open_range_chunk_receiver(&big_hash, Some("bytes=999999-"))
+                .await
+                .unwrap(),
+            Some(BlobRangeStream::Unsatisfiable { .. })
+        ));
 
         assert!(matches!(
             store.put_file_streaming(&big_src, None, 1024).await,

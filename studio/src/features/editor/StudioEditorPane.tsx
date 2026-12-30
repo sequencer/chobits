@@ -1,11 +1,12 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { Button, InlineNotification } from '@carbon/react';
+import { Button, InlineLoading, InlineNotification } from '@carbon/react';
 import { FastTag as Tag } from '../../components/FastCarbon';
 import { NoDataEmptyState } from '@carbon/ibm-products';
 import '../../lib/carbonSetup';
 import '../../styles/carbon-empty-states.scss';
+import '../../styles/carbon-inline-loading.scss';
 import '../../styles/carbon-modal.scss';
-import { At, Book, ChevronDown, ChevronUp, Close, Code, Column, Compare, Copy, Download, FolderOpen, OpenPanelLeft, Pin, Renew, SplitScreen, TextWrap } from '@carbon/icons-react';
+import { At, Book, ChevronDown, ChevronUp, Close, Code, Column, Compare, Copy, Download, FolderOpen, OpenPanelLeft, Pin, Renew, SplitScreen, TextWrap, Video, VolumeUp } from '@carbon/icons-react';
 import { apiDownloadWorkspaceFile } from '../../api/httpClient';
 import { formatServiceErrorMessage } from '../../api/studioHelpers';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
@@ -18,6 +19,8 @@ import { deriveWorkspaceGitRepos, utf8ByteLength } from '../../files/workspaceGi
 import { useI18n, useSliceT } from '../../i18n';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
+import { THREAD_MESSAGES } from '../../i18n/threadMessages';
+import { resolveSafeMediaInfo, useMediaObjectUrl, type SafeMediaInfo } from '../../lib/mediaPreview';
 import { computeEffectiveFileBrowserWidth, PANEL_SIZE_BOUNDS } from '../../lib/panelSizing';
 import { useSafeTimeout } from '../../lib/useTimers';
 import { formatWorkspaceLink } from '../../lib/workspaceLink';
@@ -64,6 +67,156 @@ const EMPTY_FILES: WorkspaceFile[] = [];
 const EMPTY_STRINGS: string[] = [];
 
 type MarkdownViewMode = 'code' | 'split' | 'preview';
+
+const WorkspaceMediaPreview = memo(function WorkspaceMediaPreview({
+  threadId,
+  file,
+  media,
+  byteSize,
+  dark,
+  backendConnected,
+  downloading,
+  onDownload,
+}: {
+  threadId: string;
+  file: WorkspaceFile;
+  media: SafeMediaInfo;
+  byteSize: number;
+  dark: boolean;
+  backendConnected: boolean;
+  downloading: boolean;
+  onDownload: () => void;
+}) {
+  const { locale } = useI18n();
+  const t = useSliceT(PANEL_MESSAGES);
+  const tThread = useSliceT(THREAD_MESSAGES);
+  const git = useSliceT(REPOSITORY_MESSAGES);
+  const name = basename(file.path);
+  const cacheKey = backendConnected
+    ? `ws:${threadId}:${file.path}:${file.etag ?? file.updatedAt}:${media.mimeType}`
+    : null;
+
+  const loader = useCallback(
+    () => apiDownloadWorkspaceFile(threadId, file.path),
+    [file.path, threadId],
+  );
+  const formatErr = useCallback(
+    (err: unknown) => formatServiceErrorMessage(err, locale),
+    [locale],
+  );
+
+  const stream = useMemo(
+    () =>
+      backendConnected
+        ? { source: 'ws' as const, threadId, path: file.path, version: file.etag ?? file.updatedAt }
+        : null,
+    [backendConnected, file.etag, file.path, file.updatedAt, threadId],
+  );
+
+  const { status, url, error, containerRef, loadNow, retry, onMediaError } = useMediaObjectUrl({
+    cacheKey,
+    mimeType: media.mimeType,
+    enabled: backendConnected,
+    fallbackUrl: null,
+    sizeBytes: file.sizeBytes,
+    lazy: false,
+    stream,
+    loader,
+    formatError: formatErr,
+  });
+
+  return (
+    <div
+      ref={containerRef}
+      className="cb-editor-media-panel"
+      data-testid="editor-media-panel"
+      data-media-kind={media.kind}
+    >
+      <div className="cb-editor-media-stage">
+        {!backendConnected ? (
+          <div className="cb-editor-media-state">
+            <img className="cb-editor-binary-icon" src={iconUrl(fileIconName(name), dark)} alt="" />
+            <p className="cb-editor-binary-hint">{t('nonTextFileHint')}</p>
+          </div>
+        ) : status === 'ready' && url ? (
+          media.kind === 'image' ? (
+            <img src={url} alt={name} className="cb-editor-media-image" onError={onMediaError} />
+          ) : media.kind === 'audio' ? (
+            <div className="cb-editor-media-audio-wrap">
+              <div className="cb-editor-media-audio-head">
+                <VolumeUp size={20} aria-hidden="true" />
+                <span className="cb-att-name">{name}</span>
+              </div>
+              <audio controls preload="metadata" src={url} className="cb-editor-media-audio" aria-label={name} onError={onMediaError} />
+            </div>
+          ) : (
+            <video controls preload="metadata" playsInline src={url} className="cb-editor-media-video" aria-label={name} onError={onMediaError} />
+          )
+        ) : status === 'deferred' ? (
+          <div className="cb-editor-media-state">
+            {media.kind === 'audio' ? (
+              <VolumeUp size={24} aria-hidden="true" />
+            ) : media.kind === 'video' ? (
+              <Video size={24} aria-hidden="true" />
+            ) : (
+              <img className="cb-editor-binary-icon" src={iconUrl(fileIconName(name), dark)} alt="" />
+            )}
+            <Button kind="tertiary" size="sm" onClick={loadNow}>
+              {tThread('mediaLoadPreviewBtn', { size: formatSize(byteSize) })}
+            </Button>
+          </div>
+        ) : status === 'error' ? (
+          <div className="cb-editor-media-state">
+            <p className="cb-editor-binary-hint">{error || tThread('mediaLoadErrorTitle')}</p>
+            <Button kind="ghost" size="sm" renderIcon={Renew} onClick={retry}>
+              {git('retry')}
+            </Button>
+          </div>
+        ) : (
+          <div className="cb-editor-media-state">
+            <InlineLoading status="active" description={tThread('mediaLoadingLabel')} />
+          </div>
+        )}
+      </div>
+      <dl className="cb-editor-binary-meta">
+        <div>
+          <dt>{t('fileSizeLabel')}</dt>
+          <dd className="mono">{formatSize(byteSize)}</dd>
+        </div>
+        {file.etag && (
+          <div>
+            <dt>{t('fileEtagLabel')}</dt>
+            <dd className="mono">{file.etag}</dd>
+          </div>
+        )}
+      </dl>
+      <Button
+        kind="primary"
+        size="sm"
+        renderIcon={Download}
+        disabled={downloading}
+        onClick={onDownload}
+      >
+        {t('tabDownloadFile')}
+      </Button>
+    </div>
+  );
+});
+
+const SvgTextPreview = memo(function SvgTextPreview({ text, name }: { text: string; name: string }) {
+  const src = useMemo(
+    () => `data:image/svg+xml;charset=utf-8,${encodeURIComponent(text)}`,
+    [text],
+  );
+
+  return (
+    <div className="cb-editor-media-panel" data-testid="editor-svg-preview">
+      <div className="cb-editor-media-stage">
+        <img src={src} alt={name} className="cb-editor-media-image" />
+      </div>
+    </div>
+  );
+});
 
 function loadSavedFontSize(): number {
   try {
@@ -124,13 +277,22 @@ export const StudioEditorPane = memo(function StudioEditorPane({
   const activeHead = activePath ? gitModel.getHeadText(activePath) : undefined;
   const activeDeleted = Boolean(activePath && !activeFile && activeHead !== undefined);
   const isNonTextOrOversized = Boolean(activeFile && (activeFile.isBinary || activeFile.tooLarge));
+  const activeMedia = useMemo(
+    () => (activePath && activeFile && !activeDeleted ? resolveSafeMediaInfo(activePath) : null),
+    [activeDeleted, activeFile, activePath],
+  );
+  const isBinaryMedia = Boolean(
+    isNonTextOrOversized && activeFile && activeMedia && activeMedia.mimeType !== 'image/svg+xml',
+  );
   const activeChange = activePath ? marks.change(`${repoRoot}/${activePath}`) : undefined;
   const comparing = Boolean(activePath && !isNonTextOrOversized && (activeDeleted || (activeHead !== undefined && Boolean(s.compareMap?.[activePath]))));
 
   const isMarkdown = Boolean(activePath && !isNonTextOrOversized && /\.(md|markdown|mdx)$/i.test(activePath));
+  const isSvg = Boolean(activePath && !isNonTextOrOversized && /\.svg$/i.test(activePath));
+  const isPreviewableText = isMarkdown || isSvg;
   const [mdSplitMap, setMdSplitMap] = useState<Record<string, boolean>>({});
   const activeMdKey = activePath ? `${thread.id}::${activePath}` : '';
-  const markdownMode: MarkdownViewMode = !isMarkdown || activeDeleted || comparing
+  const markdownMode: MarkdownViewMode = !isPreviewableText || activeDeleted || comparing
     ? 'code' : mdSplitMap[activeMdKey] ? 'split' : (activePath ? (s.mdPreviewMap?.[activePath] ?? true) : false) ? 'preview' : 'code';
 
   const setMarkdownMode = (mode: MarkdownViewMode) => {
@@ -286,7 +448,9 @@ export const StudioEditorPane = memo(function StudioEditorPane({
       />
     </Suspense>
   ) : null;
-  const mdPreview = (
+  const mdPreview = isSvg && activePath ? (
+    <SvgTextPreview text={activeText} name={basename(activePath)} />
+  ) : (
     <div className="cb-code-preview" style={{ '--editor-font-size': `${fontSize}px` } as CSSProperties}>
       <div className="cb-code-preview-inner"><GfmMarkdown text={activeText} /></div>
     </div>
@@ -422,11 +586,11 @@ export const StudioEditorPane = memo(function StudioEditorPane({
                 </div>
 
                 <div className="cb-editor-toolbar-actions">
-                  {isMarkdown && !activeDeleted && !comparing && (
-                    <div className="cb-editor-toolbar-group" role="group" aria-label={t('tabPreviewMd')}>
+                  {isPreviewableText && !activeDeleted && !comparing && (
+                    <div className="cb-editor-toolbar-group" role="group" aria-label={t(isSvg ? 'tabPreviewSvg' : 'tabPreviewMd')}>
                       <ToolBtn icon={Code} label={t('tabEditFile')} isSelected={markdownMode === 'code'} onClick={() => setMarkdownMode('code')} />
-                      <ToolBtn icon={SplitScreen} label={mdSplitLabel} isSelected={markdownMode === 'split'} onClick={() => setMarkdownMode('split')} />
-                      <ToolBtn icon={Book} label={t('tabPreviewMd')} isSelected={markdownMode === 'preview'} onClick={() => setMarkdownMode('preview')} />
+                      <ToolBtn icon={SplitScreen} label={isSvg ? t('tabSplitSvg') : mdSplitLabel} isSelected={markdownMode === 'split'} onClick={() => setMarkdownMode('split')} />
+                      <ToolBtn icon={Book} label={t(isSvg ? 'tabPreviewSvg' : 'tabPreviewMd')} isSelected={markdownMode === 'preview'} onClick={() => setMarkdownMode('preview')} />
                     </div>
                   )}
                   {comparing && (
@@ -458,7 +622,18 @@ export const StudioEditorPane = memo(function StudioEditorPane({
                 </div>
               )}
 
-              {isNonTextOrOversized && activeFile ? (
+              {isBinaryMedia && activeFile && activeMedia ? (
+                <WorkspaceMediaPreview
+                  threadId={thread.id}
+                  file={activeFile}
+                  media={activeMedia}
+                  byteSize={activeByteSize}
+                  dark={dark}
+                  backendConnected={s.backendConnected}
+                  downloading={downloadingPath === activeFile.path}
+                  onDownload={() => void handleDownloadFile(activeFile)}
+                />
+              ) : isNonTextOrOversized && activeFile ? (
                 <div className="cb-editor-binary-panel" data-testid="editor-binary-panel">
                   <img className="cb-editor-binary-icon" src={iconUrl(fileIconName(basename(activeFile.path)), dark)} alt="" />
                   <h4 className="cb-editor-binary-title">

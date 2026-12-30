@@ -1,4 +1,5 @@
 import { appendRunActivity } from './runStream';
+import { resolveSafeMediaInfo } from '../lib/mediaTypes';
 import type {
   Attachment,
   ExecutionGateHold,
@@ -32,9 +33,10 @@ function formatBytesHuman(bytes: number): string {
 }
 
 function classifyBlobKind(name: string, mediaType: string): { kind: Attachment['kind']; isText: boolean } {
+  const media = resolveSafeMediaInfo(name, mediaType);
+  if (media) return { kind: media.kind, isText: false };
   const lower = name.toLowerCase();
   const mt = mediaType.toLowerCase();
-  if (mt.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg|bmp|ico)$/.test(lower)) return { kind: 'image', isText: false };
   if (/\.(diff|patch)$/.test(lower)) return { kind: 'diff', isText: true };
   if (/\.(ts|tsx|js|jsx|mjs|cjs|rs|py|go|java|c|cc|cpp|h|hpp|sv|svh|v|sh|nix|sql|css|scss|html|json|toml|ya?ml|xml)$/.test(lower)) return { kind: 'code', isText: true };
   if (mt.startsWith('text/') || mt === 'application/json' || mt === 'application/xml' || /\.(txt|md|mdx|log|csv|ini|conf)$/.test(lower)) return { kind: 'text', isText: true };
@@ -109,10 +111,20 @@ export function normalizeAttachmentFromWire(raw: unknown): Attachment {
         ? `/fed/v1/blobs/${sha256.toLowerCase()}`
         : name;
   const classified = classifyBlobKind(name, mediaType);
-  const kind =
-    obj.kind === 'code' || obj.kind === 'diff' || obj.kind === 'text' || obj.kind === 'image' || obj.kind === 'binary'
+  const rawKind =
+    obj.kind === 'code' ||
+    obj.kind === 'diff' ||
+    obj.kind === 'text' ||
+    obj.kind === 'image' ||
+    obj.kind === 'audio' ||
+    obj.kind === 'video' ||
+    obj.kind === 'binary'
       ? obj.kind
       : classified.kind;
+  const kind =
+    rawKind === 'binary' && (classified.kind === 'image' || classified.kind === 'audio' || classified.kind === 'video')
+      ? classified.kind
+      : rawKind;
   const isText = typeof obj.isText === 'boolean' ? obj.isText : classified.isText;
   const size = typeof obj.size === 'string' && obj.size.trim() ? obj.size : formatBytesHuman(sizeBytes);
   const format = typeof obj.format === 'string' ? obj.format : undefined;

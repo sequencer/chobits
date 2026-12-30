@@ -24,6 +24,7 @@ import { formatLocalDateTime } from '../../lib/localTime';
 import { extractSiteFromAddress, MarkdownBody } from '../../lib/markdownRenderer';
 import { resolveThreadFuseAgents } from '../../lib/threadSummaryController';
 import type { FuseReviewComment, ThreadFuseDraft, ThreadPostItem } from '../../types/models';
+import { PostAttachments } from './PostAttachments';
 import '../../styles/carbon-modal.scss';
 import '../../styles/carbon-form-controls.scss';
 import '../../styles/carbon-inline-loading.scss';
@@ -314,6 +315,11 @@ export const FuseReviewModal = memo(function FuseReviewModal({
                           authorSite={extractSiteFromAddress(sp.author)}
                           localSite={localSite}
                           onOpenFile={(path) => actions.openAttachmentInEditor(threadId, path)}
+                        />
+                        <PostAttachments
+                          attachments={sp.attachments}
+                          threadId={threadId}
+                          onError={(err) => setLocalError(`${err.title}: ${err.message}`)}
                         />
                       </div>
                     </div>

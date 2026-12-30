@@ -845,7 +845,7 @@ export interface WorkspaceUploadResult {
   tooLarge?: boolean;
 }
 
-interface CachedWorkspaceReadGrant {
+export interface CachedWorkspaceReadGrant {
   grant: string;
   expiresAtMs: number;
   origin: string;
@@ -1051,7 +1051,7 @@ function parseGrantExpiryMs(expiresAt: string): number {
   return Date.now() + READ_GRANT_FALLBACK_TTL_MS;
 }
 
-async function getWorkspaceReadGrant(threadId: string, forceRefresh = false): Promise<CachedWorkspaceReadGrant> {
+export async function getWorkspaceReadGrant(threadId: string, forceRefresh = false): Promise<CachedWorkspaceReadGrant> {
   if (studioServiceOrigins.aigisOrigin === null) {
     throw new ApiError(503, 'Aigis service is disabled on this site', {
       code: 'aigis_unavailable',
@@ -1582,8 +1582,10 @@ export async function apiUploadBlob(file: File, threadId?: string): Promise<Atta
   return normalizeAttachmentFromWire({ ...manifest, uri: undefined });
 }
 
-export async function apiDownloadBlob(sha256: string, threadId: string): Promise<Blob> {
-  if (typeof fetch !== 'function') throw new Error('fetch is unavailable in this environment');
+export async function requestBlobReadGrant(
+  sha256: string,
+  threadId: string,
+): Promise<CachedWorkspaceReadGrant> {
   const sha = sha256.trim().toLowerCase();
   const path = `/fed/v1/blobs/${enc(sha)}`;
   const granted = await requestStudioGrant({
@@ -1593,10 +1595,21 @@ export async function apiDownloadBlob(sha256: string, threadId: string): Promise
     query: {},
     threadId,
   });
-  const origin = resolveDirectOrigin('babylon', granted.origin);
+  return {
+    grant: granted.grant,
+    expiresAtMs: parseGrantExpiryMs(granted.expiresAt),
+    origin: resolveDirectOrigin('babylon', granted.origin),
+  };
+}
+
+export async function apiDownloadBlob(sha256: string, threadId: string): Promise<Blob> {
+  if (typeof fetch !== 'function') throw new Error('fetch is unavailable in this environment');
+  const sha = sha256.trim().toLowerCase();
+  const path = `/fed/v1/blobs/${enc(sha)}`;
+  const { grant, origin } = await requestBlobReadGrant(sha, threadId);
   const url = `${origin}${path}`;
   const headers: Record<string, string> = {
-    Authorization: `Bearer ${granted.grant}`,
+    Authorization: `Bearer ${grant}`,
   };
   const captureId = recordHttpStart({ method: 'GET', url, requestHeaders: headers });
   let res: Response;

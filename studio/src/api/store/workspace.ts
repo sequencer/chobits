@@ -142,6 +142,7 @@ export function createWorkspaceActions({
               contentLoaded: false,
             });
             openTab();
+            void loadThreadWorkspace(threadId);
             return;
           }
           setWorkspaceFileErrorByThread((prev) => ({

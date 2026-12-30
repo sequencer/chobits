@@ -10,6 +10,7 @@ import { canManageProjectHelper, getThreadAccessHelper, projectPlanOwners } from
 import { COMMON_MESSAGES } from '../i18n/common';
 import { tStore } from '../i18n/storeMessages';
 import { formatMentionHandle } from '../lib/identityPrettifier';
+import { resolveSafeMediaInfo } from '../lib/mediaTypes';
 import { validateWorkspaceUploadPath } from '../lib/workspaceLink';
 import {
   isThreadPlan, normalizeTriggerPolicy, type AgentTriggerPolicy, type ApprovalHistoryItem, type Cronjob,
@@ -128,10 +129,9 @@ async function rawBodyToBytes(rawBody: unknown): Promise<Uint8Array> {
 }
 
 function guessDemoMediaType(name: string): string {
+  const media = resolveSafeMediaInfo(name);
+  if (media) return media.mimeType;
   const lower = name.toLowerCase();
-  if (lower.endsWith('.png')) return 'image/png';
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
-  if (lower.endsWith('.svg')) return 'image/svg+xml';
   if (lower.endsWith('.json')) return 'application/json';
   if (lower.endsWith('.md')) return 'text/markdown';
   if (lower.endsWith('.diff') || lower.endsWith('.patch')) return 'text/x-diff';

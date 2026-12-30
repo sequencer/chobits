@@ -1,8 +1,11 @@
-import { useMemo, useState } from 'react';
-import { Button, Layer, Link, Search, Tag, Tile, preview__IconIndicator as IconIndicator } from '@carbon/react';
+import { useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import { Button, InlineNotification, Layer, Link, Search, Tag, Tile, preview__IconIndicator as IconIndicator } from '@carbon/react';
 import { Attachment, Book, Download, Pin, PinFilled } from '@carbon/icons-react';
+import { apiDownloadBlob } from '../../api/httpClient';
+import { formatServiceErrorMessage } from '../../api/studioHelpers';
 import { useStudioActions, useStudioSelector } from '../../api/studioContext';
-import { useSliceT } from '../../i18n';
+import { useI18n, useSliceT } from '../../i18n';
+import { downloadBlobFile } from '../editor/editorUtils';
 import { PROJECT_KNOWLEDGE_MESSAGES } from '../../i18n/projectKnowledgeMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { getBlobDownloadUrl } from '../../lib/blobUri';
@@ -117,32 +120,72 @@ function WikiResources({ pages, projectId, storageKey }: { pages: ProjectWikiPag
 }
 
 function ArtifactList({ artifacts }: { artifacts: ReturnType<typeof recentArtifacts> }) {
+  const backendConnected = useStudioSelector((s) => s.backendConnected);
+  const { locale } = useI18n();
   const t = useSliceT(PROJECT_KNOWLEDGE_MESSAGES);
   const threadText = useSliceT(THREAD_MESSAGES);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+
+  const handleBlobClick = (
+    event: ReactMouseEvent<HTMLAnchorElement>,
+    threadId: string,
+    sha256: string | undefined,
+    name: string,
+  ) => {
+    if (!backendConnected || !sha256) return;
+    event.preventDefault();
+    setDownloadError(null);
+    void apiDownloadBlob(sha256, threadId)
+      .then((blob) => downloadBlobFile(name || 'attachment.bin', blob))
+      .catch((err) => setDownloadError(formatServiceErrorMessage(err, locale)));
+  };
+
   return (
-    <ul className="cb-knowledge-artifacts">
-      {artifacts.map(({ thread, post, file, index, agreement }) => {
-        const blobUrl = getBlobDownloadUrl(file.sha256);
-        return (
-          <li key={thread.id + ':' + post.seq + ':' + index}>
-            <Attachment size={16} aria-hidden="true" />
-            <div>
-              <div className="cb-knowledge-meta">
-                {blobUrl ? <Link href={blobUrl} download={file.name} renderIcon={Download}
-                  aria-label={threadText('attachmentDownloadLabel') + ' ' + file.name}>{file.name}</Link> : <strong>{file.name}</strong>}
-                <span>{file.size}</span>
-                <span>{formatVisibleAddress(post.author)}</span>
-                <span>{formatLocalDate(post.createdAt)}</span>
+    <>
+      {downloadError && (
+        <InlineNotification
+          kind="error"
+          lowContrast
+          title={threadText('downloadFailedTitle')}
+          subtitle={downloadError}
+          onCloseButtonClick={() => setDownloadError(null)}
+        />
+      )}
+      <ul className="cb-knowledge-artifacts">
+        {artifacts.map(({ thread, post, file, index, agreement }) => {
+          const blobUrl = getBlobDownloadUrl(file.sha256);
+          return (
+            <li key={thread.id + ':' + post.seq + ':' + index}>
+              <Attachment size={16} aria-hidden="true" />
+              <div>
+                <div className="cb-knowledge-meta">
+                  {blobUrl ? (
+                    <Link
+                      href={blobUrl}
+                      download={file.name}
+                      renderIcon={Download}
+                      aria-label={threadText('attachmentDownloadLabel') + ' ' + file.name}
+                      onClick={(event: ReactMouseEvent<HTMLAnchorElement>) =>
+                        handleBlobClick(event, thread.id, file.sha256, file.name)
+                      }
+                    >
+                      {file.name}
+                    </Link>
+                  ) : <strong>{file.name}</strong>}
+                  <span>{file.size}</span>
+                  <span>{formatVisibleAddress(post.author)}</span>
+                  <span>{formatLocalDate(post.createdAt)}</span>
+                </div>
+                <SourceLink thread={thread} seq={agreement ?? post.seq} />
+                {agreement && <div className="cb-knowledge-meta">
+                  {t('folded', { seq: post.seq, action: threadText('fuseIncludeFoldedLabel') })}
+                </div>}
               </div>
-              <SourceLink thread={thread} seq={agreement ?? post.seq} />
-              {agreement && <div className="cb-knowledge-meta">
-                {t('folded', { seq: post.seq, action: threadText('fuseIncludeFoldedLabel') })}
-              </div>}
-            </div>
-          </li>
-        );
-      })}
-    </ul>
+            </li>
+          );
+        })}
+      </ul>
+    </>
   );
 }
 

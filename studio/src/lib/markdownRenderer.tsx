@@ -38,6 +38,7 @@ import {
   useStudioStreamdownPlugins,
 } from './streamdownPlugins';
 import { toHeadingSlug } from './wikiToc';
+import { classifyExternalHttpsMediaKind } from './mediaTypes';
 import { extractSiteFromAddress, parseWorkspaceLink } from './workspaceLink';
 
 export { InlineMentionText, renderMentionNode, extractSiteFromAddress };
@@ -423,6 +424,32 @@ const MarkdownImage: Components['img'] = function MarkdownImage({ src, alt, titl
   if (!verdict.allowed) return null;
   const cleanAlt = alt ? stripAddressUuids(alt) : '';
   const cleanTitle = title ? stripAddressUuids(title) : undefined;
+  const mediaKind = classifyExternalHttpsMediaKind(src);
+  if (mediaKind === 'video') {
+    return (
+      <video
+        src={src}
+        controls
+        preload="metadata"
+        playsInline
+        title={cleanTitle || cleanAlt || undefined}
+        aria-label={cleanAlt || cleanTitle || undefined}
+        className="md-video"
+      />
+    );
+  }
+  if (mediaKind === 'audio') {
+    return (
+      <audio
+        src={src}
+        controls
+        preload="metadata"
+        title={cleanTitle || cleanAlt || undefined}
+        aria-label={cleanAlt || cleanTitle || undefined}
+        className="md-audio"
+      />
+    );
+  }
   const imgEl = (
     <img
       src={src}

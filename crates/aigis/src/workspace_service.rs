@@ -8,7 +8,9 @@
 use crate::preview::PreviewManager;
 use crate::repositories;
 use crate::workspace_fs::{self, WorkspaceFileDto, WorkspaceGitRepoDto, WorkspaceTreeDto};
-use chobits_protocol::blobs::BLOB_STREAM_CHUNK_BYTES;
+use chobits_protocol::blobs::{
+    BLOB_STREAM_CHUNK_BYTES, ByteRangeSlice, ParsedByteRange, resolve_http_byte_range,
+};
 use chobits_protocol::service_boundaries::{
     BoxFuture, DirIdentity, GitCredentials, PrepareCheckoutSpec, PrepareWorkspaceOutcome,
     ProbeRepositoryReq, ProbeRepositoryResp, ServiceReadyState, StagedWorkspaceCheckout,
@@ -25,6 +27,19 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 const STAGE_PREFIX: &str = ".init-stage-";
+
+/// Outcome of opening a raw workspace file stream with an optional RFC 9110 `Range` header.
+pub enum WorkspaceBinaryRangeStream {
+    Full(WorkspaceBinaryReadStream),
+    Partial {
+        stream: WorkspaceBinaryReadStream,
+        slice: ByteRangeSlice,
+    },
+    Unsatisfiable {
+        size_bytes: u64,
+        etag: String,
+    },
+}
 
 /// In-process Workspace Service backed by a local filesystem root (`<workspaces_dir>`).
 #[derive(Clone)]
@@ -207,6 +222,99 @@ fn cleanup_temp_uploads_in_workspace(ws_dir: &Path) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
+    }
+}
+
+impl LocalWorkspaceService {
+    pub async fn read_binary_file_range(
+        &self,
+        workspace_id: String,
+        rel_path: String,
+        range_header: Option<&str>,
+        if_range_header: Option<&str>,
+        include_body: bool,
+    ) -> FedResult<WorkspaceBinaryRangeStream> {
+        self.require_root_available().await?;
+        // Hold per-workspace lock ONLY while opening the `openat2`-contained file handle;
+        // release it before SHA-256 ETag hashing and range streaming so large media reads
+        // cannot head-of-line block concurrent file listings, editor reads, or Git status.
+        let (file, clean_rel) = {
+            let lock = self.workspace_lock(&workspace_id);
+            let _guard = lock.lock().await;
+            workspace_fs::open_contained_workspace_binary_handle(
+                &self.workspaces_dir,
+                &workspace_id,
+                &rel_path,
+            )
+            .await?
+        };
+        let opened = workspace_fs::hash_and_rewind_opened_workspace_file(file, clean_rel).await?;
+
+        let clean_rel = opened.clean_rel;
+        let size_bytes = opened.size_bytes;
+        let etag = opened.etag;
+        let parsed = resolve_http_byte_range(range_header, if_range_header, Some(&etag), size_bytes);
+        if matches!(parsed, ParsedByteRange::Unsatisfiable) {
+            return Ok(WorkspaceBinaryRangeStream::Unsatisfiable { size_bytes, etag });
+        }
+
+        let (start_offset, read_len, partial_slice) = match parsed {
+            ParsedByteRange::Full => (0, size_bytes, None),
+            ParsedByteRange::Partial(slice) => (slice.start, slice.len(), Some(slice)),
+            ParsedByteRange::Unsatisfiable => unreachable!(),
+        };
+
+        let rx = if !include_body {
+            drop(opened.file);
+            let (_tx, rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(1);
+            rx
+        } else {
+            let mut async_file = tokio::fs::File::from_std(opened.file);
+            let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(4);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncSeekExt};
+                if start_offset > 0
+                    && let Err(err) = async_file.seek(std::io::SeekFrom::Start(start_offset)).await
+                {
+                    let _ = tx.send(Err(err)).await;
+                    return;
+                }
+                let mut remaining = read_len;
+                let mut buf = vec![0u8; BLOB_STREAM_CHUNK_BYTES];
+                while remaining > 0 {
+                    let to_read = (remaining as usize).min(buf.len());
+                    match async_file.read(&mut buf[..to_read]).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            remaining = remaining.saturating_sub(n as u64);
+                            if tx
+                                .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err)).await;
+                            return;
+                        }
+                    }
+                }
+            });
+            rx
+        };
+
+        let stream = WorkspaceBinaryReadStream {
+            clean_rel,
+            size_bytes,
+            etag,
+            rx,
+        };
+        Ok(match partial_slice {
+            Some(slice) => WorkspaceBinaryRangeStream::Partial { stream, slice },
+            None => WorkspaceBinaryRangeStream::Full(stream),
+        })
     }
 }
 
@@ -640,55 +748,18 @@ impl WorkspaceService for LocalWorkspaceService {
         rel_path: String,
     ) -> BoxFuture<'_, FedResult<WorkspaceBinaryReadStream>> {
         Box::pin(async move {
-            self.require_root_available().await?;
-            let opened = {
-                let lock = self.workspace_lock(&workspace_id);
-                let _guard = lock.lock().await;
-                workspace_fs::open_workspace_file_binary_read(
-                    &self.workspaces_dir,
-                    &workspace_id,
-                    &rel_path,
-                )
+            match self
+                .read_binary_file_range(workspace_id, rel_path, None, None, true)
                 .await?
-            };
-
-            let clean_rel = opened.clean_rel;
-            let size_bytes = opened.size_bytes;
-            let etag = opened.etag;
-            let mut async_file = tokio::fs::File::from_std(opened.file);
-            let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(4);
-            tokio::spawn(async move {
-                use tokio::io::AsyncReadExt;
-                let mut remaining = size_bytes;
-                let mut buf = vec![0u8; BLOB_STREAM_CHUNK_BYTES];
-                while remaining > 0 {
-                    let to_read = (remaining as usize).min(buf.len());
-                    match async_file.read(&mut buf[..to_read]).await {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            remaining = remaining.saturating_sub(n as u64);
-                            if tx
-                                .send(Ok(Bytes::copy_from_slice(&buf[..n])))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                        Err(err) => {
-                            let _ = tx.send(Err(err)).await;
-                            return;
-                        }
-                    }
+            {
+                WorkspaceBinaryRangeStream::Full(stream) => Ok(stream),
+                WorkspaceBinaryRangeStream::Partial { stream, .. } => Ok(stream),
+                WorkspaceBinaryRangeStream::Unsatisfiable { .. } => {
+                    Err(FedError::Internal(anyhow::anyhow!(
+                        "Unexpected Unsatisfiable result for full binary read"
+                    )))
                 }
-            });
-
-            Ok(WorkspaceBinaryReadStream {
-                clean_rel,
-                size_bytes,
-                etag,
-                rx,
-            })
+            }
         })
     }
 
@@ -936,7 +1007,7 @@ use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Path as RoutePath, Query, Request, State},
     handler::Handler,
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
     routing::{any, get, post},
@@ -1144,6 +1215,7 @@ async fn ws_ingress_list_files(
 
 async fn ws_ingress_read_file(
     State(state): State<WorkspaceIngressState>,
+    method: Method,
     headers: HeaderMap,
     RoutePath((thread_id, rel)): RoutePath<(String, String)>,
     Query(query): Query<BTreeMap<String, String>>,
@@ -1164,21 +1236,62 @@ async fn ws_ingress_read_file(
         .await?;
     let ws_id = grant_workspace_id(&grant)?;
     if ws_wants_binary(&headers) {
-        let stream = state.workspace.read_binary_file(ws_id, rel).await?;
-        let safe_name = sanitize_attachment_name(&stream.clean_rel);
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .header(header::CONTENT_LENGTH, stream.size_bytes.to_string())
-            .header(header::ETAG, stream.etag)
-            .header(
-                header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{safe_name}\""),
-            )
-            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-            .header(header::CONTENT_SECURITY_POLICY, "sandbox")
-            .body(Body::from_stream(ReceiverStream::new(stream.rx)))
-            .map_err(|e| FedError::Internal(e.into()));
+        let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+        let if_range_hdr = headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok());
+        return match state
+            .workspace
+            .read_binary_file_range(ws_id, rel, range_hdr, if_range_hdr, method != Method::HEAD)
+            .await?
+        {
+            WorkspaceBinaryRangeStream::Unsatisfiable { size_bytes, etag } => Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_RANGE, format!("bytes */{size_bytes}"))
+                .header(header::CONTENT_LENGTH, "0")
+                .header(header::ETAG, etag)
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .header(header::CONTENT_SECURITY_POLICY, "sandbox")
+                .body(Body::empty())
+                .map_err(|e| FedError::Internal(e.into())),
+            WorkspaceBinaryRangeStream::Partial { stream, slice } => {
+                let safe_name = sanitize_attachment_name(&stream.clean_rel);
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(
+                        header::CONTENT_RANGE,
+                        slice.content_range_header(stream.size_bytes),
+                    )
+                    .header(header::CONTENT_LENGTH, slice.len().to_string())
+                    .header(header::ETAG, stream.etag)
+                    .header(
+                        header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{safe_name}\""),
+                    )
+                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                    .header(header::CONTENT_SECURITY_POLICY, "sandbox")
+                    .body(Body::from_stream(ReceiverStream::new(stream.rx)))
+                    .map_err(|e| FedError::Internal(e.into()))
+            }
+            WorkspaceBinaryRangeStream::Full(stream) => {
+                let safe_name = sanitize_attachment_name(&stream.clean_rel);
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_LENGTH, stream.size_bytes.to_string())
+                    .header(header::ETAG, stream.etag)
+                    .header(
+                        header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{safe_name}\""),
+                    )
+                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                    .header(header::CONTENT_SECURITY_POLICY, "sandbox")
+                    .body(Body::from_stream(ReceiverStream::new(stream.rx)))
+                    .map_err(|e| FedError::Internal(e.into()))
+            }
+        };
     }
     let dto = state.workspace.read_text_file(ws_id, rel).await?;
     let etag = dto.etag.clone();
@@ -1226,6 +1339,7 @@ async fn ws_ingress_download_file_form(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, stream.size_bytes.to_string())
         .header(header::ETAG, stream.etag)
         .header(

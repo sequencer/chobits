@@ -273,4 +273,8 @@ export const THREAD_MESSAGES = definePairs({
   crossSiteDisclosureWarning: ["跨站点披露：批准后将把此话题发送至 {targetSite}（当前站点：{homeSite}）", "Cross-site disclosure: releasing sends this thread to {targetSite} (from {homeSite})"],
   postSendFailedTitle: ["发送失败", "Failed to send"],
   downloadFailedTitle: ["下载失败", "Download failed"],
+  mediaLoadingLabel: ["正在加载媒体预览…", "Loading media preview…"],
+  mediaLoadPreviewBtn: ["加载预览 ({size})", "Load preview ({size})"],
+  mediaLoadErrorTitle: ["媒体预览加载失败", "Failed to load media preview"],
+  imagePreviewTitle: ["查看图片：{name}", "View image: {name}"],
 });

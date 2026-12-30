@@ -1,4 +1,4 @@
-use crate::blobs::{BLOB_STREAM_CHUNK_BYTES, BlobStore, purge_staging_dir};
+use crate::blobs::{BLOB_STREAM_CHUNK_BYTES, BlobRangeStream, BlobStore, purge_staging_dir};
 use axum::body::Bytes;
 use chobits_protocol::service_boundaries::{
     BoxFuture, ServiceReadyState, ShareIngestStreamReq, ShareObjectStream, SharePeerFetchReq,
@@ -146,6 +146,45 @@ impl LocalShareService {
 
     pub fn active_writers_counter(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.active_writers)
+    }
+
+    pub async fn open_range_stream(
+        &self,
+        sha256: &str,
+        range_header: Option<&str>,
+    ) -> FedResult<BlobRangeStream> {
+        self.open_http_range_stream(sha256, range_header, None, true)
+            .await
+    }
+
+    pub async fn open_http_range_stream(
+        &self,
+        sha256: &str,
+        range_header: Option<&str>,
+        if_range_header: Option<&str>,
+        include_body: bool,
+    ) -> FedResult<BlobRangeStream> {
+        let normalized = sha256.trim().to_ascii_lowercase();
+        let _ = BlobStore::blob_key(&normalized)?;
+        if !self.blobs.is_fs_root_available() {
+            return Err(FedError::babylon_unavailable(
+                "Share Server storage root is unavailable",
+            ));
+        }
+        let Some(stream) = self
+            .blobs
+            .open_range_chunk_receiver_with_options(
+                &normalized,
+                range_header,
+                if_range_header,
+                include_body,
+            )
+            .await
+            .map_err(|e| map_share_storage_err(e, &self.blobs))?
+        else {
+            return Err(FedError::NotFound(format!("Blob '{normalized}' not found")));
+        };
+        Ok(stream)
     }
 }
 
@@ -477,7 +516,7 @@ use axum::{
     Extension, Form, Json, Router,
     body::Body,
     extract::{DefaultBodyLimit, Path as RoutePath, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
     routing::{any, get, post},
@@ -663,8 +702,14 @@ async fn stream_verified_blob_download(
     state: &ShareIngressState,
     sha: &str,
     intent: Option<&Value>,
+    range_header: Option<&str>,
+    if_range_header: Option<&str>,
+    include_body: bool,
 ) -> FedResult<Response> {
-    let stream_obj = state.share.open_stream(sha.to_owned(), None).await?;
+    let range_stream = state
+        .share
+        .open_http_range_stream(sha, range_header, if_range_header, include_body)
+        .await?;
     let name = intent
         .and_then(|v| v.get("name"))
         .and_then(Value::as_str)
@@ -675,27 +720,70 @@ async fn stream_verified_blob_download(
         .and_then(Value::as_str)
         .unwrap_or_else(|| guess_media_type(&name));
     let effective_mt = sanitize_download_media_type(raw_mt);
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, effective_mt)
-        .header(header::CONTENT_LENGTH, stream_obj.size_bytes.to_string())
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{name}\""),
-        )
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(header::CONTENT_SECURITY_POLICY, "sandbox")
-        .body(Body::from_stream(ReceiverStream::new(stream_obj.rx)))
-        .map_err(|e| FedError::Internal(e.into()))
+    let etag = format!("\"{sha}\"");
+    match range_stream {
+        BlobRangeStream::Unsatisfiable { total_bytes } => Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_RANGE, format!("bytes */{total_bytes}"))
+            .header(header::CONTENT_LENGTH, "0")
+            .header(header::ETAG, etag)
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .header(header::CONTENT_SECURITY_POLICY, "sandbox")
+            .body(Body::empty())
+            .map_err(|e| FedError::Internal(e.into())),
+        BlobRangeStream::Partial {
+            total_bytes,
+            slice,
+            rx,
+        } => Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, effective_mt)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_RANGE, slice.content_range_header(total_bytes))
+            .header(header::CONTENT_LENGTH, slice.len().to_string())
+            .header(header::ETAG, etag)
+            .header(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            )
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .header(header::CONTENT_SECURITY_POLICY, "sandbox")
+            .body(Body::from_stream(ReceiverStream::new(rx)))
+            .map_err(|e| FedError::Internal(e.into())),
+        BlobRangeStream::Full { total_bytes, rx } => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, effective_mt)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, total_bytes.to_string())
+            .header(header::ETAG, etag)
+            .header(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            )
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .header(header::CONTENT_SECURITY_POLICY, "sandbox")
+            .body(Body::from_stream(ReceiverStream::new(rx)))
+            .map_err(|e| FedError::Internal(e.into())),
+    }
 }
 
 async fn share_ingress_download_blob(
     State(state): State<ShareIngressState>,
+    method: Method,
     headers: HeaderMap,
     RoutePath(sha256): RoutePath<String>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> FedResult<Response> {
     let token = extract_bearer_grant(&headers)?;
+    let range_header = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let if_range_header = headers
+        .get(header::IF_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let sha = sha256.trim().to_ascii_lowercase();
     let grant = state
         .core
@@ -710,7 +798,15 @@ async fn share_ingress_download_blob(
             consume: false,
         })
         .await?;
-    stream_verified_blob_download(&state, &sha, grant.intent.as_ref()).await
+    stream_verified_blob_download(
+        &state,
+        &sha,
+        grant.intent.as_ref(),
+        range_header.as_deref(),
+        if_range_header.as_deref(),
+        method != Method::HEAD,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -738,7 +834,7 @@ async fn share_ingress_download_blob_form(
             consume: true,
         })
         .await?;
-    stream_verified_blob_download(&state, &sha, grant.intent.as_ref()).await
+    stream_verified_blob_download(&state, &sha, grant.intent.as_ref(), None, None, true).await
 }
 
 #[derive(Deserialize)]

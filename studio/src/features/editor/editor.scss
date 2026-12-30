@@ -244,6 +244,54 @@ $git-colors: (
   text-align: center;
   background: var(--cds-background);
 }
+.cb-editor-media-panel {
+  flex: 1;
+  min-height: 0;
+  @include col($spacing-04);
+  align-items: center;
+  justify-content: center;
+  padding: $spacing-05;
+  overflow: auto;
+  background: var(--cds-background);
+}
+.cb-editor-media-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  max-width: 100%;
+}
+.cb-editor-media-state {
+  @include col($spacing-03);
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  color: var(--cds-text-secondary);
+}
+.cb-editor-media-image, .cb-editor-media-video {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border: 1px solid var(--cds-border-subtle-01);
+  background: var(--cds-layer-01);
+}
+.cb-editor-media-audio-wrap {
+  @include col($spacing-03);
+  width: min(100%, 28rem);
+  padding: $spacing-04;
+  border: 1px solid var(--cds-border-subtle-01);
+  background: var(--cds-layer-01);
+}
+.cb-editor-media-audio-head {
+  @include row($spacing-02);
+  color: var(--cds-text-primary);
+  min-width: 0;
+  > svg { flex-shrink: 0; }
+}
+.cb-editor-media-audio { display: block; width: 100%; max-width: 100%; }
 .cb-editor-binary-icon { width: 2.5rem; height: 2.5rem; object-fit: contain; }
 .cb-editor-binary-title { @include type.type-style('heading-compact-02'); margin: 0; color: var(--cds-text-primary); }
 .cb-editor-binary-hint { @include type.type-style('body-compact-01'); margin: 0; color: var(--cds-text-secondary); max-width: 34rem; }
