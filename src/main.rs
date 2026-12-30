@@ -1,5 +1,9 @@
 use anyhow::{Context, Result};
-use axum::extract::DefaultBodyLimit;
+use axum::Router;
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::http::{HeaderValue, header};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use chobits::cli::{
     Cli, CliCommand, run_blobs_command, run_config_command, run_peer_command, run_person_command,
     run_status_command,
@@ -43,6 +47,38 @@ fn resolve_studio_dist(explicit: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
             index.is_file().then_some((dist, index))
         }
     }
+}
+
+/// Serve the built Studio SPA. Files under `/assets` are content-hashed: cache them forever and
+/// 404 when missing. Everything else falls back to `index.html` and is never cached: Nix store
+/// paths share one 1970 mtime, so revalidating by date would pin browsers to an old build.
+fn studio_static_routes(dist: &Path, index: &Path) -> Router {
+    Router::new()
+        .nest_service("/assets", ServeDir::new(dist.join("assets")))
+        .fallback_service(ServeDir::new(dist).fallback(ServeFile::new(index)))
+        .layer(middleware::from_fn(studio_cache_headers))
+}
+
+async fn studio_cache_headers(mut req: Request, next: Next) -> Response {
+    let hashed = req.uri().path().starts_with("/assets/");
+    if !hashed {
+        req.headers_mut().remove(header::IF_MODIFIED_SINCE);
+    }
+    let mut resp = next.run(req).await;
+    let ok = resp.status().is_success();
+    let headers = resp.headers_mut();
+    if !hashed {
+        headers.remove(header::LAST_MODIFIED);
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if hashed && ok {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-store"
+        }),
+    );
+    resp
 }
 
 async fn shutdown_signal() {
@@ -235,9 +271,7 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
             .merge(local_ui_support_routes(dist.is_none()))
             .layer(DefaultBodyLimit::max(site.max_body_bytes));
         match dist {
-            Some((dir, index)) => {
-                app.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)))
-            }
+            Some((dir, index)) => app.fallback_service(studio_static_routes(&dir, &index)),
             None => app,
         }
     };
@@ -503,7 +537,10 @@ async fn serve_axum_connect_info_until(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_studio_dist;
+    use super::{resolve_studio_dist, studio_static_routes};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
 
     #[test]
     fn studio_dist_resolution_checks_index_html() {
@@ -518,6 +555,47 @@ mod tests {
         assert_eq!(
             resolve_studio_dist(Some(&root)),
             Some((root.clone(), index))
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn studio_static_never_pins_an_old_build() {
+        let root =
+            std::env::temp_dir().join(format!("chobits-static-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(root.join("index.html"), "<!doctype html>").unwrap();
+        std::fs::write(root.join("assets/app-12345678.js"), "1").unwrap();
+        let app = studio_static_routes(&root, &root.join("index.html"));
+        let get = async |path: &str| {
+            let req = Request::get(path)
+                .header("if-modified-since", "Fri, 01 Jan 2100 00:00:00 GMT")
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            let cache = resp.headers()["cache-control"].to_str().unwrap().to_owned();
+            (resp.status(), cache)
+        };
+        for page in ["/", "/threads/th-1"] {
+            assert_eq!(get(page).await, (StatusCode::OK, "no-store".to_owned()));
+        }
+        assert_eq!(
+            get("/assets/gone-12345678.js").await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        let hit = Request::get("/assets/app-12345678.js")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(hit).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            resp.headers()["cache-control"]
+                .to_str()
+                .unwrap()
+                .contains("immutable")
         );
 
         let _ = std::fs::remove_dir_all(&root);
