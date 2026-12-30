@@ -229,6 +229,43 @@ export interface StudioStreamEvent {
 
 const enc = encodeURIComponent;
 
+function extractApiErrorFromText(
+  text: string,
+  fallbackMessage: string,
+): { message: string; details: unknown } {
+  if (!text.trim()) {
+    return { message: fallbackMessage, details: undefined };
+  }
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (typeof parsed === 'string') {
+      const trimmed = parsed.trim();
+      return { message: trimmed || fallbackMessage, details: undefined };
+    }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const obj = parsed as { error?: unknown; message?: unknown; details?: unknown };
+      const details = obj.details;
+      let message = fallbackMessage;
+      if (typeof obj.error === 'string' && obj.error.trim()) {
+        message = obj.error.trim();
+      } else if (
+        obj.error &&
+        typeof obj.error === 'object' &&
+        typeof (obj.error as { message?: unknown }).message === 'string' &&
+        (obj.error as { message: string }).message.trim()
+      ) {
+        message = (obj.error as { message: string }).message.trim();
+      } else if (typeof obj.message === 'string' && obj.message.trim()) {
+        message = obj.message.trim();
+      }
+      return { message, details };
+    }
+  } catch {
+    /* keep fallback status message */
+  }
+  return { message: fallbackMessage, details: undefined };
+}
+
 async function requestJson<T>(path: string, init?: RequestInit, transform?: (value: T, headers: Headers) => T): Promise<T> {
   if (typeof fetch !== 'function') throw new Error('fetch is unavailable in this environment');
   const method = (init?.method ?? 'GET').toUpperCase();
@@ -272,11 +309,7 @@ async function requestJson<T>(path: string, init?: RequestInit, transform?: (val
     let details: unknown;
     try {
       const text = await res.text();
-      if (text) {
-        const parsed = JSON.parse(text) as { error?: string; message?: string; details?: unknown };
-        msg = parsed.error ?? parsed.message ?? text;
-        details = parsed.details;
-      }
+      ({ message: msg, details } = extractApiErrorFromText(text, msg));
     } catch { /* keep status message */ }
     recordHttpFailure(captureId, res.status, msg);
     const apiErr = new ApiError(res.status, msg, details);
@@ -1013,14 +1046,7 @@ async function parseApiErrorResponse(
   let details: unknown;
   try {
     const text = await res.text();
-    if (text) {
-      const parsed = JSON.parse(text) as { error?: string | { message?: string }; message?: string; details?: unknown };
-      if (typeof parsed.error === 'string') msg = parsed.error;
-      else if (parsed.error && typeof parsed.error === 'object' && typeof parsed.error.message === 'string') msg = parsed.error.message;
-      else if (typeof parsed.message === 'string') msg = parsed.message;
-      else msg = text;
-      details = parsed.details;
-    }
+    ({ message: msg, details } = extractApiErrorFromText(text, msg));
   } catch { /* keep status message */ }
   const apiErr = new ApiError(res.status, msg, details);
   if (options?.notifyAuthOn401 !== false) {
@@ -1058,7 +1084,10 @@ export async function requestStudioGrant(req: StudioGrantRequest): Promise<Studi
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    throw await parseApiErrorResponse(res, `Grant request failed (HTTP ${res.status})`);
+    throw await parseApiErrorResponse(
+      res,
+      res.status === 401 ? undefined : `Grant request failed (HTTP ${res.status})`,
+    );
   }
   const text = await res.text();
   const parsed = (text ? JSON.parse(text) : {}) as {

@@ -188,10 +188,14 @@ EOF
             dump_debug(page, "ENROLL_FAIL")
             raise
 
-        # 2. Clear cookies and authenticate through oauth2-proxy -> Kanidm -> Chobits
+        # 2. Clear cookies and authenticate through Studio sign-in -> oauth2-proxy -> Kanidm -> Chobits
         try:
             context.clear_cookies()
             page.goto("https://${domain}/", wait_until="domcontentloaded", timeout=30000)
+            sign_in = page.locator(".cb-sign-in")
+            sign_in.wait_for(state="visible", timeout=20000)
+            assert "{}" not in (sign_in.inner_text() or ""), sign_in.inner_text()
+            sign_in.locator("a[href^='/oauth2/start']").first.click()
             page.wait_for_url(lambda u: "${idpDomain}" in u, timeout=20000)
 
             user_input = page.locator("input[name='userid'], input#userid, input[autocomplete='username'], input[type='text']").first
@@ -264,6 +268,21 @@ EOF
             assert created.ok, created.status
             page.reload(wait_until="domcontentloaded")
             page.get_by_text("Passkey integration check", exact=True).first.wait_for(state="visible")
+
+            # Verify topbar account menu opens on Activity Dashboard, signs out to Studio sign-in, and persists across refresh.
+            page.locator("button.cb-header-viewer").click()
+            sign_out_item = page.locator("[role='menuitem']").first
+            sign_out_item.wait_for(state="visible", timeout=10000)
+            sign_out_item.click()
+            sign_in = page.locator(".cb-sign-in")
+            sign_in.wait_for(state="visible", timeout=20000)
+            assert "{}" not in (sign_in.inner_text() or ""), sign_in.inner_text()
+
+            page.reload(wait_until="domcontentloaded")
+            sign_in.wait_for(state="visible", timeout=20000)
+            assert "{}" not in (sign_in.inner_text() or ""), sign_in.inner_text()
+            after_sign_out = context.request.get(bootstrap, max_redirects=0)
+            assert after_sign_out.status == 401, after_sign_out.status
         except Exception:
             dump_debug(page, "LOGIN_FAIL")
             raise
@@ -518,14 +537,10 @@ EOF
                 }
               }
 
-              handle {
+              handle /fed/* {
                 forward_auth 127.0.0.1:4180 {
                   uri /oauth2/auth
                   copy_headers X-Auth-Request-User X-Auth-Request-Email
-                  @unauthorized status 401
-                  handle_response @unauthorized {
-                    redir * /oauth2/start?rd={uri}
-                  }
                 }
 
                 reverse_proxy unix/${config.services.chobits.authGatewaySocket} {
@@ -533,6 +548,10 @@ EOF
                   header_up X-Auth-Subject {http.request.header.X-Auth-Request-User}
                   flush_interval -1
                 }
+              }
+
+              handle {
+                reverse_proxy unix/${config.services.chobits.authGatewaySocket}
               }
             '';
           };
@@ -637,9 +656,10 @@ EOF
     assert site.succeed("stat -c '%a' /run/chobits/proxy/http.sock").strip() == "660"
     assert site.succeed("curl -sf --unix-socket /run/chobits/proxy/http.sock -o /dev/null -w '%{http_code}' http://localhost/fed/v1/health").strip() == "200"
 
-    # 4. Verify Caddy forward_auth gating & anti-spoofing header stripping.
-    unauth_code = site.succeed("curl -s --cacert /run/pebble-root.pem -o /dev/null -w '%{http_code}' https://${domain}/").strip()
-    assert unauth_code == "302", f"Expected 302 redirect to oauth2/start, got {unauth_code}"
+    # 4. Verify Studio SPA shell is served unauthenticated while /fed/* enforces forward_auth & anti-spoofing.
+    unauth_root = site.succeed("curl -s --cacert /run/pebble-root.pem -w '\\n%{http_code}' https://${domain}/")
+    root_body, unauth_code = unauth_root.rsplit("\n", 1)
+    assert unauth_code.strip() == "200" and '<div id="root"></div>' in root_body, unauth_root[:300]
     spoof_headers = site.succeed(
         "curl -s -D - --cacert /run/pebble-root.pem -o /dev/null "
         "-H 'X-Auth-Issuer: ${kanidmIssuer}' "
@@ -647,7 +667,7 @@ EOF
         "-H 'X-Chobits-Actor: alice@test-site' "
         "https://${domain}/fed/v1/studio/bootstrap"
     )
-    assert "302" in spoof_headers.splitlines()[0], spoof_headers
+    assert "401" in spoof_headers.splitlines()[0], spoof_headers
 
     # 5. Verify Chobits Unix-socket proxy auth contract directly.
     unmapped_resp = site.succeed(

@@ -140,14 +140,10 @@ in
         }
       }
 
-      handle {
+      handle /fed/* {
         forward_auth 127.0.0.1:4180 {
           uri /oauth2/auth
           copy_headers X-Auth-Request-User X-Auth-Request-Email
-          @unauthorized status 401
-          handle_response @unauthorized {
-            redir * /oauth2/start?rd={uri}
-          }
         }
 
         reverse_proxy unix/${config.services.chobits.authGatewaySocket} {
@@ -155,6 +151,10 @@ in
           header_up X-Auth-Subject {http.request.header.X-Auth-Request-User}
           flush_interval -1
         }
+      }
+
+      handle {
+        reverse_proxy unix/${config.services.chobits.authGatewaySocket}
       }
     '';
   };

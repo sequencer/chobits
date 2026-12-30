@@ -1,4 +1,7 @@
-import { memo, useCallback, useId, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import {
+  memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState,
+  type KeyboardEvent, type MouseEvent, type PointerEvent,
+} from 'react';
 import {
   Header, HeaderGlobalBar, HeaderMenuButton,
   HeaderMenuItem, HeaderName, HeaderNavigation, Menu, MenuItem, Theme,
@@ -7,6 +10,7 @@ import { FastHeaderGlobalAction as HeaderGlobalAction, FastTag as Tag } from '..
 import {
   Book, ChevronDown, Earth, EventSchedule, Logout, Settings, SidePanelClose, SidePanelOpen, WifiOff,
 } from '@carbon/icons-react';
+import { useOptionalSession } from '../../api/sessionStore';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
@@ -39,10 +43,12 @@ export const Topbar = memo(function Topbar({
   const t = useSliceT(SHELL_MESSAGES);
   const tStore = useSliceT(STORE_MESSAGES);
   const actions = useStudioActions();
+  const session = useOptionalSession();
   const accountMenuId = useId();
   const viewerBtnRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLUListElement | null>(null);
+  const wasOpenOnTriggerDownRef = useRef(false);
   const [menuOpenForViewer, setMenuOpenForViewer] = useState<string | null>(null);
-  const [accountMenuPos, setAccountMenuPos] = useState<[[number, number], [number, number]]>([[-1, -1], [-1, -1]]);
   const {
     viewer, streamReconnecting, serviceReadiness, centerView, siteConsoleOpen,
     enabledCronjobsCount, totalWikiPages,
@@ -66,35 +72,107 @@ export const Topbar = memo(function Topbar({
 
   const openAccountMenu = useCallback(() => {
     if (!viewer) return;
-    const el = viewerBtnRef.current;
-    if (el) {
-      const { left, top, right, bottom } = el.getBoundingClientRect();
-      setAccountMenuPos([[left, right], [top, bottom]]);
-    }
     setMenuOpenForViewer(viewer);
   }, [viewer]);
 
+  useLayoutEffect(() => {
+    if (!accountMenuOpen) return undefined;
+    const updateMenuPosition = () => {
+      const btnEl = viewerBtnRef.current;
+      const menuEl = menuRef.current;
+      if (!btnEl || !menuEl) return;
+      const btnRect = btnEl.getBoundingClientRect();
+      const menuRect = menuEl.getBoundingClientRect();
+      const margin = 8;
+      const left = Math.max(
+        margin,
+        Math.min(btnRect.right - menuRect.width, window.innerWidth - menuRect.width - margin),
+      );
+      const top = Math.max(
+        margin,
+        Math.min(btnRect.bottom, window.innerHeight - menuRect.height - margin),
+      );
+      menuEl.style.insetInlineStart = `${left}px`;
+      menuEl.style.insetInlineEnd = 'initial';
+      menuEl.style.insetBlockStart = `${top}px`;
+    };
+    updateMenuPosition();
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(updateMenuPosition);
+      if (menuRef.current) observer.observe(menuRef.current);
+      if (viewerBtnRef.current) observer.observe(viewerBtnRef.current);
+    }
+    window.addEventListener('resize', updateMenuPosition);
+    window.addEventListener('scroll', updateMenuPosition, true);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', updateMenuPosition);
+      window.removeEventListener('scroll', updateMenuPosition, true);
+    };
+  }, [accountMenuOpen]);
+
+  useEffect(() => {
+    if (!accountMenuOpen) return undefined;
+    const handleOutsidePointer = (e: Event) => {
+      const target = e.target;
+      if (!(target instanceof Node)) return;
+      if (menuRef.current?.contains(target) || viewerBtnRef.current?.contains(target)) return;
+      closeAccountMenu();
+    };
+    window.addEventListener('pointerdown', handleOutsidePointer, true);
+    window.addEventListener('mousedown', handleOutsidePointer, true);
+    return () => {
+      window.removeEventListener('pointerdown', handleOutsidePointer, true);
+      window.removeEventListener('mousedown', handleOutsidePointer, true);
+    };
+  }, [accountMenuOpen, closeAccountMenu]);
+
+  const handleViewerPointerDown = useCallback((e: PointerEvent<HTMLButtonElement>) => {
+    if (accountMenuOpen) {
+      wasOpenOnTriggerDownRef.current = true;
+      if (e.button === 0 && e.pointerType === 'mouse') e.preventDefault();
+    } else {
+      wasOpenOnTriggerDownRef.current = false;
+    }
+  }, [accountMenuOpen]);
+
   const handleViewerMouseDown = useCallback((e: MouseEvent<HTMLButtonElement>) => {
-    e.preventDefault();
-    if (!accountMenuOpen && e.button === 0) e.currentTarget.focus();
+    if (accountMenuOpen) {
+      wasOpenOnTriggerDownRef.current = true;
+      if (e.button === 0) e.preventDefault();
+    } else if (!wasOpenOnTriggerDownRef.current) {
+      wasOpenOnTriggerDownRef.current = false;
+    }
   }, [accountMenuOpen]);
 
   const handleViewerClick = useCallback(() => {
-    if (accountMenuOpen) closeAccountMenu();
+    const wasOpen = wasOpenOnTriggerDownRef.current;
+    wasOpenOnTriggerDownRef.current = false;
+    if (accountMenuOpen || wasOpen) closeAccountMenu();
     else openAccountMenu();
   }, [accountMenuOpen, closeAccountMenu, openAccountMenu]);
 
   const handleViewerKeyDown = useCallback((e: KeyboardEvent<HTMLButtonElement>) => {
     if (e.key === 'ArrowDown' && !accountMenuOpen) {
       e.preventDefault();
+      wasOpenOnTriggerDownRef.current = false;
       openAccountMenu();
     }
   }, [accountMenuOpen, openAccountMenu]);
 
   const handleSignOut = useCallback(() => {
     closeAccountMenu();
-    (onSignOut ?? navigateToSignOut)();
-  }, [closeAccountMenu, onSignOut]);
+    if (onSignOut) {
+      onSignOut();
+      return;
+    }
+    if (session) {
+      void session.signOut();
+      return;
+    }
+    navigateToSignOut();
+  }, [closeAccountMenu, onSignOut, session]);
 
   const wsUnavailable = serviceReadiness?.aigis === 'unavailable';
   const shareUnavailable = serviceReadiness?.babylon === 'unavailable';
@@ -158,6 +236,7 @@ export const Topbar = memo(function Topbar({
                 aria-haspopup="menu"
                 aria-expanded={accountMenuOpen}
                 aria-controls={accountMenuOpen ? accountMenuId : undefined}
+                onPointerDown={handleViewerPointerDown}
                 onMouseDown={handleViewerMouseDown}
                 onClick={handleViewerClick}
                 onKeyDown={handleViewerKeyDown}
@@ -167,12 +246,13 @@ export const Topbar = memo(function Topbar({
                 <ChevronDown size={16} aria-hidden="true" className="cb-header-viewer-chevron cb-hide-mobile" />
               </button>
               <Menu
+                ref={menuRef}
                 id={accountMenuId}
+                className="cb-topbar-account-menu"
                 label={t('topbarAccountMenuLabel')}
                 open={accountMenuOpen}
                 onClose={closeAccountMenu}
-                x={accountMenuPos[0]}
-                y={accountMenuPos[1]}
+                legacyAutoalign={false}
                 size="md"
                 border
               >

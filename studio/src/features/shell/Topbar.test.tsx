@@ -135,4 +135,56 @@ describe('Topbar account menu and sign-out', () => {
       unregister();
     }
   });
+
+  it('keeps account menu closed when blur precedes click on trigger and closes on outside pointerdown', async () => {
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <StudioFeatureFlags>
+          <I18nProvider>
+            <StudioProvider initialBootstrap={makeBootstrap('alice@laptop')}>
+              <Topbar onSignOut={vi.fn()} />
+            </StudioProvider>
+          </I18nProvider>
+        </StudioFeatureFlags>,
+      );
+    });
+
+    const trigger = container.querySelector('button.cb-header-viewer') as HTMLButtonElement | null;
+    expect(trigger).not.toBeNull();
+
+    // Open the menu and verify immediate shown class and z-index hook class.
+    await act(async () => {
+      trigger!.click();
+    });
+    const menu = document.body.querySelector('[role="menu"]') as HTMLElement | null;
+    expect(menu).not.toBeNull();
+    expect(menu!.classList.contains('cb-topbar-account-menu')).toBe(true);
+    expect(menu!.classList.contains('cds--menu--shown')).toBe(true);
+
+    // Simulate a touch/pointer blur closing the menu between pointerdown and click on the trigger.
+    await act(async () => {
+      trigger!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+      menu!.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+    });
+    expect(document.body.querySelector('[role="menu"]')).toBeNull();
+
+    await act(async () => {
+      trigger!.click();
+    });
+    expect(trigger!.getAttribute('aria-expanded')).toBe('false');
+    expect(document.body.querySelector('[role="menu"]')).toBeNull();
+
+    // Re-open and verify outside pointerdown closes the menu even without a blur event.
+    await act(async () => {
+      trigger!.click();
+    });
+    expect(document.body.querySelector('[role="menu"]')).not.toBeNull();
+
+    await act(async () => {
+      document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+    });
+    expect(trigger!.getAttribute('aria-expanded')).toBe('false');
+    expect(document.body.querySelector('[role="menu"]')).toBeNull();
+  });
 });

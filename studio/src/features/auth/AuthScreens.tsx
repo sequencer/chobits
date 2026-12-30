@@ -166,12 +166,23 @@ const reliefRows = [
   ['disc', 'pill', 'disc', 'pill', 'bar'],
 ];
 
+function isPlainAuthChallenge(message?: string): boolean {
+  const trimmed = message?.trim() ?? '';
+  return (
+    !trimmed ||
+    trimmed === '{}' ||
+    trimmed === 'HTTP 401' ||
+    trimmed === 'Unauthorized' ||
+    trimmed === 'Missing X-Auth-Issuer / X-Auth-Subject'
+  );
+}
+
 export function UnauthorizedScreen({ message }: UnauthorizedScreenProps): JSX.Element {
   const ts = useSliceT(SHELL_MESSAGES);
   const dark = usePrefersDarkScheme();
   // A plain challenge is the normal entry point. Keep specific session errors visible.
-  const showMessage =
-    message && message !== 'HTTP 401' && message !== 'Missing X-Auth-Issuer / X-Auth-Subject';
+  const trimmedMessage = message?.trim() ?? '';
+  const showMessage = !isPlainAuthChallenge(trimmedMessage);
 
   return (
     <Theme
@@ -188,7 +199,7 @@ export function UnauthorizedScreen({ message }: UnauthorizedScreenProps): JSX.El
               <Stack gap={4}>
                 <h1>{ts('authUnauthorizedTitle')}</h1>
                 <p>{ts('authUnauthorizedDefaultMsg')}</p>
-                {showMessage && <p role="status">{message}</p>}
+                {showMessage && <p role="status">{trimmedMessage}</p>}
               </Stack>
               <Button as="a" href={oauthStartUrl()} kind="primary" size="xl" renderIcon={ArrowRight}>
                 {ts('authSignInBtn')}

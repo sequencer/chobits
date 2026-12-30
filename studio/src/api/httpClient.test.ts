@@ -42,6 +42,7 @@ import {
   removeStudioTeamMember,
   removeThreadRepository,
   requestBorrowWorkerAccountSlot,
+  requestStudioGrant,
   startWorkerLoginSession,
   submitWorkerLoginSession,
   subscribeHttpAuthErrors,
@@ -639,6 +640,41 @@ describe('httpClient v2 wire contracts', () => {
       await expect(fetchStudioTeams()).rejects.toBeInstanceOf(ApiError);
       expect(received).toHaveLength(2);
       expect(parseAuthErrorFromApiError(new ApiError(500, 'Boom'))).toBeNull();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('treats empty JSON {} 401 responses as plain HTTP 401 across requestJson and requestStudioGrant', async () => {
+    const received: HttpAuthError[] = [];
+    const unsubscribe = subscribeHttpAuthErrors((err) => received.push(err));
+
+    try {
+      globalThis.fetch = vi.fn(
+        async () =>
+          new Response('{}', {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      ) as unknown as typeof fetch;
+
+      await expect(fetchStudioBootstrap()).rejects.toThrow('HTTP 401');
+      await expect(fetchStudioTeams()).rejects.toThrow('HTTP 401');
+      await expect(
+        requestStudioGrant({
+          service: 'babylon',
+          method: 'GET',
+          path: '/fed/v1/blobs/abc',
+          query: {},
+          threadId: null,
+        }),
+      ).rejects.toThrow('HTTP 401');
+
+      expect(received).toEqual([
+        { kind: 'unauthorized', message: 'HTTP 401' },
+        { kind: 'unauthorized', message: 'HTTP 401' },
+        { kind: 'unauthorized', message: 'HTTP 401' },
+      ]);
     } finally {
       unsubscribe();
     }

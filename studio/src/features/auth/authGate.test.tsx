@@ -855,4 +855,116 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     expect(selfCanDecide).toBe(true);
     expect(otherCanDecide).toBe(false);
   });
+
+  it('hides empty JSON {} 401 challenge text above the sign-in button when a session expires', async () => {
+    let expired = false;
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === '/fed/v1/studio/bootstrap') {
+        return new Response(JSON.stringify(makeBootstrap('alice@laptop')), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (expired) {
+        return new Response('{}', {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(<App />);
+    });
+    await flushAsync();
+    expect(container.querySelector('.cds--header')).not.toBeNull();
+
+    expired = true;
+    await act(async () => {
+      await expect(fetchStudioTeams()).rejects.toThrow('HTTP 401');
+    });
+    await flushAsync();
+
+    const screen = container.querySelector('.cb-sign-in');
+    expect(screen).not.toBeNull();
+    expect(screen!.querySelector('[role="status"]')).toBeNull();
+    expect(screen!.textContent).not.toContain('{}');
+    expect(screen!.textContent).not.toContain('HTTP 401');
+  });
+
+  it('signs out in-app via /oauth2/sign_out and lands on the Studio sign-in screen without {} text', async () => {
+    const previous = window.location.href;
+    window.history.replaceState(null, '', '/threads/th-1');
+    const signOutCalls: Array<{ url: string; init?: RequestInit }> = [];
+    const cleanupSpy = vi.fn();
+    const unregister = registerSessionCleanup(cleanupSpy);
+
+    globalThis.fetch = vi.fn(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === '/fed/v1/studio/bootstrap') {
+        return new Response(JSON.stringify(makeBootstrap('alice@laptop')), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.startsWith('/oauth2/sign_out')) {
+        signOutCalls.push({ url, init });
+        return { type: 'opaqueredirect', status: 0 } as unknown as Response;
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+
+    try {
+      root = createRoot(container);
+      await act(async () => {
+        root!.render(<App />);
+      });
+      await flushAsync();
+
+      const trigger = container.querySelector('button.cb-header-viewer') as HTMLButtonElement | null;
+      expect(trigger).not.toBeNull();
+      await act(async () => {
+        trigger!.click();
+      });
+
+      const signOutItem = document.body.querySelector('[role="menuitem"]') as HTMLElement | null;
+      expect(signOutItem).not.toBeNull();
+      await act(async () => {
+        signOutItem!.click();
+      });
+      await flushAsync();
+
+      expect(cleanupSpy).toHaveBeenCalledTimes(1);
+      expect(signOutCalls).toHaveLength(1);
+      expect(signOutCalls[0]!.url).toBe('/oauth2/sign_out?rd=%2F');
+      expect(signOutCalls[0]!.init).toMatchObject({
+        method: 'GET',
+        credentials: 'same-origin',
+        redirect: 'manual',
+      });
+      expect(window.location.pathname).toBe('/');
+
+      const screen = container.querySelector('.cb-sign-in');
+      expect(screen).not.toBeNull();
+      expect(screen!.querySelector('[role="status"]')).toBeNull();
+      expect(screen!.textContent).not.toContain('{}');
+      const link = screen!.querySelector('a') as HTMLAnchorElement | null;
+      expect(link).not.toBeNull();
+      const url = new URL(link!.href);
+      expect(url.pathname).toBe('/oauth2/start');
+      expect(url.searchParams.get('rd')).toBe('/');
+    } finally {
+      unregister();
+      window.history.replaceState(null, '', previous);
+    }
+  });
 });

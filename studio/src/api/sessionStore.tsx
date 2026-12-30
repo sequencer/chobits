@@ -8,6 +8,7 @@ import {
   type StudioBootstrapResponse,
 } from './httpClient';
 import { runSessionCleanups } from './sessionCleanup';
+import { performOAuthSignOut } from '../features/auth/oauth';
 
 export interface AuthenticatedSession {
   viewer: string;
@@ -27,6 +28,7 @@ export interface SessionContextValue {
   retryBootstrap(): void;
   completeOnboarding(localName: string, displayName: string): Promise<string | null>;
   switchSession(nextBootstrap: StudioBootstrapResponse): void;
+  signOut(): Promise<void>;
 }
 
 const SessionContext = createContext<SessionContextValue | null>(null);
@@ -221,12 +223,31 @@ export function SessionProvider({ children, initialBootstrap }: SessionProviderP
     [clearRetryTimer],
   );
 
+  const signOut = useCallback(async () => {
+    clearRetryTimer();
+    lastViewerRef.current = null;
+    cleanedForUnauthRef.current = true;
+    runSessionCleanups();
+    if (
+      typeof window !== 'undefined' &&
+      (window.location.pathname !== '/' || window.location.search || window.location.hash)
+    ) {
+      window.history.replaceState(null, '', '/');
+    }
+    setState({ kind: 'unauthorized', message: 'HTTP 401' });
+    await performOAuthSignOut();
+  }, [clearRetryTimer]);
+
   const value = useMemo<SessionContextValue>(
-    () => ({ state, retryBootstrap, completeOnboarding, switchSession }),
-    [completeOnboarding, retryBootstrap, state, switchSession],
+    () => ({ state, retryBootstrap, completeOnboarding, switchSession, signOut }),
+    [completeOnboarding, retryBootstrap, signOut, state, switchSession],
   );
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
+}
+
+export function useOptionalSession(): SessionContextValue | null {
+  return useContext(SessionContext);
 }
 
 export function useSession(): SessionContextValue {

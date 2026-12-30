@@ -19,3 +19,36 @@ export function navigateToSignOut(
   runSessionCleanups();
   navigate(oauthSignOutUrl());
 }
+
+export async function performOAuthSignOut(options?: {
+  fetchImpl?: typeof fetch;
+  navigate?: (url: string) => void;
+}): Promise<boolean> {
+  const fetchImpl = options?.fetchImpl ?? (typeof fetch === 'function' ? fetch : undefined);
+  const navigate =
+    options?.navigate ??
+    ((url: string) => {
+      if (typeof window !== 'undefined') window.location.assign(url);
+    });
+  const url = oauthSignOutUrl();
+  if (!fetchImpl) {
+    navigate(url);
+    return false;
+  }
+  try {
+    const res = await fetchImpl(url, {
+      method: 'GET',
+      credentials: 'same-origin',
+      redirect: 'manual',
+      cache: 'no-store',
+    });
+    if (res.type === 'opaqueredirect' || (res.status >= 200 && res.status < 400) || res.status === 404) {
+      return true;
+    }
+    navigate(url);
+    return false;
+  } catch {
+    navigate(url);
+    return false;
+  }
+}

@@ -27,6 +27,7 @@
 @use '@carbon/styles/scss/components/form';
 @use '@carbon/styles/scss/components/icon-indicator';
 @use '@carbon/styles/scss/components/link';
+@use '@carbon/styles/scss/components/menu';
 @use '@carbon/styles/scss/components/notification/tokens' as notification-tokens;
 @use '@carbon/styles/scss/components/notification/inline-notification';
 @use '@carbon/styles/scss/components/notification/toast-notification';
@@ -263,6 +264,9 @@ html[data-vv-shifted='true'] .cb-shell-frame {
   &[aria-expanded='true'] .cb-header-viewer-chevron {
     transform: rotate(180deg);
   }
+}
+.cb-topbar-account-menu.cds--menu {
+  z-index: 9500;
 }
 .cb-header-reconnecting { color: var(--cds-support-warning); }
 
