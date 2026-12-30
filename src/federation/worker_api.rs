@@ -23,6 +23,9 @@ use uuid::Uuid;
 pub const MAX_UNSTARTED_REQUEUES: i64 = 5;
 pub const MAX_THREAD_CONTEXT_POSTS: usize = 50;
 pub const MAX_THREAD_CONTEXT_BYTES: usize = 65_536;
+/// Bounded recent visible exchanges (~8 turns / ~8K tokens) for `summary_refresh`.
+pub const SUMMARY_CONTEXT_MAX_POSTS: i64 = 16;
+pub const SUMMARY_CONTEXT_MAX_BYTES: usize = 32_768;
 pub const MAX_CHECKPOINT_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const EXECUTION_HOLD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -1778,17 +1781,20 @@ impl FederationEngine {
                             AND e2.thread_id = p.thread_id AND e2.post_seq = p.seq
                       )
                      WHERE p.site_id = $1 AND p.home_site = $2 AND p.thread_id = $3 AND p.fused_into_seq IS NULL
-                     ORDER BY p.seq DESC LIMIT 50",
+                     ORDER BY p.seq DESC LIMIT $4",
                 )
                 .bind(self.site_id())
                 .bind(&thread.home_site)
                 .bind(&thread.thread_id)
+                .bind(SUMMARY_CONTEXT_MAX_POSTS)
                 .fetch_all(&mut *tx)
                 .await?;
                 let mut total_bytes = 0usize;
-                for pr in prows.into_iter().rev() {
+                for pr in prows {
                     let body: String = pr.try_get("body")?;
-                    if total_bytes + body.len() > MAX_THREAD_CONTEXT_BYTES {
+                    if total_bytes + body.len() > SUMMARY_CONTEXT_MAX_BYTES
+                        && (!thread_context.is_empty() || body.len() > MAX_THREAD_CONTEXT_BYTES)
+                    {
                         omitted_count += 1;
                         continue;
                     }
@@ -1823,12 +1829,13 @@ impl FederationEngine {
                         edited_at,
                     });
                 }
+                thread_context.reverse();
                 if trigger_text.trim().is_empty() {
-                    trigger_text = "Refresh the thread summary concisely from the thread context.".into();
+                    trigger_text = "Rewrite the thread summary from scratch in 2-3 sentences based on the latest thread context (do not append to the previous summary).".into();
                 }
                 if req_payload_val["auto_title"] == true {
                     trigger_text.push_str(
-                        " Begin the Markdown summary with a single '# <title>' line naming the specific issue in at most 80 characters, followed by the summary body. Use the language of the original request.",
+                        " Begin with a single '# <title>' line naming the specific issue in at most 80 characters, followed by a blank line and the 2-3 sentence summary body. Use the language of the original request.",
                     );
                 }
                 if !parts.is_empty() {

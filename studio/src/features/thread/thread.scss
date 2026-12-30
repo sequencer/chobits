@@ -109,6 +109,37 @@
 .cb-summary-editor-actions { @include row($spacing-03); justify-content: flex-end; }
 .cb-summary-agent-picker { position: relative; display: inline-flex; min-width: 0; }
 
+.cb-summary-auto-switch {
+  appearance: none;
+  @include irow($spacing-02);
+  min-height: $spacing-07;
+  padding: $spacing-01 $spacing-03;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--cds-text-secondary);
+  font-family: var(--sans);
+  @include type.type-style('label-01');
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color $duration-fast-01 motion(standard, productive),
+    color $duration-fast-01 motion(standard, productive),
+    border-color $duration-fast-01 motion(standard, productive);
+
+  &:hover { background: var(--cds-layer-hover-02); border-color: var(--cds-border-subtle-01); color: var(--cds-text-primary); }
+  &:focus-visible { @include focus-ring(-2px); }
+  &.is-off { color: var(--cds-text-helper); }
+}
+
+.cb-summary-auto-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--cds-support-success);
+  .cb-summary-auto-switch.is-off & { background: var(--cds-border-strong-01); }
+}
+
 .cb-summary-agent-trigger {
   appearance: none;
   @include irow($spacing-02);

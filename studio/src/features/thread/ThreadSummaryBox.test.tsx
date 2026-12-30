@@ -11,8 +11,14 @@ import {
 import { StudioProvider } from '../../api/studioStore';
 import { I18nProvider } from '../../i18n';
 import {
+  AUTO_SUMMARY_COOLDOWN_MS,
+  AUTO_SUMMARY_IDLE_MS,
+  AUTO_SUMMARY_SETTLE_MS,
+  computeAutoSummaryDelayMs,
   computeSummaryRefreshAnchor,
+  getAutoSummaryPreference,
   resolveEffectiveSummaryAgent,
+  setAutoSummaryPreference,
 } from '../../lib/threadSummaryController';
 import type { ExecutionGateHold, Thread } from '../../types/models';
 import { ThreadSummaryBox } from './ThreadSummaryBox';
@@ -59,6 +65,7 @@ afterEach(async () => {
   }
   container?.remove();
   container = null;
+  localStorage.clear();
 });
 
 describe('ThreadSummaryBox zero-config /btw auto-summary', () => {
@@ -273,5 +280,108 @@ describe('ThreadSummaryBox zero-config /btw auto-summary', () => {
     expect(unknownEl.innerHTML).toContain('src/lib.rs');
     expect(unknownEl.querySelector('[role="button"][data-workspace-path="src/lib.rs"]')).toBeNull();
     expect(unknownEl.innerHTML).not.toContain('href="file:');
+  });
+
+  it('toggles the auto-summary opt-out switch and persists preference per viewer', async () => {
+    const thread: Thread = {
+      ...INITIAL_THREADS[0]!,
+      summary: 'Existing concise summary.',
+    };
+    const el = await mountSummary(thread);
+    const toggleSwitch = el.querySelector<HTMLButtonElement>('button[role="switch"]')!;
+    expect(toggleSwitch).not.toBeNull();
+    expect(toggleSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(getAutoSummaryPreference('alice@laptop')).toBe(true);
+
+    await click(toggleSwitch);
+    expect(toggleSwitch.getAttribute('aria-checked')).toBe('false');
+    expect(getAutoSummaryPreference('alice@laptop')).toBe(false);
+
+    await click(toggleSwitch);
+    expect(toggleSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(getAutoSummaryPreference('alice@laptop')).toBe(true);
+
+    await act(async () => setAutoSummaryPreference('alice@laptop', false));
+    expect(getAutoSummaryPreference('alice@laptop')).toBe(false);
+  });
+
+  it('applies delta, idle, cooldown, and lazy expand/away gates to subsequent auto-summaries', () => {
+    const now = Date.parse('2026-12-30T12:00:00.000Z');
+    const makePost = (seq: number, body: string, createdAt: string, author = 'alice@laptop') => ({
+      type: 'post' as const,
+      id: `p-${seq}`,
+      seq,
+      author,
+      createdAt,
+      inReplyTo: null,
+      body,
+      mentions: [],
+      attachments: [],
+      triggeredRuns: [],
+    });
+    const agentAddr = INITIAL_IDENTITIES.find((id) => id.kind === 'agent')!.address;
+    const base: Thread = {
+      ...INITIAL_THREADS[0]!,
+      summary: 'Existing 2-sentence summary.',
+      summaryPostSeq: 1,
+      summaryUpdatedAt: '2026-12-30T11:50:00.000Z',
+      items: [
+        makePost(1, 'Initial question', '2026-12-30T11:45:00.000Z', agentAddr),
+        makePost(2, 'ok', '2026-12-30T11:59:30.000Z'),
+      ],
+    };
+
+    // Only 1 short uncovered post -> delta gate blocks refresh
+    expect(computeSummaryRefreshAnchor(base, INITIAL_IDENTITIES)).toBeNull();
+
+    // 1 long uncovered post (>= 400 chars) -> passes delta gate
+    const longDelta: Thread = {
+      ...base,
+      items: [
+        makePost(1, 'Initial question', '2026-12-30T11:45:00.000Z', agentAddr),
+        makePost(2, 'x'.repeat(420), '2026-12-30T11:59:30.000Z'),
+      ],
+    };
+    expect(computeSummaryRefreshAnchor(longDelta, INITIAL_IDENTITIES)).toBe(2);
+
+    // 3 short uncovered posts -> passes delta gate (Codex 3-turn threshold)
+    const threePosts: Thread = {
+      ...base,
+      items: [
+        makePost(1, 'Initial question', '2026-12-30T11:45:00.000Z', agentAddr),
+        makePost(2, 'step 1', '2026-12-30T11:58:00.000Z'),
+        makePost(3, 'step 2', '2026-12-30T11:59:00.000Z'),
+        makePost(4, 'step 3', '2026-12-30T11:59:30.000Z'),
+      ],
+    };
+    expect(computeSummaryRefreshAnchor(threePosts, INITIAL_IDENTITIES)).toBe(4);
+
+    // Active thread (last post 30s ago) -> waits remaining 2m30s of 3m idle window
+    expect(computeAutoSummaryDelayMs(threePosts, { nowMs: now })).toBe(AUTO_SUMMARY_IDLE_MS - 30_000);
+
+    // Expanded summary box or away >= 3m -> refreshes after settle (past 5m cooldown)
+    expect(computeAutoSummaryDelayMs(threePosts, { nowMs: now, isExpanded: true })).toBe(AUTO_SUMMARY_SETTLE_MS);
+    expect(computeAutoSummaryDelayMs(threePosts, { nowMs: now, awayMs: AUTO_SUMMARY_IDLE_MS })).toBe(AUTO_SUMMARY_SETTLE_MS);
+
+    // Within 5m cooldown -> defers at least until cooldown ends even if expanded
+    const recentlyUpdated: Thread = {
+      ...threePosts,
+      summaryUpdatedAt: '2026-12-30T11:58:00.000Z',
+    };
+    expect(computeAutoSummaryDelayMs(recentlyUpdated, { nowMs: now, isExpanded: true })).toBe(
+      AUTO_SUMMARY_COOLDOWN_MS - 120_000,
+    );
+
+    // Long-idle stale thread (last post 10m ago, past cooldown) -> refreshes promptly on open
+    const staleIdle: Thread = {
+      ...threePosts,
+      items: [
+        makePost(1, 'Initial question', '2026-12-30T11:40:00.000Z', agentAddr),
+        makePost(2, 'step 1', '2026-12-30T11:45:00.000Z'),
+        makePost(3, 'step 2', '2026-12-30T11:48:00.000Z'),
+        makePost(4, 'step 3', '2026-12-30T11:50:00.000Z'),
+      ],
+    };
+    expect(computeAutoSummaryDelayMs(staleIdle, { nowMs: now })).toBe(AUTO_SUMMARY_SETTLE_MS);
   });
 });

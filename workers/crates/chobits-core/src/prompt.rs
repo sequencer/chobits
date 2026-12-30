@@ -817,7 +817,7 @@ pub fn parse_btw_request(claimed: &ClaimedTurn) -> Option<BtwRequest> {
     let mut question = snap.payload.text.trim().to_owned();
     if question.is_empty() {
         match purpose.as_str() {
-            "summary" => question = "Summarize this conversation concisely.".to_owned(),
+            "summary" => question = "Summarize this conversation in 2-3 concise sentences.".to_owned(),
             "fuse_draft" => {
                 question = "Distill the selected discussion into a concise, structured Markdown agreement.".to_owned()
             }
@@ -850,7 +850,7 @@ pub fn parse_btw_request(claimed: &ClaimedTurn) -> Option<BtwRequest> {
 fn btw_purpose_instruction(purpose: &str) -> &'static str {
     match purpose {
         "summary" => {
-            "Output ONLY a concise, factual Markdown summary of the conversation (Goal, Progress & Decisions, Open Items) with no conversational preamble or outer code fences. If there is nothing substantive to summarize yet, reply exactly NO_SUMMARY."
+            "Output ONLY a 2-3 sentence plain-paragraph summary (roughly <=60 English words or <=120 Chinese characters) in the language of the thread. State only the goal, current outcome or decision, and any remaining blocker; omit intermediate steps and minor details. Do NOT use subheadings, bullet lists, bold labels, conversational preamble, or outer code fences. If there is nothing substantive to summarize yet, reply exactly NO_SUMMARY."
         }
         "fuse_draft" => {
             "Output ONLY a concise, structured Markdown agreement distilling the folded discussion (Goal/Context, Agreed Decisions & Constraints, Open Items / Next Steps). Incorporate every human review comment if provided. No conversational preamble or outer code fences."
@@ -1252,6 +1252,8 @@ mod tests {
         assert!(!btw_prompt.contains("agent spawn"));
         assert!(btw_prompt.contains("inspect: `erza blob cat safe.txt`"));
         assert!(btw_prompt.contains(&format!("inspect: `erza blob cat {sha_space}`")));
+        assert!(btw_prompt.contains("2-3 sentence plain-paragraph summary"));
+        assert!(btw_prompt.contains("Do NOT use subheadings, bullet lists"));
     }
 
     #[test]

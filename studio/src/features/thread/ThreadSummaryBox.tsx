@@ -12,8 +12,8 @@ import { summarizeRunActivity } from '../../lib/runStatus';
 import { threadActivity } from '../../lib/threadActivity';
 import { MarkdownBody, extractSiteFromAddress } from '../../lib/markdownRenderer';
 import {
-  AUTO_SUMMARY_SETTLE_MS, computeSummaryRefreshAnchor,
-  resolveEffectiveSummaryAgent,
+  computeAutoSummaryDelayMs, computeSummaryRefreshAnchor,
+  resolveEffectiveSummaryAgent, setAutoSummaryPreference, useAutoSummaryPreference,
 } from '../../lib/threadSummaryController';
 import type { Thread } from '../../types/models';
 import './thread.scss';
@@ -53,15 +53,47 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
   const [pickerOpen, setPickerOpen] = useState(false);
   const [summaryError, setSummaryError] = useState<string | null>(null);
   const [savingSummary, setSavingSummary] = useState(false);
+  const [awayMs, setAwayMs] = useState(0);
+  const autoSummaryEnabled = useAutoSummaryPreference(viewer);
   const pickerRef = useRef<HTMLDivElement | null>(null);
   const lastAutoKeyRef = useRef<string | null>(null);
+  const hiddenSinceRef = useRef<number | null>(null);
   const activeThreadIdRef = useRef(thread.id);
 
   useEffect(() => {
     activeThreadIdRef.current = thread.id;
     setSummaryError(null);
     setSavingSummary(false);
+    setAwayMs(0);
   }, [thread.id]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenSinceRef.current = Date.now();
+      } else if (hiddenSinceRef.current !== null) {
+        setAwayMs(Date.now() - hiddenSinceRef.current);
+        hiddenSinceRef.current = null;
+      }
+    };
+    const onBlur = () => {
+      if (hiddenSinceRef.current === null) hiddenSinceRef.current = Date.now();
+    };
+    const onFocus = () => {
+      if (hiddenSinceRef.current !== null) {
+        setAwayMs(Date.now() - hiddenSinceRef.current);
+        hiddenSinceRef.current = null;
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, []);
 
   const localActiveAgents = useMemo(() => {
     const hostLower = thread.hostSite.toLowerCase();
@@ -85,12 +117,16 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
       : summaryRun?.summary || t('summaryWaitingForEvent'));
 
   useEffect(() => {
-    if (!canTalk || isEditing || isRefreshing || !summaryAddr || refreshAnchorSeq === null) return;
+    if (!autoSummaryEnabled || !canTalk || isEditing || isRefreshing || !summaryAddr || refreshAnchorSeq === null) return;
     const triggerKey = `${thread.id}:${refreshAnchorSeq}`;
     if (lastAutoKeyRef.current === triggerKey) return;
-    const timer = window.setTimeout(() => { lastAutoKeyRef.current = triggerKey; void actions.refreshThreadSummary(thread.id); }, AUTO_SUMMARY_SETTLE_MS);
+    const delayMs = computeAutoSummaryDelayMs(thread, { isExpanded, awayMs });
+    const timer = window.setTimeout(() => {
+      lastAutoKeyRef.current = triggerKey;
+      void actions.refreshThreadSummary(thread.id);
+    }, delayMs);
     return () => window.clearTimeout(timer);
-  }, [actions, canTalk, isEditing, isRefreshing, refreshAnchorSeq, summaryAddr, thread.id]);
+  }, [actions, autoSummaryEnabled, awayMs, canTalk, isEditing, isExpanded, isRefreshing, refreshAnchorSeq, summaryAddr, thread]);
 
   useEffect(() => {
     if (!pickerOpen) return;
@@ -169,6 +205,18 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
         <div className="cb-summary-head-actions">
           {canTalk && (
             <>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoSummaryEnabled}
+                aria-label={t('summaryAutoToggleAria')}
+                title={autoSummaryEnabled ? t('summaryAutoToggleTitleOn') : t('summaryAutoToggleTitleOff')}
+                className={`cb-summary-auto-switch${autoSummaryEnabled ? ' is-on' : ' is-off'}`}
+                onClick={() => setAutoSummaryPreference(viewer, !autoSummaryEnabled)}
+              >
+                <span className="cb-summary-auto-dot" aria-hidden="true" />
+                <span>{autoSummaryEnabled ? t('summaryAutoToggleLabelOn') : t('summaryAutoToggleLabelOff')}</span>
+              </button>
               <IconButton kind="ghost" size="sm" disabled={isRefreshing} label={t('summaryRefresh')} onClick={() => void handleManualRefresh()}><Renew size={16} /></IconButton>
               <IconButton
                 kind={isEditing ? 'tertiary' : 'ghost'} size="sm" disabled={savingSummary} label={isEditing ? t('summaryEditing') : t('summaryEdit')} aria-pressed={isEditing}
