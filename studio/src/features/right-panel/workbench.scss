@@ -534,3 +534,82 @@
 @media (prefers-reduced-motion: reduce) {
   .cb-wb-toc-link { transition: none; }
 }
+
+.cb-git-add {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 7fr);
+  gap: $spacing-05;
+
+  > * { min-inline-size: 0; }
+  > .cb-wb-stack {
+    overflow-y: auto;
+    max-block-size: 55vh;
+    border-inline-end: 1px solid var(--cds-border-subtle-01);
+    padding-inline-end: $spacing-03;
+  }
+
+  @media (max-width: 42rem) {
+    grid-template-columns: minmax(0, 1fr);
+    > .cb-wb-stack { max-block-size: 10rem; border: 0; }
+  }
+}
+
+.cb-git-preset {
+  padding: $spacing-02;
+  background: transparent;
+  border: 0;
+  text-align: start;
+  overflow-wrap: anywhere;
+  color: var(--cds-text-primary);
+  cursor: pointer;
+
+  &:hover { background: var(--cds-layer-hover); }
+  &:focus-visible { @include focus-inset; }
+}
+
+.cb-git-name {
+  @include type.type-style('heading-03');
+  color: var(--cds-text-primary);
+  overflow-wrap: anywhere;
+}
+
+.cb-git-properties {
+  @include type.type-style('body-compact-01');
+  inline-size: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  color: var(--cds-text-primary);
+
+  th, td {
+    padding-block: $spacing-02;
+    vertical-align: middle;
+    border-block-end: 1px solid var(--cds-border-subtle-02);
+    overflow-wrap: anywhere;
+    text-align: start;
+  }
+  th {
+    @include type.type-style('label-01');
+    color: var(--cds-text-secondary);
+    inline-size: 32%;
+    padding-inline-end: $spacing-02;
+  }
+  .cb-branch-slot { max-inline-size: 100%; }
+}
+
+.cb-git-url {
+  @include row($spacing-02);
+  @include mono-code;
+  inline-size: 100%;
+  min-block-size: $spacing-06;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--cds-link-primary);
+  text-align: start;
+  cursor: pointer;
+
+  span { flex: 1; overflow-wrap: anywhere; }
+  svg { flex-shrink: 0; }
+  &:hover span { text-decoration: underline; }
+  &:focus-visible { @include focus-inset; }
+}

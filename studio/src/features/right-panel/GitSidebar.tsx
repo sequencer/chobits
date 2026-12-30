@@ -1,27 +1,27 @@
-import { memo, useEffect, useId, useMemo, useState, type ComponentProps } from 'react';
+import { memo, useEffect, useId, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Button,
   Checkbox,
   InlineNotification,
   Layer,
+  Modal,
   TextInput,
   Tile,
   Toggle,
-  preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
 import {
   Add,
   Branch,
   Checkmark,
   Close,
+  Code,
+  Copy,
   Download,
   Edit,
-  FolderOpen,
-  Locked,
   RecentlyViewed,
   Renew,
   TrashCan,
-  Unlocked,
   WarningAlt,
 } from '@carbon/icons-react';
 import { testGitRepository } from '../../api/httpClient';
@@ -49,10 +49,9 @@ import type {
 import { GitBranchPopover } from '../editor/GitBranchPopover';
 import { LineCounts } from '../editor/LineCounts';
 import '../../styles/carbon-form-controls.scss';
+import '../../styles/carbon-modal.scss';
 import '../editor/editor.scss';
 import './workbench.scss';
-
-type IconIndicatorKind = ComponentProps<typeof IconIndicator>['kind'];
 
 const EMPTY_FILES: WorkspaceFile[] = [];
 const EMPTY_REPOS: ThreadManagedRepository[] = [];
@@ -127,20 +126,38 @@ function authOptions(url: string, t: (k: keyof (typeof REPOSITORY_MESSAGES)['en'
     : [['sshKey', t('sshKey')]];
 }
 
-function cloneStatusIndicator(
-  status: ThreadManagedRepository['cloneStatus'],
-  t: (k: keyof (typeof REPOSITORY_MESSAGES)['en']) => string,
-): { kind: IconIndicatorKind; label: string } {
-  switch (status) {
-    case 'cloned':
-      return { kind: 'succeeded', label: t('statusCloned') };
-    case 'cloning':
-      return { kind: 'in-progress', label: t('statusCloning') };
-    case 'failed':
-      return { kind: 'failed', label: t('statusFailed') };
-    default:
-      return { kind: 'not-started', label: t('statusRegistered') };
-  }
+const CLONE_STATUS_LABELS = {
+  registered: 'statusRegistered',
+  cloning: 'statusCloning',
+  cloned: 'statusCloned',
+  failed: 'statusFailed',
+} as const;
+
+function RemoteUrl({ url }: { url: string }) {
+  const t = useSliceT(REPOSITORY_MESSAGES);
+  const [feedback, setFeedback] = useState<'copied' | 'copyFailed' | null>(null);
+
+  useEffect(() => {
+    if (!feedback) return;
+    const timer = window.setTimeout(() => setFeedback(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [feedback]);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setFeedback('copied');
+    } catch {
+      setFeedback('copyFailed');
+    }
+  };
+
+  return (
+    <button type="button" className="cb-git-url" title={url} aria-label={t('copyUrl')} onClick={copy}>
+      <span role="status">{feedback ? t(feedback) : url}</span>
+      {feedback === 'copied' ? <Checkmark size={16} /> : <Copy size={16} />}
+    </button>
+  );
 }
 
 interface RepoEditorFormProps {
@@ -393,7 +410,7 @@ export interface GitSidebarProps {
 
 /** Standalone Git panel: Managed Thread Repository Registry + Per-Repository Working Tree Changes. */
 export const GitSidebar = memo(function GitSidebar({ thread }: GitSidebarProps) {
-  const { locale } = useI18n();
+  const { locale, tc } = useI18n();
   const t = useSliceT(REPOSITORY_MESSAGES);
   const actions = useStudioActions();
   const s = useStudioSelector(
@@ -413,6 +430,7 @@ export const GitSidebar = memo(function GitSidebar({ thread }: GitSidebarProps) 
   );
 
   const [addingDraft, setAddingDraft] = useState<RepoFormDraft | null>(null);
+  const [presetVersion, setPresetVersion] = useState(0);
   const [editingDir, setEditingDir] = useState<string | null>(null);
   const [confirmRemoveDir, setConfirmRemoveDir] = useState<string | null>(null);
   const [busyDir, setBusyDir] = useState<string | null>(null);
@@ -530,6 +548,7 @@ export const GitSidebar = memo(function GitSidebar({ thread }: GitSidebarProps) 
 
   const handleQuickAddFromHistory = (entry: GitCloneHistoryEntry) => {
     setEditingDir(null);
+    setPresetVersion((version) => version + 1);
     setAddingDraft(draftFromHistory(entry, s.secrets));
   };
 
@@ -547,21 +566,19 @@ export const GitSidebar = memo(function GitSidebar({ thread }: GitSidebarProps) 
           <h2 className="cb-wb-card-title">
             <Branch size={16} aria-hidden="true" />
             <span>{t('managedTitle')}</span>
-            {s.managedRepos.length > 0 && <Tag size="sm" type="cool-gray">{s.managedRepos.length}</Tag>}
           </h2>
           <div className="cb-wb-inline-group">
             <IconButton kind="ghost" size="sm" label={t('retry')} onClick={handleRefresh}>
               <Renew size={16} />
             </IconButton>
-            {canMutate && !addingDraft && (
-              <Button kind="primary" size="sm" renderIcon={Add} data-testid="git-add-repo-btn" onClick={() => { setEditingDir(null); setAddingDraft(EMPTY_DRAFT); }}>
-                {t('addRepo')}
-              </Button>
+            {canMutate && (
+              <IconButton kind="primary" size="sm" label={t('addRepo')} data-testid="git-add-repo-btn"
+                onClick={() => { setEditingDir(null); setConfirmRemoveDir(null); setAddingDraft(EMPTY_DRAFT); }}>
+                <Add size={16} />
+              </IconButton>
             )}
           </div>
         </div>
-
-        <p className="cb-wb-helper">{t('scratchpadHint')}</p>
 
         {panelError && (
           <InlineNotification
@@ -572,61 +589,61 @@ export const GitSidebar = memo(function GitSidebar({ thread }: GitSidebarProps) 
           />
         )}
 
-        {addingDraft && canMutate && (
-          <RepoEditorForm
-            mode="add"
-            initialDraft={addingDraft}
-            secrets={s.secrets}
-            busy={formBusy}
-            onCancel={() => setAddingDraft(null)}
-            onSubmit={handleAddSubmit}
-          />
-        )}
-
-        {canMutate && s.history.length > 0 && (
-          <div className="cb-wb-stack" data-testid="git-clone-history">
-            <div className="cb-wb-section-head">
-              <span className="cb-wb-section-label">
-                <RecentlyViewed size={14} aria-hidden="true" /> {t('recentHistory')}
-              </span>
+        {addingDraft && canMutate && createPortal(
+          <Modal
+            open passiveModal size="md" modalHeading={t('addRepo')} closeButtonLabel={tc('close')}
+            onRequestClose={() => { if (!formBusy) setAddingDraft(null); }}
+          >
+            <div className="cb-git-add">
+              <div className="cb-wb-stack" data-testid="git-clone-history">
+                <h3 className="cb-wb-section-label">
+                  <RecentlyViewed size={14} aria-hidden="true" /> {t('recentHistory')}
+                </h3>
+                {!s.history.length && <p className="cb-wb-helper">{t('recentHistoryEmpty')}</p>}
+                <ul className="cb-wb-list">
+                  {s.history.map((entry) => (
+                    <li key={entry.repoUrl} className="cb-wb-row-between">
+                      <button
+                        type="button"
+                        className="cb-wb-member-text cb-git-preset"
+                        disabled={formBusy}
+                        data-testid={`git-history-use-${entry.dir}`}
+                        onClick={() => handleQuickAddFromHistory(entry)}
+                      >
+                        <span className="cb-wb-mono">{entry.dir}</span>
+                        <span className="cb-wb-member-meta" title={entry.repoUrl}>{entry.repoUrl}</span>
+                        {entry.baseRef && <span className="cb-wb-member-meta">{entry.baseRef}</span>}
+                        {entry.secretMissing && (
+                          <span className="cb-wb-helper">
+                            <WarningAlt size={12} aria-hidden="true" /> {t('secretMissingWarn')}
+                          </span>
+                        )}
+                      </button>
+                      <IconButton
+                        kind="ghost"
+                        size="sm"
+                        label={t('removeHistoryItem')}
+                        disabled={formBusy}
+                        onClick={() => void actions.deleteGitCloneHistoryEntry(entry.repoUrl)}
+                      >
+                        <Close size={14} />
+                      </IconButton>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+              <RepoEditorForm
+                key={presetVersion}
+                mode="add"
+                initialDraft={addingDraft}
+                secrets={s.secrets}
+                busy={formBusy}
+                onCancel={() => setAddingDraft(null)}
+                onSubmit={handleAddSubmit}
+              />
             </div>
-            <ul className="cb-wb-list">
-              {s.history.slice(0, 6).map((entry) => (
-                <li key={entry.repoUrl} className="cb-wb-member-row">
-                  <div className="cb-wb-member-text">
-                    <div className="cb-wb-member-addr cb-wb-mono">{entry.dir}</div>
-                    <div className="cb-wb-member-meta">
-                      {entry.repoUrl}{entry.baseRef ? ` · ${entry.baseRef}` : ''}
-                    </div>
-                    {entry.secretMissing && (
-                      <div className="cb-wb-member-meta">
-                        <WarningAlt size={12} aria-hidden="true" /> {t('secretMissingWarn')}
-                      </div>
-                    )}
-                  </div>
-                  <div className="cb-wb-member-controls">
-                    <Button
-                      kind="tertiary"
-                      size="sm"
-                      disabled={formBusy}
-                      data-testid={`git-history-use-${entry.dir}`}
-                      onClick={() => handleQuickAddFromHistory(entry)}
-                    >
-                      {t('addRepo')}
-                    </Button>
-                    <IconButton
-                      kind="ghost"
-                      size="sm"
-                      label={t('removeHistoryItem')}
-                      onClick={() => void actions.deleteGitCloneHistoryEntry(entry.repoUrl)}
-                    >
-                      <Close size={14} />
-                    </IconButton>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </div>
+          </Modal>,
+          document.body,
         )}
 
         {s.managedRepos.length === 0 ? (
@@ -635,36 +652,50 @@ export const GitSidebar = memo(function GitSidebar({ thread }: GitSidebarProps) 
           <ul className="cb-wb-list" data-testid="git-managed-repo-list">
             {s.managedRepos.map((repo) => {
               const liveGit = gitRepoByRoot.get(repo.dir.toLowerCase());
-              const indicator = cloneStatusIndicator(repo.cloneStatus, t);
               const isBusy = busyDir === repo.dir;
               const isEditing = editingDir === repo.dir;
               const isConfirmingRemove = confirmRemoveDir === repo.dir;
               return (
                 <li key={repo.dir} className="cb-wb-agent-panel" data-testid={`git-repo-card-${repo.dir}`}>
-                  <div className="cb-wb-row-between">
-                    <div className="cb-wb-card-title">
-                      <span className="cb-wb-mono">{repo.dir}/</span>
-                      <IconIndicator kind={indicator.kind} label={indicator.label} compact />
-                    </div>
-                    <div className="cb-wb-inline-group">
-                      {liveGit && <GitBranchPopover status={liveGit.status} />}
-                      <Tag size="sm" type={repo.accessMode === 'push' ? 'teal' : 'cool-gray'}>
-                        {repo.accessMode === 'push' ? <Unlocked size={12} aria-hidden="true" /> : <Locked size={12} aria-hidden="true" />}{' '}
-                        {t(repo.accessMode === 'push' ? 'accessPushTag' : 'accessReadOnlyTag')}
-                      </Tag>
-                      {repo.allowForcePush && <Tag size="sm" type="purple">{t('forcePushTag')}</Tag>}
-                      {!repo.autoClone && repo.cloneStatus !== 'cloned' && (
-                        <Tag size="sm" type="warm-gray">{t('onDemandTag')}</Tag>
+                  <h3 className="cb-git-name">{repo.dir}</h3>
+                  <table className="cb-git-properties" aria-label={repo.dir}>
+                    <tbody>
+                      <tr>
+                        <th scope="row">{t('remoteUrl')}</th>
+                        <td><RemoteUrl key={repo.repoUrl} url={repo.repoUrl} /></td>
+                      </tr>
+                      <tr>
+                        <th scope="row">{t('status')}</th>
+                        <td>
+                          {t(CLONE_STATUS_LABELS[repo.cloneStatus])}
+                          {!repo.autoClone && repo.cloneStatus !== 'cloned' && ` · ${t('onDemandTag')}`}
+                        </td>
+                      </tr>
+                      {liveGit && (liveGit.status.branch || liveGit.status.commit) && (
+                        <tr>
+                          <th scope="row">{t('currentBranch')}</th>
+                          <td><GitBranchPopover status={liveGit.status} /></td>
+                        </tr>
                       )}
-                    </div>
-                  </div>
-
-                  <div className="cb-wb-card-sub" title={repo.repoUrl}>{repo.repoUrl}</div>
-
-                  <div className="cb-wb-helper">
-                    {repo.baseRef || repo.resolvedRef ? `${repo.resolvedRef ?? repo.baseRef} · ` : ''}
-                    {repo.hasCredential ? t('ownerLabel', { owner: formatVisibleAddress(repo.ownerAddress) }) : t('none')}
-                  </div>
+                      {(repo.resolvedRef || repo.baseRef) && (
+                        <tr>
+                          <th scope="row">{t('branch')}</th>
+                          <td>{repo.resolvedRef || repo.baseRef}</td>
+                        </tr>
+                      )}
+                      <tr>
+                        <th scope="row">{t('access')}</th>
+                        <td>
+                          {t(repo.accessMode === 'push' ? 'accessPushTag' : 'accessReadOnlyTag')}
+                          {repo.allowForcePush && ` · ${t('forcePushTag')}`}
+                        </td>
+                      </tr>
+                      <tr>
+                        <th scope="row">{t('credentials')}</th>
+                        <td>{repo.hasCredential ? formatVisibleAddress(repo.ownerAddress) : t('none')}</td>
+                      </tr>
+                    </tbody>
+                  </table>
 
                   {repo.hasCredential && !repo.credentialHealthy && (
                     <InlineNotification kind="warning" lowContrast hideCloseButton title={t('credentialUnhealthy')} />
@@ -700,14 +731,14 @@ export const GitSidebar = memo(function GitSidebar({ thread }: GitSidebarProps) 
                       </Button>
                     )}
                     {repo.cloneStatus === 'cloned' && (
-                      <Button
+                      <IconButton
                         kind="ghost"
                         size="sm"
-                        renderIcon={FolderOpen}
+                        label={t('openInEditor')}
                         onClick={() => actions.requestRevealInFiles(thread.id, repo.dir)}
                       >
-                        {t('openInEditor')}
-                      </Button>
+                        <Code size={16} />
+                      </IconButton>
                     )}
                     {canMutate && (
                       <>
