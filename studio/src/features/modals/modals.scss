@@ -236,6 +236,7 @@
 }
 .cb-nt-file-toolbar { @include row($spacing-02); }
 .cb-nt-attached-copies { @include row($spacing-02, center, wrap); }
+.cb-nt-composer-attachments { @include col($spacing-02); align-items: stretch; }
 
 .cb-nt-actions-bar {
   display: grid;

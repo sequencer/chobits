@@ -29,6 +29,7 @@ import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { STORE_MESSAGES } from '../../i18n/storeMessages';
 import { replaceAgentMentionHandles } from '../../lib/identityPrettifier';
+import { rememberStagedMediaBlob } from '../../lib/mediaPreview';
 import type {
   Attachment,
   GitCloneHistoryEntry,
@@ -37,6 +38,7 @@ import type {
   ThreadRepositoryAuth,
   ThreadRepositoryInput,
 } from '../../types/models';
+import { ComposerAttachments } from '../thread/ComposerAttachments';
 import { prepareThreadAgent, selectedThreadAgent, threadAgentDraftAddress } from './newThreadIsland';
 import './modals.scss';
 import '../../styles/carbon-modal.scss';
@@ -129,6 +131,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
 
   const copyFileInputRef = useRef<HTMLInputElement | null>(null);
   const [draftConfirmOpen, setDraftConfirmOpen] = useState(false);
+  const [imageLightboxOpen, setImageLightboxOpen] = useState(false);
 
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
@@ -137,7 +140,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
 
   const mentionWizard = useMentionCompletionWizard({
     text: prompt, onChangeText: setPrompt, textareaRef: promptRef, anchorContainerRef: canvasRef,
-    placement: 'below-caret', originThread: null, active: true, paused: draftConfirmOpen,
+    placement: 'below-caret', originThread: null, active: true, paused: draftConfirmOpen || imageLightboxOpen,
     allowCreateAgent: !spawnAgent,
     onPrepareAgent: (input) => {
       const prepared = prepareThreadAgent(input, identities);
@@ -150,7 +153,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   const slashWizard = useSlashCommandWizard({
     threadId: null,
     text: prompt, onChangeText: setPrompt, textareaRef: promptRef, anchorContainerRef: canvasRef,
-    placement: 'below-caret', active: true, paused: draftConfirmOpen,
+    placement: 'below-caret', active: true, paused: draftConfirmOpen || imageLightboxOpen,
     onBeforeOpen: () => { mentionWizard.closeReset(); ghostRef.current?.clearGhost(); },
     onCaretRestored: () => ghostRef.current?.handleSelect(),
     onNavigateSettings: () => actions.closeNewThreadModal(),
@@ -158,7 +161,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
 
   const ghostCompletion = useGhostWordCompletion({
     text: prompt, viewerScope: viewer, completionModel, textareaRef: promptRef,
-    disabled: Boolean(mentionWizard.isOpen || mentionWizard.spawningAgent || slashWizard.isOpen || slashWizard.mintingLease || draftConfirmOpen),
+    disabled: Boolean(mentionWizard.isOpen || mentionWizard.spawningAgent || slashWizard.isOpen || slashWizard.mintingLease || draftConfirmOpen || imageLightboxOpen),
     onApplyText: setPrompt,
     interceptChange: (value, cursor) => mentionWizard.interceptTextareaChange(value, cursor) || slashWizard.interceptTextareaChange(value, cursor),
   });
@@ -290,7 +293,9 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
       const staged: Attachment[] = [];
       for (const file of list) {
         try {
-          staged.push(await apiUploadBlob(file));
+          const uploaded = await apiUploadBlob(file);
+          if (uploaded.sha256) rememberStagedMediaBlob(uploaded.sha256, file);
+          staged.push(uploaded);
         } catch (err) {
           if (!firstErr) firstErr = err;
           failed.push(file);
@@ -406,7 +411,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   };
 
   const carbonTheme = theme === 'dark' ? 'g100' : 'g10';
-  const blockingOverlay = Boolean(mentionWizard.isOpen || slashWizard.isOpen || draftConfirmOpen);
+  const blockingOverlay = Boolean(mentionWizard.isOpen || slashWizard.isOpen || draftConfirmOpen || imageLightboxOpen);
   const customIsHttps = !customUrl.trim() || customUrl.trim().startsWith('https://');
   const customAuthOpts: [ThreadRepositoryAuth, string][] = customIsHttps
     ? [['none', git('none')], ['token', git('token')], ['password', git('password')]]
@@ -497,19 +502,17 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
               )}
             </div>
 
-            {attachedCopies.length > 0 && (
-              <div className="cb-nt-attached-copies" data-testid="new-thread-attached-copies">
-                {attachedCopies.map((att) => (
-                  <DismissibleTag
-                    key={att.uri}
-                    size="sm"
-                    type="cool-gray"
-                    text={att.name}
-                    onClose={() => setAttachedCopies((prev) => prev.filter((a) => a.uri !== att.uri))}
-                  />
-                ))}
-              </div>
-            )}
+            <ComposerAttachments
+              attachments={attachedCopies}
+              draftText={prompt}
+              threadId={null}
+              tagLabel="name"
+              className="cb-nt-attached-copies cb-nt-composer-attachments"
+              testId={attachedCopies.length > 0 ? 'new-thread-attached-copies' : undefined}
+              onRemoveAttachment={(uri) => setAttachedCopies((prev) => prev.filter((a) => a.uri !== uri))}
+              onError={(err) => setAttachError(err.message)}
+              onLightboxOpenChange={setImageLightboxOpen}
+            />
 
             {attachError && (
               <div className="cb-nt-attach-error">

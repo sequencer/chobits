@@ -58,6 +58,7 @@ import {
   recordSseFrame,
 } from './devtoolsRecorder';
 import { registerSessionCleanup } from './sessionCleanup';
+import { rememberStagedMediaBlob } from '../lib/mediaPreview';
 import { blobToBytes, sha256Hex } from './sha256';
 import {
   normalizeAttachmentFromWire,
@@ -1590,12 +1591,14 @@ export async function apiUploadBlob(file: File, threadId?: string): Promise<Atta
   const text = await res.text();
   const manifest = JSON.parse(text) as Record<string, unknown>;
   recordHttpSuccess(captureId, res.status, manifest);
-  return normalizeAttachmentFromWire({ ...manifest, uri: undefined });
+  const normalized = normalizeAttachmentFromWire({ ...manifest, uri: undefined });
+  rememberStagedMediaBlob(normalized.sha256 ?? sha256, file);
+  return normalized;
 }
 
 export async function requestBlobReadGrant(
   sha256: string,
-  threadId: string,
+  threadId?: string | null,
 ): Promise<CachedWorkspaceReadGrant> {
   const sha = sha256.trim().toLowerCase();
   const path = `/fed/v1/blobs/${enc(sha)}`;
@@ -1604,7 +1607,7 @@ export async function requestBlobReadGrant(
     method: 'GET',
     path,
     query: {},
-    threadId,
+    threadId: threadId ?? null,
   });
   return {
     grant: granted.grant,
@@ -1613,11 +1616,11 @@ export async function requestBlobReadGrant(
   };
 }
 
-export async function apiDownloadBlob(sha256: string, threadId: string): Promise<Blob> {
+export async function apiDownloadBlob(sha256: string, threadId?: string | null): Promise<Blob> {
   if (typeof fetch !== 'function') throw new Error('fetch is unavailable in this environment');
   const sha = sha256.trim().toLowerCase();
   const path = `/fed/v1/blobs/${enc(sha)}`;
-  const { grant, origin } = await requestBlobReadGrant(sha, threadId);
+  const { grant, origin } = await requestBlobReadGrant(sha, threadId ?? null);
   const url = `${origin}${path}`;
   const headers: Record<string, string> = {
     Authorization: `Bearer ${grant}`,

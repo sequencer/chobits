@@ -3,7 +3,7 @@ import {
   type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode,
 } from 'react';
 import {
-  Button, DismissibleTag, InlineNotification, Layer,
+  Button, InlineNotification, Layer,
   Popover, PopoverContent,
 } from '@carbon/react';
 import { FastIconButton as IconButton, FastOperationalTag as OperationalTag } from '../../components/FastCarbon';
@@ -32,9 +32,11 @@ import {
   prettifyPlainTextMentions,
 } from '../../lib/identityPrettifier';
 import { MarkdownBody } from '../../lib/markdownRenderer';
+import { rememberStagedMediaBlob } from '../../lib/mediaPreview';
 import { extractPlainSnippet, extractPostQuotes, formatStructuredQuoteBlock } from '../../lib/threadStream';
 import { extractSiteFromAddress, formatWorkspaceLink } from '../../lib/workspaceLink';
 import type { Attachment, ComposerQuoteItem, Thread, WakeEntry, WorkspaceFile } from '../../types/models';
+import { ComposerAttachments } from './ComposerAttachments';
 import { PostAttachments } from './PostAttachments';
 import '../../styles/carbon-tooltip.scss';
 import './thread.scss';
@@ -332,6 +334,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
       for (const file of list) {
         try {
           const uploaded = await apiUploadBlob(file, thread.id);
+          if (uploaded.sha256) rememberStagedMediaBlob(uploaded.sha256, file);
           actions.addComposerAttachment(thread.id, uploaded);
         } catch (err) {
           if (!firstErr) firstErr = err;
@@ -517,18 +520,16 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                 <SlashCommandMenu {...slashWizard.menuProps} testIdPrefix="reply-slash" />
                 <DraftSecretGrants threadId={thread.id} grants={grants} />
 
-                {attachments.length > 0 && (
-                  <div className="cb-composer-atts">
-                    {attachments.map((att) => (
-                      <DismissibleTag
-                        key={att.uri} size="sm" type="cool-gray" text={att.path}
-                        title={t('removeAttachmentAria', { path: att.path })}
-                        dismissTooltipLabel={t('removeAttachmentAria', { path: att.path })}
-                        onClose={() => actions.removeComposerAttachment(thread.id, att.uri)}
-                      />
-                    ))}
-                  </div>
-                )}
+                <ComposerAttachments
+                  attachments={attachments}
+                  draftText={draft}
+                  threadId={thread.id}
+                  showImagePreviews={!previewOpen}
+                  tagLabel="path"
+                  className="cb-composer-atts"
+                  onRemoveAttachment={(uri) => actions.removeComposerAttachment(thread.id, uri)}
+                  onError={(err) => setUploadError(err.message)}
+                />
 
                 {previewOpen && (
                   <div className="cb-composer-preview" role="region" aria-label={t('tabPreview')} tabIndex={0}>

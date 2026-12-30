@@ -10,7 +10,12 @@ import { useI18n, useSliceT } from '../../i18n/index';
 import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { getBlobDownloadUrl } from '../../lib/blobUri';
-import { resolveSafeMediaInfo, useMediaObjectUrl, type SafeMediaInfo } from '../../lib/mediaPreview';
+import {
+  getStagedMediaBlob,
+  resolveSafeMediaInfo,
+  useMediaObjectUrl,
+  type SafeMediaInfo,
+} from '../../lib/mediaPreview';
 import type { Attachment } from '../../types/models';
 import { downloadBlobFile } from '../editor/editorUtils';
 import '../../styles/carbon-inline-loading.scss';
@@ -60,6 +65,8 @@ const MediaAttachmentItem = memo(function MediaAttachmentItem({
 
   const loader = useCallback(() => {
     if (!sha) return Promise.reject(new Error('Missing blob digest'));
+    const staged = getStagedMediaBlob(sha);
+    if (staged) return Promise.resolve(staged);
     return apiDownloadBlob(sha, threadId);
   }, [sha, threadId]);
 
@@ -324,6 +331,7 @@ export const PostAttachments = memo(function PostAttachments({
       <Modal
         open
         size="lg"
+        className="cb-image-lightbox-modal"
         passiveModal={!canDownloadLightbox}
         modalHeading={activeLightbox.att.name}
         modalLabel={activeLightbox.att.size}

@@ -481,8 +481,14 @@ export class DemoVirtualServer {
       if (method === 'GET' ? !access.canRead : !access.canTalk) {
         return err(403, 'Insufficient thread permissions for requested grant');
       }
-    } else if (!(service === 'babylon' && method === 'POST' && path === '/fed/v1/blobs')) {
-      return err(400, 'threadId may only be null for pre-thread Babylon blob uploads');
+    } else if (
+      !(
+        service === 'babylon' &&
+        ((method === 'POST' && path === '/fed/v1/blobs') ||
+          (method === 'GET' && /^\/fed\/v1\/blobs\/[0-9a-f]{64}$/i.test(path)))
+      )
+    ) {
+      return err(400, 'threadId may only be null for pre-thread Babylon blob operations');
     }
 
     const decodedPath = this.normalizeGrantPath(path);
@@ -521,7 +527,6 @@ export class DemoVirtualServer {
         if (!query.name) return err(400, 'Share upload grant requires query.name');
         singleUse = true;
       } else if (method === 'GET' && /^\/fed\/v1\/blobs\/[0-9a-f]{64}$/.test(decodedPath)) {
-        if (!threadId) return err(400, 'Share download grant requires threadId');
         singleUse = false;
       } else {
         return err(400, 'Unsupported Share Server grant route');

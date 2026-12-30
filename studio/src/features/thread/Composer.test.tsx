@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { INITIAL_IDENTITIES, INITIAL_PROJECTS, INITIAL_THREADS } from '../../__tests__/fixtures';
 import * as api from '../../api/httpClient';
 import { setPhrasePreference } from '../../lib/phraseCompletion';
+import { clearMediaObjectUrlCache } from '../../lib/mediaPreview';
 import { useStudioActions, useStudioChannelSelector } from '../../api/studioContext';
 import { beginDraftSecretMint, clearMintedSecretLeases, getDraftSecretGrants } from '../../lib/secretLeaseTokens';
 import { StudioProvider } from '../../api/studioStore';
@@ -35,6 +36,7 @@ let root: ReturnType<typeof createRoot>;
 afterEach(async () => {
   await act(async () => root.unmount());
   clearMintedSecretLeases();
+  clearMediaObjectUrlCache();
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -454,4 +456,161 @@ it('renders a clean reply target row without adjacent tag, @ on/off, or reply-to
   const skippedChip = Array.from(container.querySelectorAll<HTMLButtonElement>('.cb-whisper-bar button.cds--tag--operational'))
     .find((btn) => btn.textContent?.includes('codex-5.3'))!;
   expect(skippedChip.textContent).toContain('+');
+});
+
+it('renders inline image thumbnails and lightbox previews in Composer for staged image uploads and Markdown image syntax', async () => {
+  const shaShot = 'a'.repeat(64);
+  const shaBin = 'b'.repeat(64);
+  let objSeq = 0;
+  vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:composer-preview-${++objSeq}`);
+  vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+  const dlSpy = vi.spyOn(api, 'apiDownloadBlob');
+  vi.spyOn(api, 'apiUploadBlob').mockImplementation(async (file: File) => {
+    const isPng = file.type === 'image/png';
+    const sha = isPng ? shaShot : shaBin;
+    return {
+      name: file.name,
+      uri: `/fed/v1/blobs/${sha}`,
+      path: file.name,
+      size: '4 KB',
+      kind: isPng ? 'image' : 'binary',
+      isText: false,
+      sha256: sha,
+      mediaType: file.type,
+      sizeBytes: file.size,
+    };
+  });
+
+  const { el, input } = await mount();
+
+  // Attach both an image file and a binary file.
+  const copyInput = container.querySelector<HTMLInputElement>('[data-testid="composer-attach-copy-input"]')!;
+  const pngFile = new File(['png-data'], 'screenshot.png', { type: 'image/png' });
+  const binFile = new File(['bin-data'], 'payload.bin', { type: 'application/octet-stream' });
+  Object.defineProperty(copyInput, 'files', { value: [pngFile, binFile], configurable: true });
+  await act(async () => {
+    copyInput.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+
+  await vi.waitFor(() => {
+    expect(container.querySelectorAll('img.cb-composer-image-thumb')).toHaveLength(1);
+  });
+  // Uses cached local File directly without redundant apiDownloadBlob round-trip.
+  expect(dlSpy).not.toHaveBeenCalled();
+  expect(container.querySelector('img.cb-composer-image-thumb')?.getAttribute('src')).toMatch(/^blob:composer-preview-/);
+  // Non-image attachment stays as a DismissibleTag while image renders as a thumbnail card.
+  expect(container.querySelector('.cb-composer-att-tags')?.textContent).toContain('payload.bin');
+  expect(container.querySelector('.cb-composer-att-tags')?.textContent).not.toContain('screenshot.png');
+
+  // Typing Markdown https:// image syntax adds a live thumbnail card while ignoring inline code.
+  await input('See ![UI Mock](https://cdn.example.com/ui-mock.png) and `![code](https://cdn.example.com/ignore.png)`');
+  const thumbs = Array.from(container.querySelectorAll<HTMLImageElement>('img.cb-composer-image-thumb'));
+  expect(thumbs).toHaveLength(2);
+  expect(thumbs[1]?.getAttribute('src')).toBe('https://cdn.example.com/ui-mock.png');
+
+  // Focusing textarea keeps the live composer image strip visible.
+  await act(async () => {
+    el.focus();
+  });
+  expect(container.querySelectorAll('img.cb-composer-image-thumb')).toHaveLength(2);
+
+  // Clicking the staged image thumbnail opens the Carbon Modal lightbox.
+  const imgCardBtn = container.querySelector<HTMLButtonElement>('button.cb-composer-image-card')!;
+  await act(async () => {
+    imgCardBtn.click();
+  });
+  expect(document.body.querySelector('.cb-image-lightbox-img')?.getAttribute('src')).toMatch(/^blob:composer-preview-/);
+
+  // Close lightbox and remove the staged image via its corner remove button.
+  const closeModalBtn = document.body.querySelector<HTMLButtonElement>('.cb-image-lightbox-modal .cds--modal-close')!;
+  await act(async () => {
+    closeModalBtn.click();
+  });
+  const removeImgBtn = container.querySelector<HTMLButtonElement>('button.cb-composer-image-remove')!;
+  expect(removeImgBtn.getAttribute('aria-label')).toContain('screenshot.png');
+  await act(async () => {
+    removeImgBtn.click();
+  });
+  expect(container.querySelectorAll('img.cb-composer-image-thumb')).toHaveLength(1);
+  expect(container.querySelector('img.cb-composer-image-thumb')?.getAttribute('src')).toBe('https://cdn.example.com/ui-mock.png');
+});
+
+it('renders inline image previews and stacked lightbox inside NewThreadModal without closing the modal', async () => {
+  const shaNt = 'e'.repeat(64);
+  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:new-thread-preview-1');
+  vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+  vi.spyOn(api, 'apiUploadBlob').mockResolvedValue({
+    name: 'wireframe.png',
+    uri: `/fed/v1/blobs/${shaNt}`,
+    path: 'wireframe.png',
+    size: '8 KB',
+    kind: 'image',
+    isText: false,
+    sha256: shaNt,
+    mediaType: 'image/png',
+    sizeBytes: 8192,
+  });
+
+  function NewThreadHarness() {
+    const actions = useStudioActions();
+    return (
+      <>
+        <button id="open-nt" type="button" onClick={() => actions.openNewThreadModal()}>
+          Open
+        </button>
+        <NewThreadModal />
+      </>
+    );
+  }
+
+  root = createRoot(container);
+  await act(async () =>
+    root.render(
+      <I18nProvider>
+        <StudioProvider initialBootstrap={{ viewer: 'alice@laptop', identities: INITIAL_IDENTITIES }}>
+          <NewThreadHarness />
+        </StudioProvider>
+      </I18nProvider>,
+    ),
+  );
+
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('#open-nt')!.click();
+  });
+
+  const fileInput = document.querySelector<HTMLInputElement>('[data-testid="new-thread-attach-copy-input"]')!;
+  const pngFile = new File(['nt-png'], 'wireframe.png', { type: 'image/png' });
+  Object.defineProperty(fileInput, 'files', { value: [pngFile], configurable: true });
+  await act(async () => {
+    fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+
+  await vi.waitFor(() => {
+    expect(document.querySelectorAll('img.cb-composer-image-thumb')).toHaveLength(1);
+  });
+
+  const promptEl = document.querySelector<HTMLTextAreaElement>('#new-thread-prompt-input')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(
+      promptEl,
+      'Design ref ![Spec](https://cdn.example.com/spec.webp)',
+    );
+    promptEl.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+  });
+
+  expect(document.querySelectorAll('img.cb-composer-image-thumb')).toHaveLength(2);
+
+  // Open and close lightbox inside NewThreadModal without triggering draft exit confirmation.
+  const thumbBtn = document.querySelector<HTMLButtonElement>('button.cb-composer-image-card')!;
+  await act(async () => {
+    thumbBtn.click();
+  });
+  expect(document.body.querySelector('.cb-image-lightbox-img')?.getAttribute('src')).toBe('blob:new-thread-preview-1');
+
+  const closeLightboxBtn = document.body.querySelector<HTMLButtonElement>('.cb-image-lightbox-modal .cds--modal-close')!;
+  await act(async () => {
+    closeLightboxBtn.click();
+  });
+  expect(document.querySelector('[data-testid="new-thread-floating-modal"]')).toBeTruthy();
+  expect(document.querySelector('[data-testid="new-thread-draft-confirm-modal"]')).toBeNull();
 });

@@ -26,6 +26,8 @@ export {
 
 const MAX_CACHED_IDLE_ITEMS = 32;
 const MAX_CACHED_IDLE_BYTES = 96 * 1024 * 1024;
+const MAX_STAGED_MEDIA_ITEMS = 32;
+const STAGED_SHA256_RE = /^[0-9a-f]{64}$/i;
 
 interface CacheEntry {
   key: string;
@@ -37,6 +39,48 @@ interface CacheEntry {
 }
 
 const mediaUrlCache = new Map<string, CacheEntry>();
+const stagedMediaBlobs = new Map<string, Blob>();
+let stagedMediaBytes = 0;
+
+/**
+ * Cache an in-memory uploaded `Blob`/`File` by SHA-256 so composer image previews
+ * render immediately without re-downloading bytes that are already in browser memory.
+ */
+export function rememberStagedMediaBlob(sha256: string, blob: Blob): void {
+  const key = sha256.trim().toLowerCase();
+  if (!STAGED_SHA256_RE.test(key)) return;
+  if (blob.size > AUTO_INLINE_MEDIA_MAX_BYTES) return;
+
+  const existing = stagedMediaBlobs.get(key);
+  if (existing) {
+    stagedMediaBytes = Math.max(0, stagedMediaBytes - existing.size);
+    stagedMediaBlobs.delete(key);
+  }
+  stagedMediaBlobs.set(key, blob);
+  stagedMediaBytes += blob.size;
+
+  while (
+    stagedMediaBlobs.size > MAX_STAGED_MEDIA_ITEMS ||
+    (stagedMediaBytes > MAX_CACHED_IDLE_BYTES && stagedMediaBlobs.size > 1)
+  ) {
+    const oldestKey = stagedMediaBlobs.keys().next().value;
+    if (oldestKey === undefined) break;
+    const removed = stagedMediaBlobs.get(oldestKey);
+    stagedMediaBlobs.delete(oldestKey);
+    if (removed) stagedMediaBytes = Math.max(0, stagedMediaBytes - removed.size);
+  }
+}
+
+export function getStagedMediaBlob(sha256?: string | null): Blob | null {
+  if (!sha256) return null;
+  const key = sha256.trim().toLowerCase();
+  const found = stagedMediaBlobs.get(key);
+  if (!found) return null;
+  // Refresh insertion order for LRU eviction.
+  stagedMediaBlobs.delete(key);
+  stagedMediaBlobs.set(key, found);
+  return found;
+}
 
 function revokeObjectUrlSafe(url: string | null): void {
   if (!url) return;
@@ -85,6 +129,8 @@ export function clearMediaObjectUrlCache(): void {
     revokeObjectUrlSafe(entry.url);
   }
   mediaUrlCache.clear();
+  stagedMediaBlobs.clear();
+  stagedMediaBytes = 0;
 }
 
 registerSessionCleanup(clearMediaObjectUrlCache);
