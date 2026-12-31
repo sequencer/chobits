@@ -583,30 +583,6 @@
   &.is-error { border-color: var(--cds-support-error); }
 }
 .cb-media-error-text { @include type.type-style('helper-text-01'); color: var(--cds-text-error); }
-.cb-image-lightbox-modal.cb-image-lightbox-modal { z-index: 9400; }
-.cb-media-navigation {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: $spacing-04;
-  @include type.type-style("body-compact-01");
-}
-.cb-image-lightbox-stage {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 12rem;
-  padding: $spacing-03;
-  background: var(--cds-layer-01);
-}
-.cb-image-lightbox-img {
-  display: block;
-  max-width: 100%;
-  max-height: 72vh;
-  width: auto;
-  height: auto;
-  object-fit: contain;
-}
 .cb-att-list { display: flex; flex-wrap: wrap; gap: $spacing-02; min-width: 0; > * { max-inline-size: 100%; min-inline-size: 0; } }
 .cb-att-name { font-family: var(--mono); font-weight: 500; color: var(--cds-text-primary); @include ellipsis; }
 .cb-att-size { font-family: var(--mono); color: var(--cds-text-helper); margin-left: $spacing-01; }

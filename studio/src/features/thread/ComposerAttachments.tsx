@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Button, DismissibleTag, InlineLoading, Modal, Theme } from '@carbon/react';
+import { Button, DismissibleTag, InlineLoading, Theme } from '@carbon/react';
 import { Close, Image as ImageIcon, Renew } from '@carbon/icons-react';
 import { apiDownloadBlob } from '../../api/httpClient';
 import { useStudioSelector } from '../../api/studioContext';
@@ -10,12 +10,9 @@ import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { getBlobDownloadUrl } from '../../lib/blobUri';
 import { extractMarkdownImageEmbeds, type MarkdownImageEmbed } from '../../lib/markdownImages';
-import {
-  getStagedMediaBlob,
-  resolveSafeMediaInfo,
-  useMediaObjectUrl,
-  type SafeMediaInfo,
-} from '../../lib/mediaPreview';
+import { resolveSafeMediaInfo, getStagedMediaBlob } from '../../lib/mediaPreview';
+import { AttachmentImage, useAttachmentMedia, type AttachmentMediaEntry } from './AttachmentMedia';
+import { MediaGallery, GalleryImage } from '../../components/MediaGallery';
 import type { Attachment } from '../../types/models';
 import { downloadBlobFile } from '../editor/editorUtils';
 import type { PostAttachmentsError } from './PostAttachments';
@@ -36,28 +33,13 @@ export interface ComposerAttachmentsProps {
   onLightboxOpenChange?: (open: boolean) => void;
 }
 
-interface StagedImageEntry {
-  att: Attachment;
-  media: SafeMediaInfo;
-  blobUrl: string | null;
-  key: string;
-}
-
-interface ComposerLightboxTarget {
-  name: string;
-  size?: string;
-  url: string;
-  isExternal?: boolean;
-  downloadAtt?: Attachment;
-}
-
 interface ComposerStagedImageCardProps {
-  entry: StagedImageEntry;
+  entry: AttachmentMediaEntry;
   threadId: string | null;
   backendConnected: boolean;
   tagLabel: 'path' | 'name';
   onRemove: (uri: string) => void;
-  onOpenLightbox: (target: ComposerLightboxTarget) => void;
+  onOpenLightbox: (key: string) => void;
 }
 
 const ComposerStagedImageCard = memo(function ComposerStagedImageCard({
@@ -68,52 +50,15 @@ const ComposerStagedImageCard = memo(function ComposerStagedImageCard({
   onRemove,
   onOpenLightbox,
 }: ComposerStagedImageCardProps) {
-  const { locale } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
   const git = useSliceT(REPOSITORY_MESSAGES);
-  const { att, media, blobUrl } = entry;
+  const { att } = entry;
 
   const displayName = (tagLabel === 'name' ? att.name || att.path : att.path || att.name) || 'image';
   const removeLabel = t('removeAttachmentAria', { path: displayName });
 
-  const sha = att.sha256?.trim().toLowerCase() ?? null;
-  const localBlob = sha ? getStagedMediaBlob(sha) : null;
-  const hasAuthorizedSource = Boolean(sha && (localBlob || backendConnected));
-  const cacheKey = hasAuthorizedSource
-    ? `blob:${threadId ?? 'staged'}:${sha}:${media.mimeType}`
-    : null;
-  const fallbackUrl = !hasAuthorizedSource && !backendConnected ? (blobUrl ?? (att.uri || null)) : null;
-
-  const loader = useCallback(() => {
-    if (!sha) return Promise.reject(new Error('Missing blob digest'));
-    const cached = getStagedMediaBlob(sha);
-    if (cached) return Promise.resolve(cached);
-    return apiDownloadBlob(sha, threadId);
-  }, [sha, threadId]);
-
-  const formatErr = useCallback(
-    (err: unknown) => formatServiceErrorMessage(err, locale),
-    [locale],
-  );
-
-  const stream = useMemo(
-    () =>
-      !localBlob && backendConnected && threadId && sha
-        ? { source: 'blob' as const, threadId, sha256: sha }
-        : null,
-    [backendConnected, localBlob, sha, threadId],
-  );
-
-  const { status, url, error, containerRef, loadNow, retry, onMediaError } = useMediaObjectUrl({
-    cacheKey,
-    mimeType: media.mimeType,
-    enabled: hasAuthorizedSource,
-    fallbackUrl,
-    sizeBytes: att.sizeBytes,
-    stream,
-    loader,
-    formatError: formatErr,
-  });
+  const { status, url, error, containerRef, loadNow, retry, onMediaError } =
+    useAttachmentMedia({ entry, threadId, backendConnected });
 
   const removeButton = (
     <button
@@ -136,14 +81,7 @@ const ComposerStagedImageCard = memo(function ComposerStagedImageCard({
           className="cb-image-card cb-composer-image-card"
           title={t('imagePreviewTitle', { name: att.name || displayName })}
           aria-label={t('imagePreviewTitle', { name: att.name || displayName })}
-          onClick={() =>
-            onOpenLightbox({
-              name: att.name || displayName,
-              size: att.size,
-              url,
-              downloadAtt: att,
-            })
-          }
+          onClick={() => onOpenLightbox(entry.key)}
         >
           <img
             src={url}
@@ -190,7 +128,7 @@ const ComposerStagedImageCard = memo(function ComposerStagedImageCard({
 
 interface ComposerMarkdownImageCardProps {
   embed: MarkdownImageEmbed;
-  onOpenLightbox: (target: ComposerLightboxTarget) => void;
+  onOpenLightbox: (key: string) => void;
 }
 
 const ComposerMarkdownImageCard = memo(function ComposerMarkdownImageCard({
@@ -232,13 +170,7 @@ const ComposerMarkdownImageCard = memo(function ComposerMarkdownImageCard({
         className="cb-image-card cb-composer-image-card"
         title={t('imagePreviewTitle', { name: embed.label })}
         aria-label={t('imagePreviewTitle', { name: embed.label })}
-        onClick={() =>
-          onOpenLightbox({
-            name: embed.label,
-            url: embed.src,
-            isExternal: true,
-          })
-        }
+        onClick={() => onOpenLightbox(embed.src)}
       >
         <img
           key={retrySeq}
@@ -269,12 +201,12 @@ export const ComposerAttachments = memo(function ComposerAttachments({
 }: ComposerAttachmentsProps) {
   const backendConnected = useStudioSelector((s) => s.backendConnected);
   const theme = useStudioSelector((s) => s.theme);
-  const { locale, tc } = useI18n();
+  const { locale } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
 
-  const [lightbox, setLightbox] = useState<{ scopeKey: string; target: ComposerLightboxTarget } | null>(null);
+  const [lightbox, setLightbox] = useState<{ scopeKey: string; key: string } | null>(null);
   const scopeKey = threadId ?? '__new_thread__';
-  const activeLightbox = lightbox && lightbox.scopeKey === scopeKey ? lightbox.target : null;
+  const activeLightbox = lightbox && lightbox.scopeKey === scopeKey ? lightbox.key : null;
 
   const lightboxOpenRef = useRef(false);
   const onLightboxOpenChangeRef = useRef(onLightboxOpenChange);
@@ -292,8 +224,8 @@ export const ComposerAttachments = memo(function ComposerAttachments({
   );
 
   const openLightbox = useCallback(
-    (target: ComposerLightboxTarget) => {
-      setLightbox({ scopeKey, target });
+    (key: string) => {
+      setLightbox({ scopeKey, key });
       if (!lightboxOpenRef.current) {
         lightboxOpenRef.current = true;
         onLightboxOpenChangeRef.current?.(true);
@@ -335,9 +267,9 @@ export const ComposerAttachments = memo(function ComposerAttachments({
 
   const { imageEntries, tagAttachments } = useMemo(() => {
     if (!showImagePreviews) {
-      return { imageEntries: [] as StagedImageEntry[], tagAttachments: attachments };
+      return { imageEntries: [] as AttachmentMediaEntry[], tagAttachments: attachments };
     }
-    const imgs: StagedImageEntry[] = [];
+    const imgs: AttachmentMediaEntry[] = [];
     const tags: Attachment[] = [];
     attachments.forEach((att, idx) => {
       const media = resolveSafeMediaInfo(att.name || att.path, att.mediaType);
@@ -370,39 +302,36 @@ export const ComposerAttachments = memo(function ComposerAttachments({
     return null;
   }
 
-  const canDownloadLightbox = Boolean(
-    activeLightbox?.downloadAtt?.sha256 &&
-      (backendConnected || getStagedMediaBlob(activeLightbox.downloadAtt.sha256)),
-  );
-
-  const lightboxNode = activeLightbox ? (
+  const galleryItems = activeLightbox ? [
+    ...imageEntries.map((entry) => ({
+      key: entry.key,
+      name: entry.att.name || entry.att.path,
+      size: entry.att.size,
+      thumbnail: <AttachmentImage thumbnail entry={entry} threadId={threadId} backendConnected={backendConnected} />,
+    })),
+    ...markdownEmbeds.map((embed) => ({
+      key: embed.src,
+      name: embed.label,
+      thumbnail: <img src={embed.src} alt="" loading="lazy" referrerPolicy="no-referrer" />,
+    })),
+  ] : [];
+  const position = galleryItems.findIndex((item) => item.key === activeLightbox);
+  const entry = imageEntries[position];
+  const embed = markdownEmbeds[position - imageEntries.length];
+  const downloadable = entry?.att.sha256 && (backendConnected || getStagedMediaBlob(entry.att.sha256));
+  const lightboxNode = entry || embed ? (
     <Theme theme={theme === 'dark' ? 'g100' : 'g10'}>
-      <Modal
-        open
-        size="lg"
-        className="cb-image-lightbox-modal"
-        passiveModal={!canDownloadLightbox}
-        modalHeading={activeLightbox.name}
-        modalLabel={activeLightbox.size}
-        closeButtonLabel={tc('close')}
-        onRequestClose={closeLightbox}
-        {...(canDownloadLightbox && activeLightbox.downloadAtt
-          ? {
-              primaryButtonText: t('attachmentDownloadLabel'),
-              secondaryButtonText: tc('close'),
-              onRequestSubmit: () => triggerDownload(activeLightbox.downloadAtt!),
-            }
-          : {})}
+      <MediaGallery
+        items={galleryItems}
+        index={position}
+        onSelect={(index) => openLightbox(galleryItems[index]!.key)}
+        onClose={closeLightbox}
+        onDownload={downloadable ? () => triggerDownload(entry.att) : undefined}
       >
-        <div className="cb-image-lightbox-stage">
-          <img
-            src={activeLightbox.url}
-            alt={activeLightbox.name}
-            className="cb-image-lightbox-img"
-            referrerPolicy={activeLightbox.isExternal ? 'no-referrer' : undefined}
-          />
-        </div>
-      </Modal>
+        {entry
+          ? <AttachmentImage entry={entry} threadId={threadId} backendConnected={backendConnected} />
+          : embed && <GalleryImage src={embed.src} alt={embed.label} referrerPolicy="no-referrer" />}
+      </MediaGallery>
     </Theme>
   ) : null;
 

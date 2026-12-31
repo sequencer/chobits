@@ -550,6 +550,16 @@ it('renders inline image thumbnails and lightbox previews in Composer for staged
   });
   expect(document.body.querySelector('.cb-image-lightbox-img')?.getAttribute('src')).toMatch(/^blob:composer-preview-/);
 
+  expect(document.querySelector('.cb-gallery-download')).toBeTruthy();
+  await act(async () => {
+    document.querySelector<HTMLButtonElement>('.cb-gallery-strip button:last-child')!.click();
+  });
+  const external = document.querySelector('.cb-image-lightbox-img');
+  expect(external?.getAttribute('src')).toBe('https://cdn.example.com/ui-mock.png');
+  expect(external?.getAttribute('referrerpolicy')).toBe('no-referrer');
+  expect(document.querySelector('.cb-gallery-download')).toBeNull();
+  expect(dlSpy).not.toHaveBeenCalled();
+
   // Close lightbox and remove the staged image via its corner remove button.
   const closeModalBtn = document.body.querySelector<HTMLButtonElement>('.cb-image-lightbox-modal .cds--modal-close')!;
   await act(async () => {

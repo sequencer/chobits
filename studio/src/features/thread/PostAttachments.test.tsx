@@ -164,6 +164,14 @@ describe('PostAttachments inline image, audio, and video rendering', () => {
     const modal = '.cb-image-lightbox-modal';
     await click('.cb-att-list > :first-child');
     expect(document.querySelector(modal + ' img')?.getAttribute('alt')).toBe('one.png');
+    expect(document.querySelectorAll('.cb-gallery-strip button')).toHaveLength(4);
+    expect(document.querySelector('.cb-gallery-strip [aria-current]')?.getAttribute('aria-label')).toBe('one.png');
+    await click('.cb-gallery-zoom button:last-child');
+    expect(document.querySelector<HTMLImageElement>('.cb-image-lightbox-img')?.style.transform).toContain('scale(2)');
+    await click('.cb-gallery-strip button:nth-child(3)');
+    expect(document.querySelector('.cb-gallery-strip [aria-current]')?.getAttribute('aria-label')).toBe('two.png');
+    expect(document.querySelector<HTMLImageElement>('.cb-image-lightbox-img')?.style.transform).toContain('scale(1)');
+    await click('.cb-gallery-strip button:first-child');
     await click('.cb-media-navigation button:first-child');
     expect(document.querySelector(modal + ' video')).toBeTruthy();
     await click('.cb-media-navigation button:last-child');
@@ -174,7 +182,7 @@ describe('PostAttachments inline image, audio, and video rendering', () => {
     });
     expect(document.querySelector(modal + ' img')?.getAttribute('alt')).toBe('two.png');
     expect(save).not.toHaveBeenCalled();
-    await click(modal + ' .cds--modal-footer .cds--btn--primary');
+    await click(modal + ' .cb-gallery-download');
     expect(download).toHaveBeenLastCalledWith('4'.repeat(64), 'th-42');
     expect(save).toHaveBeenCalledTimes(1);
     await click(modal + ' .cds--modal-close');
@@ -188,6 +196,38 @@ describe('PostAttachments inline image, audio, and video rendering', () => {
     expect(download).toHaveBeenLastCalledWith('2'.repeat(64), 'th-42');
     expect(save).toHaveBeenCalledTimes(2);
     expect(document.querySelector(modal)).toBeNull();
+  });
+
+  it('swipes between images and keeps the current slide while dragging a zoomed image', async () => {
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:swipe');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    vi.spyOn(httpClient, 'apiDownloadBlob').mockResolvedValue(new Blob(['image']));
+    await renderConnected(['1', '2'].map((digit) => ({
+      name: digit + '.png', path: digit + '.png', uri: '', kind: 'image', size: '1 KB',
+      isText: false, sha256: digit.repeat(64),
+    })));
+    await act(async () => { container.querySelector<HTMLButtonElement>('.cb-image-card')!.click(); });
+    const swipe = async (dx: number, dy = 0) => {
+      const viewport = document.querySelector<HTMLElement>('.cb-gallery-viewport')!;
+      const slide = document.querySelector<HTMLElement>('.cb-gallery-content')!;
+      viewport.setPointerCapture = slide.setPointerCapture = vi.fn();
+      const touch = { bubbles: true, pointerId: 1, isPrimary: true, pointerType: 'touch' };
+      await act(async () => {
+        viewport.dispatchEvent(new PointerEvent('pointerdown', touch));
+        viewport.dispatchEvent(new PointerEvent('pointerup', { ...touch, clientX: dx, clientY: dy }));
+      });
+    };
+    const current = () => document.querySelector('.cb-image-lightbox-img')?.getAttribute('alt');
+    await swipe(-60, 100);
+    expect(current()).toBe('1.png');
+    await swipe(-100);
+    expect(current()).toBe('2.png');
+    await act(async () => { document.querySelector<HTMLButtonElement>('.cb-gallery-zoom button:last-child')!.click(); });
+    await swipe(100);
+    expect(current()).toBe('2.png');
+    await act(async () => { document.querySelector<HTMLButtonElement>('.cb-gallery-zoom button:nth-child(2)')!.click(); });
+    await swipe(100);
+    expect(current()).toBe('1.png');
   });
 
   it('defers auto-loading media larger than 32 MiB until the user clicks Load preview', async () => {
