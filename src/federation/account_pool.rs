@@ -947,6 +947,42 @@ impl FederationEngine {
     // 4-Tier Local & Federated Slot Policy Evaluator
     // ------------------------------------------------------------------------
 
+    pub(crate) async fn bound_slot_denial_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        target_agent: &Address,
+        now: DateTime<Utc>,
+    ) -> FedResult<Option<String>> {
+        // Mentions use the creator's slot grant only for this thread-bound agent.
+        // Recheck at both admission and claim, independent of any released wake hold.
+        let binding: Option<(String, String)> = sqlx::query_as(
+            "SELECT account_slot_id, creator_address FROM agents
+             WHERE site_id = $1 AND home_site = $1 AND agent_id = $2 AND account_slot_id <> ''",
+        )
+        .bind(self.site_id())
+        .bind(target_agent.discriminator_id())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((slot_id, creator)) = binding else {
+            return Ok(None);
+        };
+        let (Some(slot), Ok(creator)) = (
+            self.load_worker_account_row_tx(tx, &slot_id).await?,
+            Address::from_str(&creator),
+        ) else {
+            return Ok(Some("Bound account slot or creator unavailable".to_owned()));
+        };
+        let decision = self
+            .evaluate_slot_access_tx(tx, &slot, &creator, None, now)
+            .await?;
+        Ok(match decision {
+            SlotAccessDecision::Allow => None,
+            SlotAccessDecision::Reject(reason) | SlotAccessDecision::Hold { reason, .. } => {
+                Some(reason)
+            }
+        })
+    }
+
     pub(crate) async fn evaluate_slot_access_tx(
         &self,
         conn: &mut SqliteConnection,

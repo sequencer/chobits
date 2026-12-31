@@ -7305,18 +7305,7 @@ impl FederationEngine {
                 "An authorized account slot is required to spawn as a speaker".into(),
             ));
         }
-        let bound_slot_id = selected_slot
-            .as_ref()
-            .map(|s| s.slot_id.clone())
-            .or_else(|| {
-                prepared
-                    .account_slot_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-            })
-            .unwrap_or_default();
+        let bound_slot_id = selected_slot.map(|slot| slot.slot_id).unwrap_or_default();
 
         self.ensure_reservation_name_available_tx(&mut **tx, tref, &prepared.name, true, None)
             .await?;

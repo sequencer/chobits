@@ -775,6 +775,57 @@ impl FederationEngine {
         Ok(needs_retry)
     }
 
+    async fn reject_wake_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        thread: &ThreadRef,
+        wake_id: &str,
+        draft_id: Option<&str>,
+        reason: &str,
+        now_ms: i64,
+    ) -> FedResult<()> {
+        let now_str = now_iso();
+        sqlx::query(
+            "UPDATE thread_wakes SET status = 'rejected', final_summary = $5, updated_at = $6
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(wake_id)
+        .bind(reason)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE thread_runs SET status = 'cancelled', summary = $5, finished_at = $6
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(wake_id)
+        .bind(reason)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
+        if let Some(did) = draft_id {
+            sqlx::query(
+                "UPDATE thread_fuse_drafts SET status = 'reviewing', error_message = $5, updated_at = $6
+                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND id = $4 AND status = 'drafting'",
+            )
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .bind(did)
+            .bind(reason)
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Admit eligible waiting wakes for a thread in durable arrival order (`server-spec.md` §6.2).
     pub async fn admit_waiting_wakes_for_thread(&self, thread: &ThreadRef) -> FedResult<usize> {
         let mut admitted = 0usize;
@@ -1338,46 +1389,12 @@ impl FederationEngine {
                 }
 
                 if let AgentAccessDecision::Reject { reason } = &eval.decision {
-                    sqlx::query(
-                        "UPDATE thread_wakes SET status = 'rejected', final_summary = $5, updated_at = $6
-                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
-                    )
-                    .bind(self.site_id())
-                    .bind(&thread.home_site)
-                    .bind(&thread.thread_id)
-                    .bind(&wake_id)
-                    .bind(reason)
-                    .bind(now_ms)
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query(
-                        "UPDATE thread_runs SET status = 'cancelled', summary = $5, finished_at = $6
-                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
-                    )
-                    .bind(self.site_id())
-                    .bind(&thread.home_site)
-                    .bind(&thread.thread_id)
-                    .bind(&wake_id)
-                    .bind(reason)
-                    .bind(&now_str)
-                    .execute(&mut *tx)
-                    .await?;
-                    if wake_mode == "fuse_draft"
-                        && let Some(did) = req_payload_val.get("draft_id").and_then(Value::as_str)
-                    {
-                        sqlx::query(
-                            "UPDATE thread_fuse_drafts SET status = 'reviewing', error_message = $5, updated_at = $6
-                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND id = $4 AND status = 'drafting'",
-                        )
-                        .bind(self.site_id())
-                        .bind(&thread.home_site)
-                        .bind(&thread.thread_id)
-                        .bind(did)
-                        .bind(reason)
-                        .bind(&now_str)
-                        .execute(&mut *tx)
+                    let draft_id = req_payload_val
+                        .get("draft_id")
+                        .filter(|_| wake_mode == "fuse_draft")
+                        .and_then(Value::as_str);
+                    self.reject_wake_tx(&mut tx, thread, &wake_id, draft_id, reason, now_ms)
                         .await?;
-                    }
                     continue;
                 }
 
@@ -2401,45 +2418,12 @@ impl FederationEngine {
                     .bind(reason)
                     .execute(&mut *tx)
                     .await?;
-                    sqlx::query(
-                        "UPDATE thread_wakes SET status = 'rejected', updated_at = $5, final_summary = $6
-                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
-                    )
-                    .bind(self.site_id())
-                    .bind(&thread.home_site)
-                    .bind(&thread.thread_id)
-                    .bind(&wake_id_str)
-                    .bind(now_ms)
-                    .bind(reason)
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query(
-                        "UPDATE thread_runs SET status = 'cancelled', summary = $5, finished_at = $6
-                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
-                    )
-                    .bind(self.site_id())
-                    .bind(&thread.home_site)
-                    .bind(&thread.thread_id)
-                    .bind(&wake_id_str)
-                    .bind(reason)
-                    .bind(now_iso())
-                    .execute(&mut *tx)
-                    .await?;
-                    if wake_mode == "fuse_draft"
-                        && let Some(did) = snapshot.payload.metadata.get("draft_id").and_then(Value::as_str)
-                    {
-                        sqlx::query(
-                            "UPDATE thread_fuse_drafts SET status = 'reviewing', error_message = 'Policy rejected before claim', updated_at = $5
-                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND id = $4 AND status = 'drafting'",
-                        )
-                        .bind(self.site_id())
-                        .bind(&thread.home_site)
-                        .bind(&thread.thread_id)
-                        .bind(did)
-                        .bind(now_iso())
-                        .execute(&mut *tx)
+                    let draft_id = snapshot.payload.metadata
+                        .get("draft_id")
+                        .filter(|_| wake_mode == "fuse_draft")
+                        .and_then(Value::as_str);
+                    self.reject_wake_tx(&mut tx, &thread, &wake_id_str, draft_id, reason, now_ms)
                         .await?;
-                    }
                     continue;
                 }
 

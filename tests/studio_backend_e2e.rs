@@ -6149,6 +6149,22 @@ async fn e2e_r05_side_queries_enforce_agent_and_worker_policies() {
         })
         .await
         .unwrap();
+    // Also queue a Fuse draft to verify claim-time rejection restores the draft
+    // and propagates the same policy reason to the draft, wake and turn.
+    let draft = engine
+        .create_fuse_draft(
+            &alice,
+            &tid,
+            chobits::federation::studio_store::CreateFuseDraftReq {
+                source_seqs: vec![1, 2],
+                agent_address: Some(ag_addr.clone()),
+                draft_markdown: None,
+                instruction: None,
+            },
+        )
+        .await
+        .unwrap();
+    engine.admit_all_waiting_wakes().await.unwrap();
     let _ = engine.refresh_thread_summary(&alice, &tid).await.unwrap();
     // Now flip policy to reject before worker calls claim.
     engine
@@ -6177,6 +6193,23 @@ async fn e2e_r05_side_queries_enforce_agent_and_worker_policies() {
         .is_none(),
         "policy revoked before claim must block side-query execution"
     );
+
+    let (status, error, turn, wake): (String, String, String, String) =
+        sqlx::query_as(
+            "SELECT d.status, d.error_message, t.outcome_summary, w.final_summary
+             FROM thread_fuse_drafts d
+             JOIN turns t USING (site_id, home_site, thread_id, wake_id)
+             JOIN thread_wakes w USING (site_id, home_site, thread_id, wake_id)
+             WHERE d.id = $1 AND t.status = 'cancelled'",
+        )
+        .bind(draft["id"].as_str().unwrap())
+        .fetch_one(engine.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(status, "reviewing");
+    assert_eq!(error, turn);
+    assert_eq!(error, wake);
+    assert!(!error.is_empty());
 
     for h in handles {
         h.abort();
