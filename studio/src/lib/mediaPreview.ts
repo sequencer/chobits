@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type RefCallback } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type RefCallback } from 'react';
 import { registerSessionCleanup } from '../api/sessionCleanup';
 import {
   buildMediaStreamUrl,
@@ -39,6 +39,8 @@ interface CacheEntry {
 }
 
 const mediaUrlCache = new Map<string, CacheEntry>();
+// Invalidated entries are unavailable to new viewers but still owned by existing ones.
+const retiredEntries = new Set<CacheEntry>();
 const stagedMediaBlobs = new Map<string, Blob>();
 let stagedMediaBytes = 0;
 
@@ -115,13 +117,13 @@ function evictIdleEntries(): void {
   }
 }
 
-export function invalidateMediaObjectUrl(cacheKey: string): void {
+export function invalidateMediaObjectUrl(cacheKey: string, expectedUrl?: string): void {
   const entry = mediaUrlCache.get(cacheKey);
-  if (!entry) return;
+  if (!entry || (expectedUrl && entry.url !== expectedUrl)) return;
   mediaUrlCache.delete(cacheKey);
-  if (entry.refCount <= 1) {
-    revokeObjectUrlSafe(entry.url);
-  }
+  if (!entry.url) return;
+  if (entry.refCount === 0) revokeObjectUrlSafe(entry.url);
+  else retiredEntries.add(entry);
 }
 
 export function clearMediaObjectUrlCache(): void {
@@ -129,6 +131,8 @@ export function clearMediaObjectUrlCache(): void {
     revokeObjectUrlSafe(entry.url);
   }
   mediaUrlCache.clear();
+  for (const entry of retiredEntries) revokeObjectUrlSafe(entry.url);
+  retiredEntries.clear();
   stagedMediaBlobs.clear();
   stagedMediaBytes = 0;
 }
@@ -141,6 +145,26 @@ function stampSafeBlobMime(blob: Blob, mimeType: string): Blob {
     return blob.slice(0, blob.size, mimeType);
   }
   return new Blob([blob], { type: mimeType });
+}
+
+function retainEntry(entry: CacheEntry): () => void {
+  entry.refCount += 1;
+  entry.lastUsedAt = Date.now();
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    entry.refCount -= 1;
+    if (entry.refCount !== 0) return;
+    if (retiredEntries.delete(entry)) {
+      revokeObjectUrlSafe(entry.url);
+      return;
+    }
+    if (mediaUrlCache.get(entry.key) !== entry) return;
+    entry.lastUsedAt = Date.now();
+    if (!entry.url && !entry.inFlight) mediaUrlCache.delete(entry.key);
+    else evictIdleEntries();
+  };
 }
 
 /**
@@ -164,23 +188,7 @@ export function acquireMediaObjectUrl(
     };
     mediaUrlCache.set(cacheKey, entry);
   }
-  entry.refCount += 1;
-  entry.lastUsedAt = Date.now();
-
-  let released = false;
-  const release = () => {
-    if (released) return;
-    released = true;
-    const current = mediaUrlCache.get(cacheKey);
-    if (!current || current !== entry) return;
-    current.refCount = Math.max(0, current.refCount - 1);
-    current.lastUsedAt = Date.now();
-    if (current.refCount === 0 && !current.url && !current.inFlight) {
-      mediaUrlCache.delete(cacheKey);
-      return;
-    }
-    evictIdleEntries();
-  };
+  const release = retainEntry(entry);
 
   if (entry.url) {
     return { promise: Promise.resolve(entry.url), release };
@@ -223,6 +231,36 @@ export function acquireMediaObjectUrl(
   }
 
   return { promise, release };
+}
+
+// Deliver a cache hit synchronously under a retained reference. A null loader
+// allows large previews to share an existing URL without starting a download.
+function subscribeMediaUrl(
+  cacheKey: string,
+  mimeType: string,
+  loader: (() => Promise<Blob>) | null,
+  onUrl: (url: string | null) => void,
+  onError: (error: unknown) => void,
+) {
+  const entry = mediaUrlCache.get(cacheKey);
+  if (entry?.url) {
+    const release = retainEntry(entry);
+    onUrl(entry.url);
+    return release;
+  }
+
+  onUrl(null);
+  if (!loader) return;
+  const { promise, release } = acquireMediaObjectUrl(cacheKey, mimeType, loader);
+  let active = true;
+  void promise.then(
+    (url) => { if (active) onUrl(url); },
+    (error: unknown) => { if (active) onError(error); },
+  );
+  return () => {
+    active = false;
+    release();
+  };
 }
 
 export type MediaObjectUrlStatus = 'idle' | 'deferred' | 'loading' | 'ready' | 'error';
@@ -291,20 +329,12 @@ export function useMediaObjectUrl({
     status: MediaObjectUrlStatus;
     url: string | null;
     error: string | null;
-  }>(() => {
-    // An inline preview or thumbnail already holds this URL. Paint it on the
-    // first gallery frame while the effect acquires the new viewer's reference.
-    const cached = !lazy && enabled && !useSwStreaming && cacheKey ? mediaUrlCache.get(cacheKey) : null;
-    if (cached?.url && cached.refCount > 0) {
-      return { requestKey, status: 'ready', url: cached.url, error: null };
-    }
-    return { requestKey: null, status: 'idle', url: null, error: null };
-  });
+  }>({ requestKey: null, status: 'idle', url: null, error: null });
 
   const loaderRef = useRef(loader);
   const formatErrorRef = useRef(formatError);
   const isVisibleRef = useRef(!supportsObserver);
-  useEffect(() => {
+  useLayoutEffect(() => {
     loaderRef.current = loader;
     formatErrorRef.current = formatError;
     isVisibleRef.current = isVisible;
@@ -351,24 +381,24 @@ export function useMediaObjectUrl({
     !useSwStreaming && enabled && cacheKey && mimeType && (userRequested || isVisible),
   );
 
-  useEffect(() => {
+  // Acquire during commit, after the previous viewer releases its reference
+  // and before paint. An uncommitted render must never borrow or retain a URL.
+  useLayoutEffect(() => {
     if (!shouldAcquire || !cacheKey || !mimeType || !requestKey) return undefined;
-    // A second view may share an already loaded large file. Check immediately
-    // before acquiring its own reference so a cache miss never starts a download.
-    if (cacheOnly && !mediaUrlCache.get(cacheKey)?.url) return undefined;
-    let cancelled = false;
-
-    const { promise, release } = acquireMediaObjectUrl(cacheKey, mimeType, () =>
-      loaderRef.current(),
-    );
-
-    void promise.then(
-      (objectUrl) => {
-        if (cancelled) return;
-        setState({ requestKey, status: 'ready', url: objectUrl, error: null });
+    return subscribeMediaUrl(
+      cacheKey,
+      mimeType,
+      cacheOnly ? null : () => loaderRef.current(),
+      (url) => {
+        if (url) {
+          setState({ requestKey, status: 'ready', url, error: null });
+        } else {
+          setState((previous) => previous.requestKey === requestKey
+            ? { requestKey: null, status: 'idle', url: null, error: null }
+            : previous);
+        }
       },
-      (err: unknown) => {
-        if (cancelled) return;
+      (err) => {
         const msg = formatErrorRef.current
           ? formatErrorRef.current(err)
           : err instanceof Error
@@ -377,11 +407,6 @@ export function useMediaObjectUrl({
         setState({ requestKey, status: 'error', url: null, error: msg });
       },
     );
-
-    return () => {
-      cancelled = true;
-      release();
-    };
   }, [shouldAcquire, cacheOnly, cacheKey, mimeType, requestKey]);
 
   const loadNow = useCallback(() => {
@@ -394,10 +419,7 @@ export function useMediaObjectUrl({
       setManualLoadKey(cacheKey);
       return;
     }
-    if (cacheKey) {
-      invalidateMediaObjectUrl(cacheKey);
-      setManualLoadKey(cacheKey);
-    }
+    if (cacheKey) setManualLoadKey(cacheKey);
     setRetryCount((n) => n + 1);
   }, [cacheKey, useSwStreaming]);
 
@@ -413,10 +435,10 @@ export function useMediaObjectUrl({
       return;
     }
     if (cacheKey && requestKey) {
-      invalidateMediaObjectUrl(cacheKey);
+      if (state.url) invalidateMediaObjectUrl(cacheKey, state.url);
       setState({ requestKey, status: 'error', url: null, error: null });
     }
-  }, [cacheKey, isOversized, requestKey, useSwStreaming]);
+  }, [cacheKey, isOversized, requestKey, state.url, useSwStreaming]);
 
   if (!enabled) {
     return {
