@@ -1,7 +1,7 @@
 import { threadActivity } from '../../lib/threadActivity';
 import { memo, useEffect, useMemo } from 'react';
 import { Activity, ApplicationWeb, Branch, Code, Debug, Locked, SettingsAdjust } from '@carbon/icons-react';
-import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { shallowEqual, useStudioSelector } from '../../api/studioContext';
 import { deriveWorkspaceGitRepos } from '../../files/workspaceGit';
 import { useSliceT } from '../../i18n';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
@@ -13,14 +13,14 @@ const EMPTY_REPOS: ThreadManagedRepository[] = [];
 export interface RightRailSwitcherProps {
   thread: Thread;
   previewAvailable?: boolean;
+  onToggle: (mode: RightPanelMode) => void;
 }
 
 export const RightRailSwitcher = memo(function RightRailSwitcher({
   thread,
-  previewAvailable,
+  previewAvailable, onToggle,
 }: RightRailSwitcherProps) {
   const t = useSliceT(PANEL_MESSAGES);
-  const actions = useStudioActions();
   const { rightPanelOpen, rightPanelMode, openCount, files, gitRepo, managedRepos, slug } = useStudioSelector((s) => {
     const tabs = s.openTabsByThread[thread.id];
     return {
@@ -53,28 +53,24 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({
     const onKeyDown = (e: KeyboardEvent) => {
       if (!e.repeat && (e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'Period') {
         e.preventDefault();
-        actions.toggleRightPanelMode('devtools', thread.id);
+        onToggle('devtools');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [actions, thread.id]);
-
-  const selectMode = (mode: RightPanelMode) => {
-    actions.toggleRightPanelMode(mode, thread.id);
-  };
+  }, [onToggle]);
 
   return (
     <aside className="session-rail" aria-label={t('rightPanelModeAria')}>
-      <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'info'} aria-label={t('tabThreadInfo')} title={t('railInspectorTitle')} onClick={() => selectMode('info')}>
+      <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'info'} aria-label={t('tabThreadInfo')} title={t('railInspectorTitle')} onClick={() => onToggle('info')}>
         <SettingsAdjust size={18} aria-hidden="true" />
       </button>
 
-      <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'secrets'} aria-label={t('tabThreadSecrets')} title={t('railSecretsTitle')} data-testid="rail-secrets-btn" onClick={() => selectMode('secrets')}>
+      <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'secrets'} aria-label={t('tabThreadSecrets')} title={t('railSecretsTitle')} data-testid="rail-secrets-btn" onClick={() => onToggle('secrets')}>
         <Locked size={18} aria-hidden="true" />
       </button>
 
-      <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'runs'} aria-label={runsCount > 0 ? `${t('tabAgentRuns')} (${runsCount})` : t('tabAgentRuns')} title={t('railRunsTitle')} onClick={() => selectMode('runs')}>
+      <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'runs'} aria-label={runsCount > 0 ? `${t('tabAgentRuns')} (${runsCount})` : t('tabAgentRuns')} title={t('railRunsTitle')} onClick={() => onToggle('runs')}>
         <Activity size={18} aria-hidden="true" />
         {badgeNum > 0 && (
           <span className={`session-rail-count${runningCount > 0 ? ' is-running' : ''}`} aria-hidden="true">
@@ -85,7 +81,7 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({
 
       <span className="session-rail-divider" aria-hidden="true" />
 
-      <button type="button" className="session-rail-btn" aria-pressed={gitActive} aria-label={gitBadgeNum > 0 ? `${t('tabGit')} (${gitBadgeNum})` : t('tabGit')} title={t('railGitTitle')} data-testid="rail-git-btn" onClick={() => selectMode('git')}>
+      <button type="button" className="session-rail-btn" aria-pressed={gitActive} aria-label={gitBadgeNum > 0 ? `${t('tabGit')} (${gitBadgeNum})` : t('tabGit')} title={t('railGitTitle')} data-testid="rail-git-btn" onClick={() => onToggle('git')}>
         <Branch size={18} aria-hidden="true" />
         {gitBadgeNum > 0 && (
           <span className={`session-rail-count${cloningRepoCount > 0 ? ' is-running' : ''}`} aria-hidden="true">
@@ -94,21 +90,21 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({
         )}
       </button>
 
-      <button type="button" className="session-rail-btn" aria-pressed={editorActive} aria-label={openCount > 0 ? `${t('tabStudioEditor')} (${openCount})` : t('tabStudioEditor')} title={t('railEditorTitle')} onClick={() => selectMode('editor')}>
+      <button type="button" className="session-rail-btn" aria-pressed={editorActive} aria-label={openCount > 0 ? `${t('tabStudioEditor')} (${openCount})` : t('tabStudioEditor')} title={t('railEditorTitle')} onClick={() => onToggle('editor')}>
         <Code size={18} aria-hidden="true" />
         {openCount > 0 && <span className="session-rail-count" aria-hidden="true">{openCount > 99 ? '99+' : openCount}</span>}
       </button>
 
       {previewAvailable && (
         <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'preview'}
-          aria-label={t('tabPreview')} title={t('tabPreview')} onClick={() => selectMode('preview')}>
+          aria-label={t('tabPreview')} title={t('tabPreview')} onClick={() => onToggle('preview')}>
           <ApplicationWeb size={18} aria-hidden="true" />
         </button>
       )}
 
       <div className="session-rail-bottom">
         <span className="session-rail-divider" aria-hidden="true" />
-        <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'devtools'} aria-label={t('tabDevtools')} title={t('railDevtoolsTitle')} data-testid="rail-devtools-btn" onClick={() => selectMode('devtools')}>
+        <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'devtools'} aria-label={t('tabDevtools')} title={t('railDevtoolsTitle')} data-testid="rail-devtools-btn" onClick={() => onToggle('devtools')}>
           <Debug size={18} aria-hidden="true" />
         </button>
       </div>

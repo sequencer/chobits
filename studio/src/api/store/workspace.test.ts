@@ -35,8 +35,7 @@ function setup(initialFiles: WorkspaceFile[] = []) {
   let files: Record<string, WorkspaceFile[]> = { [threadId]: initialFiles };
   let workspaceFileErrorByThread: Record<string, { path: string; message: string } | null> = {};
   const dispatchTabs = vi.fn();
-  const setRightPanelOpen = vi.fn();
-  const setRightPanelMode = vi.fn();
+  const setRightPanel = vi.fn();
   const handleMutationFailure = vi.fn();
   const formatActionError = vi.fn((err: unknown) => (err instanceof Error ? err.message : String(err)));
   const loadThreadWorkspace = vi.fn().mockResolvedValue(undefined);
@@ -47,13 +46,13 @@ function setup(initialFiles: WorkspaceFile[] = []) {
       gitByThread: {},
       openTabsByThread: {},
       activeFileByThread: {},
+      activeThreadId: threadId, panelsByThread: new Map(),
       rightPanelOpen: false,
       rightPanelMode: 'info',
     }),
     withCanTalk: () => true,
     dispatchTabs,
-    setRightPanelOpen,
-    setRightPanelMode,
+    setRightPanel,
     setFileBrowserOpenState: vi.fn(),
     setCompareFileByThread: vi.fn(),
     setLanguageOverridesByThread: vi.fn(),
@@ -84,8 +83,7 @@ function setup(initialFiles: WorkspaceFile[] = []) {
     file: () => files[threadId]?.[0],
     fileError: () => workspaceFileErrorByThread[threadId] ?? null,
     dispatchTabs,
-    setRightPanelOpen,
-    setRightPanelMode,
+    setRightPanel,
     formatActionError,
     handleMutationFailure,
     loadThreadWorkspace,
@@ -112,7 +110,7 @@ describe('workspace read-only state and mutations', () => {
 
   it('fetches file content on openWorkspaceFile and never creates phantom empty files on 404/403/503', async () => {
     vi.spyOn(api, 'apiGetWorkspaceFile').mockResolvedValueOnce(loadedFile('fresh content', '"v2"'));
-    const { actions, files, fileError, dispatchTabs, setRightPanelOpen, setRightPanelMode, handleMutationFailure } = setup([]);
+    const { actions, files, fileError, dispatchTabs, setRightPanel, handleMutationFailure } = setup([]);
 
     actions.openWorkspaceFile(threadId, path);
     await vi.waitFor(() => expect(files()).toEqual([loadedFile('fresh content', '"v2"')]));
@@ -123,8 +121,7 @@ describe('workspace read-only state and mutations', () => {
       actions.openWorkspaceFile(threadId, `missing-${status}.rs`);
       await vi.waitFor(() => expect(fileError()).toEqual({ path: `missing-${status}.rs`, message: `err ${status}` }));
       expect(handleMutationFailure).not.toHaveBeenCalled();
-      expect(setRightPanelOpen).toHaveBeenCalledWith(true);
-      expect(setRightPanelMode).toHaveBeenCalledWith('editor');
+      expect(setRightPanel).toHaveBeenCalledWith(true, 'editor', threadId);
       expect(files().some((f) => f.path === `missing-${status}.rs`)).toBe(false);
     }
 

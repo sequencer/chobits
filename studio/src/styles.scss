@@ -717,6 +717,7 @@ $proj-colors: (
 }
 
 .gl-right {
+  &[hidden] { display: none; }
   position: relative;
   display: flex;
   flex-direction: column;

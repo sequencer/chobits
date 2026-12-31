@@ -5,11 +5,13 @@ import { formatServiceErrorMessage } from '../../api/studioHelpers';
 import { useI18n, useSliceT } from '../../i18n';
 import { PREVIEW_MESSAGES } from '../../i18n/previewMessages';
 import { remember, type HistoryEntry } from './history';
+import { LIMIT, useSessions, type PreviewSessions, type Session } from './PreviewSessions';
+import { Replacement } from './Replacement';
 import { StaticPreviewContext } from './StaticPreviewContext';
 import '../../styles/carbon-modal.scss';
 
-export function PreviewSetup({ threadId, plugin, entry, close, opened }: {
-  threadId: string; plugin: PreviewPlugin; entry?: HistoryEntry;
+export function PreviewSetup({ sessions, label, threadId, plugin, entry, close, opened }: {
+  sessions: PreviewSessions; label: string; threadId: string; plugin: PreviewPlugin; entry?: HistoryEntry;
   close: () => void; opened: (id: string, saved?: HistoryEntry) => void;
 }) {
   const { locale, tc } = useI18n();
@@ -34,7 +36,10 @@ export function PreviewSetup({ threadId, plugin, entry, close, opened }: {
     });
     return () => { active = false; };
   }, [threadId, plugin, locale]);
-  const valid = name.trim() && plugin.inputs.every(({ id, optional, type }) =>
+  const { items } = useSessions(sessions);
+  const [replace, choose] = useState<Session>();
+  const full = items.length >= LIMIT;
+  const valid = (!full || (replace && items.includes(replace))) && name.trim() && plugin.inputs.every(({ id, optional, type }) =>
     optional || type === 'boolean' || String(values[id]).trim());
   async function submit() {
     if (!valid || busy) return;
@@ -43,13 +48,16 @@ export function PreviewSetup({ threadId, plugin, entry, close, opened }: {
     const inputs = Object.fromEntries(Object.entries(values).map(([key, value]) =>
       [key, Array.isArray(value) ? value.map((s) => s.trim()).filter(Boolean) : value]));
     try {
-      const result = await previewApi.launch(threadId, plugin.id, name.trim(), inputs);
+      const result = await sessions.open(threadId, label, async () => ({
+        ...await previewApi.launch(threadId, plugin.id, name.trim(), inputs),
+        plugin: plugin.id, name: name.trim(),
+      }), replace, { busy: t('busy'), limit: t('limit') });
       opened(result.id, save ? remember(plugin, name.trim(), inputs, entry) : undefined);
     } catch (e) { setError(formatServiceErrorMessage(e, locale)); setBusy(false); }
   }
   return <Modal open size="sm" modalHeading={plugin.name} onRequestClose={() => { if (!busy) close(); }}
     onRequestSubmit={() => void submit()} primaryButtonDisabled={!valid || busy}
-    primaryButtonText={busy ? t('starting') : t('start')} secondaryButtonText={tc('cancel')}>
+    primaryButtonText={busy ? t('starting') : full ? t('replace') : t('start')} secondaryButtonText={tc('cancel')}>
     <Layer><Stack gap={5}>
       <TextInput id="preview-name" data-modal-primary-focus labelText={t('name')} value={name}
         maxLength={48} disabled={busy} onChange={(e) => setName(e.target.value)} />
@@ -76,6 +84,7 @@ export function PreviewSetup({ threadId, plugin, entry, close, opened }: {
       })}
       <Checkbox id="preview-remember" checked={save} disabled={busy} labelText={t('save')} onChange={(_, { checked }) => setSave(checked)} />
       <p className="cb-preview-hint">{t(isStatic ? 'demoWarning' : 'warning')}</p>
+      {full && <Replacement items={items} selected={replace} choose={choose} />}
       {error && <InlineNotification lowContrast kind="error" title={t('error')} subtitle={error} hideCloseButton />}
     </Stack></Layer>
   </Modal>;

@@ -1,3 +1,4 @@
+import type { ThreadPanel } from './store/threadPanels';
 import { createContext, useCallback, useContext, useRef, useSyncExternalStore } from 'react';
 import type { ProjectRoleInfo } from './studioPermissions';
 import type { ViewerAttentionSummary } from './studioDerived';
@@ -130,6 +131,7 @@ export interface StudioApi {
   cloneThreadRepository(threadId: string, dir: string): Promise<{ repo?: ThreadManagedRepository; error?: string }>;
   fetchThreadRepositoryRemote(threadId: string, dir: string, unshallow?: boolean): Promise<{ error?: string }>;
   openThreadInfoPanel(): void; openStudioEditorAlone(threadId: string): void;
+  closeRightPanel(threadId: string, mode: RightPanelMode): void;
   toggleRightPanelMode(mode: RightPanelMode, threadId?: string): void; openAttachmentInEditor(threadId: string, filePath: string): void;
   toggleFileBrowser(): void; setFileBrowserOpen(open: boolean): void;
   openWorkspaceFile(threadId: string, filePath: string, options?: { preview?: boolean; compare?: boolean; line?: number }): void;
@@ -187,6 +189,7 @@ export interface StudioContextValue extends StudioApi {
   centerView: CenterViewMode; dashboardExpandedPane: DashboardExpandedPane; projectSection?: ProjectSection; settingsSection: SettingsSection; activeProjectId: string | null; activeThreadId: string;
   scrollTargetSeq: { seq: number; nonce: number } | null; threadFocusSeq: number | null;
   sidebarSearch: string; timelineFilter: TimelineFilter;
+  panelsByThread: ReadonlyMap<string, ThreadPanel>;
   rightPanelOpen: boolean; rightPanelMode: RightPanelMode; fileBrowserOpen: boolean;
   selectedRunIdByThread: Record<string, string | null>; openTabsByThread: Record<string, string[]>;
   previewTabByThread: Record<string, string | null>; activeFileByThread: Record<string, string | null>;

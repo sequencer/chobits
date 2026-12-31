@@ -10,19 +10,19 @@ import type { ReadState, ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
   | 'connected' | 'formatActionError' | 'handleMutationFailure' | 'loadThreadWorkspace' | 'loadThreadRepositories' | 'showThread'
-  | 'withCanTalk' | 'setRightPanelOpen' | 'setRightPanelMode' | 'setFileBrowserOpenState' | 'dispatchTabs'
+  | 'withCanTalk' | 'setRightPanel' | 'setFileBrowserOpenState' | 'dispatchTabs'
   | 'setFilesByThread' | 'setFoldersByThread' | 'setGitByThread' | 'setGitCloneHistory' | 'setThreadRepositoriesByThread' | 'setCompareFileByThread'
   | 'setLanguageOverridesByThread' | 'setMarkdownPreviewByThread' | 'setRevealFileRequest'
   | 'setEditorWordWrapState' | 'setCompareSideBySideState' | 'setWorkspaceFileErrorByThread'
 > & ReadState<
-  | 'activeFileByThread' | 'filesByThread' | 'gitByThread' | 'openTabsByThread' | 'rightPanelMode'
+  | 'activeFileByThread' | 'filesByThread' | 'gitByThread' | 'openTabsByThread' | 'rightPanelMode' | 'panelsByThread' | 'activeThreadId'
   | 'rightPanelOpen' | 'viewer'
 >;
 
 type Actions = Pick<StudioApi,
   | 'loadThreadWorkspace' | 'loadThreadRepositories' | 'refreshGitCloneHistory' | 'deleteGitCloneHistoryEntry'
   | 'addThreadRepository' | 'updateThreadRepository' | 'removeThreadRepository' | 'cloneThreadRepository' | 'fetchThreadRepositoryRemote'
-  | 'openThreadInfoPanel' | 'openStudioEditorAlone' | 'toggleRightPanelMode'
+  | 'openThreadInfoPanel' | 'openStudioEditorAlone' | 'toggleRightPanelMode' | 'closeRightPanel'
   | 'openWorkspaceFile' | 'clearWorkspaceFileError' | 'openAttachmentInEditor' | 'refreshWorkspaceFile' | 'uploadWorkspaceFile'
   | 'toggleFileBrowser' | 'setFileBrowserOpen'
   | 'pinEditorTab' | 'reorderEditorTabs' | 'closeEditorTabs' | 'closeEditorTab'
@@ -33,7 +33,7 @@ type Actions = Pick<StudioApi,
 
 export function createWorkspaceActions({
   read, connected, formatActionError, handleMutationFailure, loadThreadWorkspace, loadThreadRepositories, showThread, withCanTalk,
-  setRightPanelOpen, setRightPanelMode, setFileBrowserOpenState, dispatchTabs, setFilesByThread,
+  setRightPanel, setFileBrowserOpenState, dispatchTabs, setFilesByThread,
   setFoldersByThread, setGitByThread, setGitCloneHistory, setThreadRepositoriesByThread, setCompareFileByThread, setLanguageOverridesByThread,
   setMarkdownPreviewByThread, setRevealFileRequest, setEditorWordWrapState, setCompareSideBySideState,
   setWorkspaceFileErrorByThread,
@@ -235,10 +235,10 @@ export function createWorkspaceActions({
       }
     },
 
-    openThreadInfoPanel() { setRightPanelOpen(true); setRightPanelMode('info'); },
+    openThreadInfoPanel() { setRightPanel(true, 'info'); },
     openStudioEditorAlone(threadId) {
       const cur = read();
-      setRightPanelOpen(true); setRightPanelMode('editor'); setFileBrowserOpenState(true);
+      setRightPanel(true, 'editor', threadId); setFileBrowserOpenState(true, threadId);
       void loadThreadWorkspace(threadId);
       const files = cur.filesByThread[threadId] ?? [];
       if (!(cur.openTabsByThread[threadId]?.length) || !cur.activeFileByThread[threadId]) {
@@ -246,17 +246,23 @@ export function createWorkspaceActions({
         if (pref) actions.openWorkspaceFile(threadId, pref.path);
       }
     },
+    closeRightPanel(threadId, mode) {
+      const cur = read();
+      const panel = threadId === cur.activeThreadId ? cur : cur.panelsByThread.get(threadId);
+      if (panel?.rightPanelOpen && panel.rightPanelMode === mode) setRightPanel(false, mode, threadId);
+    },
     toggleRightPanelMode(mode, threadId) {
       const cur = read();
-      if (cur.rightPanelOpen && cur.rightPanelMode === mode) { setRightPanelOpen(false); return; }
+      const panel = threadId && threadId !== cur.activeThreadId ? cur.panelsByThread.get(threadId) : cur;
+      if (panel?.rightPanelOpen && panel.rightPanelMode === mode) { setRightPanel(false, mode, threadId); return; }
       if (mode === 'editor' && threadId) { actions.openStudioEditorAlone(threadId); return; }
       if (mode === 'git' && threadId) {
-        setRightPanelOpen(true); setRightPanelMode('git');
+        setRightPanel(true, 'git', threadId);
         void loadThreadRepositories(threadId);
         void loadThreadWorkspace(threadId);
         return;
       }
-      setRightPanelOpen(true); setRightPanelMode(mode);
+      setRightPanel(true, mode, threadId);
     },
     openWorkspaceFile(threadId, filePath, options) {
       const cur = read();
@@ -277,8 +283,7 @@ export function createWorkspaceActions({
             [threadId]: { ...(p[threadId] ?? {}), [cleanPath]: options.compare === true },
           }));
         }
-        setRightPanelOpen(true);
-        setRightPanelMode('editor');
+        setRightPanel(true, 'editor', threadId);
       };
 
       if (!connected) {
@@ -335,8 +340,7 @@ export function createWorkspaceActions({
             ...prev,
             [threadId]: { path: cleanPath, message: formatActionError(err) },
           }));
-          setRightPanelOpen(true);
-          setRightPanelMode('editor');
+          setRightPanel(true, 'editor', threadId);
         });
     },
     clearWorkspaceFileError(threadId) {
@@ -535,7 +539,7 @@ export function createWorkspaceActions({
     requestRevealInFiles(threadId, filePath) {
       const clean = filePath.trim().replace(/^\/+/, '');
       if (!clean) return;
-      setFileBrowserOpenState(true); setRightPanelOpen(true); setRightPanelMode('editor'); void loadThreadWorkspace(threadId);
+      setFileBrowserOpenState(true, threadId); setRightPanel(true, 'editor', threadId); void loadThreadWorkspace(threadId);
       setRevealFileRequest((p) => ({ threadId, path: clean, nonce: (p?.nonce ?? 0) + 1 }));
     },
   };

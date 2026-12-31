@@ -1,5 +1,5 @@
 import { useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { Button, InlineLoading, InlineNotification } from '@carbon/react';
+import { Button, Modal, InlineLoading, InlineNotification } from '@carbon/react';
 import { Add, Launch, Maximize, Pin, PinFilled, Renew, Stop, TrashCan } from '@carbon/icons-react';
 import { previewApi, type PreviewPlugin, type PreviewWorkspace } from '../../api/httpClient';
 import { formatServiceErrorMessage } from '../../api/studioHelpers';
@@ -7,6 +7,9 @@ import { FastIconButton as IconButton } from '../../components/FastCarbon';
 import { useI18n, useSliceT } from '../../i18n';
 import { PREVIEW_MESSAGES } from '../../i18n/previewMessages';
 import { historyKey, ordered, readHistory, type HistoryEntry } from './history';
+import { LIMIT, type PreviewSessions, useSessions, type Session } from './PreviewSessions';
+import { StopPreviews } from './StopPreviews';
+import { Replacement } from './Replacement';
 import { PreviewSetup } from './PreviewSetup';
 import { StaticPreviewContext } from './StaticPreviewContext';
 import '../../styles/carbon-inline-loading.scss';
@@ -80,37 +83,52 @@ function PreviewFrame({ threadId, item, visible, stop, fail, minimumWidth }: {
   </section>;
 }
 
-export default function PreviewPane({ threadId, visible }: { threadId: string; visible: boolean }) {
-  const { locale } = useI18n();
+type Item = PreviewWorkspace['active'][number];
+
+export default function PreviewPane({ threadId, visible, sessions, label }: {
+  threadId: string; visible: boolean; sessions: PreviewSessions; label: string;
+}) {
+  const { items, pending } = useSessions(sessions);
+  const busy = pending !== null;
+  const opened = items.filter((item) => item.threadId === threadId);
+  const [stopping, setStopping] = useState<Session>();
+  const [target, setTarget] = useState<Item>();
+  const [replace, choose] = useState<Session>();
+  const { locale, tc } = useI18n();
   const t = useSliceT(PREVIEW_MESSAGES);
   const [workspace, setWorkspace] = useState<PreviewWorkspace>();
   const [plugins, setPlugins] = useState<PreviewPlugin[]>([]);
   const [active, setActive] = useState('');
-  const [opened, setOpened] = useState<string[]>([]);
+
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [setup, setSetup] = useState<{ plugin: PreviewPlugin; entry?: HistoryEntry }>();
   const [error, setError] = useState('');
   const fail = useCallback((e: unknown) => setError(formatServiceErrorMessage(e, locale)), [locale]);
   const request = useRef(0);
   const refresh = useCallback(async () => {
+    const before = sessions.read();
     const seq = ++request.current;
     try {
       const [catalog, ws] = await Promise.all([previewApi.catalog(), previewApi.list(threadId)]);
       if (seq !== request.current) return;
+      if (!before.pending && before === sessions.read()) {
+        sessions.retain((s) => s.threadId !== threadId || ws.active.some((item) => item.id === s.id));
+      }
       setWorkspace(ws);
       setPlugins(catalog.plugins.filter((p) => p.enabled).map((p) => p.manifest));
       setHistory(ordered(readHistory(historyKey(ws))));
-      setActive((current) => ws.active.some((i) => i.id === current) ? current : '');
     } catch (e) { if (seq === request.current) fail(e); }
-  }, [threadId, fail]);
+  }, [threadId, fail, sessions]);
+  if (active && !opened.some((s) => s.id === active)) setActive('');
+  if (!visible && target) setTarget(undefined);
   if (!visible && setup) setSetup(undefined);
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || busy) return;
     const reload = () => { void refresh(); };
     reload();
     window.addEventListener('focus', reload);
     return () => window.removeEventListener('focus', reload);
-  }, [refresh, visible]);
+  }, [refresh, visible, busy, items]);
   function store(entries: HistoryEntry[]) {
     if (!workspace) return;
     const next = ordered(entries);
@@ -119,23 +137,26 @@ export default function PreviewPane({ threadId, visible }: { threadId: string; v
       setHistory(next);
     } catch { setError(t('failedSave')); }
   }
-  function show(id: string) {
-    setOpened((items) => items.includes(id) ? items : [...items, id]);
-    setActive(id);
-  }
-  async function stop(id: string) {
+  async function connect(item: Item, victim?: Session) {
+    if (opened.some((s) => s.id === item.id)) { setActive(item.id); return; }
+    if (items.length >= LIMIT && !victim) {
+      choose(undefined);
+      setTarget(item);
+      return;
+    }
     try {
-      await previewApi.stop(threadId, id);
-      setOpened((items) => items.filter((v) => v !== id));
-      await refresh();
+      await sessions.open(threadId, label, item, victim, { busy: t('busy'), limit: t('limit') });
+      setActive(item.id);
     } catch (e) { fail(e); }
+    finally { setTarget(undefined); }
   }
+  if (!visible && stopping) setStopping(undefined);
   return <section className="cb-previews" hidden={!visible} aria-label={t('title')}>
     <div className="cb-preview-tabs" role="group" aria-label={t('active')}>
       <IconButton kind="ghost" size="sm" label={t('new')} aria-pressed={!active}
         onClick={() => { setActive(''); void refresh(); }}><Add /></IconButton>
       {workspace?.active.map((item) => <button key={item.id} title={item.name} aria-pressed={item.id === active}
-        onClick={() => show(item.id)}>{item.name}</button>)}
+        onClick={() => void connect(item)}>{item.name}</button>)}
     </div>
     {error && (
       <div className="cb-preview-tools">
@@ -173,16 +194,22 @@ export default function PreviewPane({ threadId, visible }: { threadId: string; v
         })}
       </>}
     </div>}
-    {workspace?.active.filter((i) => opened.includes(i.id)).map((item) =>
+    {opened.map((item) =>
       <PreviewFrame key={item.id} item={item} visible={active === item.id} threadId={threadId}
         minimumWidth={plugins.find((p) => p.id === item.plugin)?.minimumWidth}
-        stop={() => void stop(item.id)} fail={fail} />)}
-    {setup && visible && <PreviewSetup threadId={threadId} {...setup} close={() => setSetup(undefined)}
+        stop={() => setStopping(item)} fail={fail} />)}
+    {stopping && visible && <StopPreviews sessions={sessions} targets={[stopping]} cancel={() => setStopping(undefined)} />}
+    {target && visible && <Modal open danger modalHeading={t('replace')} onRequestClose={() => setTarget(undefined)}
+      primaryButtonText={t('replace')} secondaryButtonText={tc('cancel')}
+      primaryButtonDisabled={busy || (items.length >= LIMIT && (!replace || !items.includes(replace)))}
+      onRequestSubmit={() => void connect(target, replace)}>
+      <Replacement items={items} selected={replace} choose={choose} />
+    </Modal>}
+    {setup && visible && <PreviewSetup sessions={sessions} label={label} threadId={threadId} {...setup} close={() => setSetup(undefined)}
       opened={(id, saved) => {
         if (saved) store([saved, ...history.filter((v) => v.id !== saved.id)]);
         setSetup(undefined);
-        show(id);
-        void refresh();
+        setActive(id);
       }} />}
   </section>;
 }

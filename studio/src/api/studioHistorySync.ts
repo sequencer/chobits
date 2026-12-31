@@ -47,8 +47,7 @@ export interface UseStudioHistorySyncInput {
   setSettingsSection: Dispatch<SetStateAction<SettingsSection>>;
   setActiveThreadId: Dispatch<SetStateAction<string>>;
   setThreadFocusSeqState: Dispatch<SetStateAction<number | null>>;
-  setRightPanelOpen: Dispatch<SetStateAction<boolean>>;
-  setRightPanelMode: Dispatch<SetStateAction<RightPanelMode>>;
+  setRightPanel: (open: boolean, mode: RightPanelMode) => void;
   setFileBrowserOpenState: Dispatch<SetStateAction<boolean>>;
   dispatchTabs: Dispatch<EditorTabAction>;
   setScrollTargetSeq: Dispatch<SetStateAction<{ seq: number; nonce: number } | null>>;
@@ -79,8 +78,7 @@ export function useStudioHistorySync({
   setSettingsSection,
   setActiveThreadId,
   setThreadFocusSeqState,
-  setRightPanelOpen,
-  setRightPanelMode,
+  setRightPanel,
   setFileBrowserOpenState,
   dispatchTabs,
   setScrollTargetSeq,
@@ -123,8 +121,7 @@ export function useStudioHistorySync({
         setActiveThreadId(tid);
         dispatchNavigation({ type: 'navigate', view: 'thread' });
         setThreadFocusSeqState(nextFocus);
-        setRightPanelOpen(route.rightPanelOpen ?? defaultRightPanelOpen());
-        setRightPanelMode(route.rightPanelMode ?? 'info');
+        setRightPanel(route.rightPanelOpen ?? defaultRightPanelOpen(), route.rightPanelMode ?? 'info');
         setFileBrowserOpenState(route.fileBrowserOpen ?? false);
         if (cur.bootstrapSettled && matched) {
           if (route.editorFile) {
@@ -184,8 +181,7 @@ export function useStudioHistorySync({
     dispatchNavigation,
     setFileBrowserOpenState,
     dispatchTabs,
-    setRightPanelMode,
-    setRightPanelOpen,
+    setRightPanel,
     setScrollTargetSeq,
     setSettingsSection,
     setThreadFocusSeqState,

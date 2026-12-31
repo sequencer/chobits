@@ -1,6 +1,12 @@
 import { definePairs } from './common';
 
 export const PREVIEW_MESSAGES = definePairs({
+  limit: ['已打开 3 个预览。请选择要停止的预览。', 'Three previews are open. Choose one to stop.'],
+  chooseStop: ['选择预览', 'Select a preview'],
+  replace: ['停止并继续', 'Stop and continue'],
+  busy: ['正在处理预览，请稍后重试。', 'A preview operation is in progress. Try again shortly.'],
+  closeAll: ['关闭右栏将停止以下预览服务。', 'Closing the sidebar will stop these preview services.'],
+  disconnect: ['停止服务会断开独立窗口，未保存的更改可能丢失。', 'Stopping a service disconnects separate windows. Unsaved changes may be lost.'],
   admin: ['预览插件', 'Preview plugins'],
   adminHelp: ['为本站所有有工作区写入权限的成员启用。禁用将立即停止该插件的所有预览。', 'Enable plugins for workspace writers at this site. Disabling a plugin stops all its previews immediately.'],
   disabled: ['此站点尚未启用预览插件。', 'No preview plugins are enabled at this site.'],

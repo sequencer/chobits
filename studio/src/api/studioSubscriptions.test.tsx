@@ -105,3 +105,47 @@ it('keeps actions stable while retained editor callbacks read the latest panel s
     container.remove();
   }
 });
+
+it('keeps previews and right panel choices local to each thread across projects', async () => {
+  const first = INITIAL_THREADS[0]!;
+  const second = INITIAL_THREADS[1]!;
+  expect(first.projectId).not.toBe(second.projectId);
+  const originalUrl = window.location.href;
+  window.history.replaceState(null, '', '/threads/' + first.id);
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  let actions: StudioApi;
+  function Panel() {
+    actions = useStudioActions();
+    const value = useStudioSelector((s) => [
+      s.activeThreadId, s.rightPanelOpen ? s.rightPanelMode : 'closed',
+      s.fileBrowserOpen,
+    ].join('/'));
+    return <output>{value}</output>;
+  }
+  try {
+    await act(async () => root.render(
+      <StudioProvider initialBootstrap={{
+        viewer: first.starter, identities: INITIAL_IDENTITIES, projects: INITIAL_PROJECTS, threads: [first, second],
+      }}>
+        <Panel />
+      </StudioProvider>,
+    ));
+    await act(async () => actions.openThread(first.id));
+    await act(async () => actions.toggleRightPanelMode('preview', first.id));
+    await act(async () => actions.openThread(second.id));
+    expect(container.textContent).toBe(second.id + '/info/false');
+    await act(async () => actions.toggleRightPanelMode('editor', second.id));
+    await act(async () => actions.toggleRightPanelMode('editor', second.id));
+    await act(async () => actions.openThread(first.id));
+    expect(container.textContent).toBe(first.id + '/preview/false');
+    await act(async () => actions.toggleRightPanelMode('preview', first.id));
+    expect(container.textContent).toBe(first.id + '/closed/false');
+    await act(async () => actions.openThread(second.id));
+    expect(container.textContent).toBe(second.id + '/closed/true');
+  } finally {
+    await act(async () => root.unmount());
+    window.history.replaceState(null, '', originalUrl);
+    container.remove();
+  }
+});

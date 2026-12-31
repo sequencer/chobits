@@ -5,18 +5,18 @@ import type { ReadState, ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
   | 'connected' | 'loadThreadWorkspace' | 'loadThreadRepositories' | 'navigate' | 'showThread' | 'focusThread' | 'nextScrollNonce'
-  | 'setDashboardExpandedPane' | 'setSettingsSection' | 'setScrollTargetSeq' | 'setThreadFocusSeqState' | 'setRightPanelOpen'
-  | 'setRightPanelMode' | 'setSelectedRunIdByThread' | 'setActiveWikiSlugByProject' | 'setWikiDraftMode'
+  | 'setDashboardExpandedPane' | 'setSettingsSection' | 'setScrollTargetSeq' | 'setThreadFocusSeqState' | 'setRightPanel'
+  | 'setSelectedRunIdByThread' | 'setActiveWikiSlugByProject' | 'setWikiDraftMode'
 > & ReadState<
   | 'activeThreadId'
   | 'getThreadAccess'
-  | 'isSiteAdmin' | 'projectsById' | 'rightPanelMode'
-  | 'rightPanelOpen' | 'threads' | 'threadsById' | 'viewer'
+  | 'isSiteAdmin' | 'projectsById' | 'panelsByThread'
+  | 'threads' | 'threadsById' | 'viewer'
 >;
 
 export function createNavigationActions({
   read, connected, loadThreadWorkspace, loadThreadRepositories, navigate, showThread, focusThread, nextScrollNonce,
-  setDashboardExpandedPane, setSettingsSection, setScrollTargetSeq, setThreadFocusSeqState, setRightPanelOpen, setRightPanelMode,
+  setDashboardExpandedPane, setSettingsSection, setScrollTargetSeq, setThreadFocusSeqState, setRightPanel,
   setSelectedRunIdByThread, setActiveWikiSlugByProject, setWikiDraftMode,
 }: Dependencies) {
   return {
@@ -51,10 +51,11 @@ export function createNavigationActions({
       showThread(threadId);
       if (threadId !== cur.activeThreadId || scrollToSeq === undefined) setThreadFocusSeqState(null);
       setScrollTargetSeq(scrollToSeq !== undefined ? { seq: scrollToSeq, nonce: nextScrollNonce() } : null);
-      if (connected) {
-        if (cur.rightPanelOpen && (cur.rightPanelMode === 'editor' || cur.rightPanelMode === 'git')) {
+      const panel = cur.panelsByThread.get(threadId);
+      if (connected && panel) {
+        if (panel.rightPanelOpen && (panel.rightPanelMode === 'editor' || panel.rightPanelMode === 'git')) {
           void loadThreadWorkspace(threadId);
-          if (cur.rightPanelMode === 'git') void loadThreadRepositories(threadId);
+          if (panel.rightPanelMode === 'git') void loadThreadRepositories(threadId);
         }
       }
     },
@@ -64,7 +65,7 @@ export function createNavigationActions({
       const cur = read();
       const tid = threadId ?? cur.threads.find((t) => t.items.some((item) => item.type === 'run' && (item.runId === runId || item.id === runId)))?.id ?? cur.activeThreadId;
       if (tid) setSelectedRunIdByThread((p) => ({ ...p, [tid]: runId }));
-      setRightPanelOpen(true); setRightPanelMode('runs');
+      setRightPanel(true, 'runs', tid);
     },
   } satisfies Partial<StudioApi>;
 }

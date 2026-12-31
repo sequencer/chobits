@@ -8,6 +8,8 @@ import {
   ToastNotification,
 } from '@carbon/react';
 import { Close } from '@carbon/icons-react';
+import { previewThreadIds, PreviewSessions, useSessions } from './features/preview/PreviewSessions';
+import { StopPreviews } from './features/preview/StopPreviews';
 import { previewApi, type StudioBootstrapResponse } from './api/httpClient';
 import { initStudioMediaStreaming } from './api/mediaStreaming';
 import { SessionProvider, useSession } from './api/sessionStore';
@@ -174,7 +176,7 @@ function StudioWorkspaceShell(): JSX.Element {
   }, shallowEqual);
   const {
     dismissActionError,
-    toggleRightPanelMode,
+    toggleRightPanelMode, closeRightPanel,
     setIdentityPopover,
     setSiteConsoleOpen,
     closeNewThreadModal,
@@ -195,7 +197,7 @@ function StudioWorkspaceShell(): JSX.Element {
   const isPhone = isPhoneViewport(viewportWidth);
   const [panel, setPanel] = useState<{
     kind: 'navigation' | 'wiki-toc' | 'dashboard';
-    closingRight?: boolean;
+    coveredMode?: typeof rightPanelMode;
     view: typeof centerView;
     project: typeof activeProjectId;
     thread: string;
@@ -204,31 +206,52 @@ function StudioWorkspaceShell(): JSX.Element {
 
   const isThreadView = centerView === 'thread' && Boolean(activeThread);
   const isProjectWikiView = centerView === 'project-wiki' && Boolean(activeProject);
-  const hasThreadRightOpen = isThreadView && Boolean(activeThread) && rightPanelOpen;
+  const mobileNavOpen = panel?.kind === 'navigation';
+  const hasThreadRightOpen = isThreadView && rightPanelOpen && !mobileNavOpen;
   const modalOpen = siteConsoleOpen || newThreadModalOpen || newProjectModalOpen || spawnAgentModalOpen || cronjobModalOpen;
   // Discard transient panels when their route or available space changes.
   if (panel && (
     panel.view !== centerView || panel.project !== activeProjectId || panel.thread !== activeThreadId ||
     (panel.kind === 'dashboard' ? isMobile : !isMobile) ||
-    (panel.kind === 'navigation' && (modalOpen || (hasThreadRightOpen && !panel.closingRight)))
+    (panel.kind === 'navigation' && (modalOpen || (rightPanelOpen && isThreadView && panel.coveredMode !== rightPanelMode)))
   )) {
     setPanel(null);
-  } else if (panel?.closingRight && !hasThreadRightOpen) {
-    // The workspace publishes the right panel change after the local click update.
-    setPanel({ ...panel, closingRight: false });
   }
-  const mobileNavOpen = panel?.kind === 'navigation';
   const mobileAuxRightOpen = panel?.kind === 'wiki-toc';
   const dashboardNavExpanded = panel?.kind === 'dashboard';
   const isMobileRightOpen = isThreadView ? hasThreadRightOpen : isProjectWikiView && mobileAuxRightOpen;
   const hasRightPane = hasThreadRightOpen || (isProjectWikiView && (!isMobile || mobileAuxRightOpen));
-  const hasRightEditor = isThreadView && rightPanelOpen && rightPanelMode === 'editor';
-  const hasRightDevtools = isThreadView && rightPanelOpen && rightPanelMode === 'devtools';
+  const hasRightEditor = hasThreadRightOpen && rightPanelMode === 'editor';
+  const hasRightDevtools = hasThreadRightOpen && rightPanelMode === 'devtools';
   const hasRightPreview = hasThreadRightOpen && rightPanelMode === 'preview';
   const hasRightWide = hasRightEditor || hasRightDevtools || hasRightPreview;
   const previewConfigured = useStudioSelector((s) => s.isLiveSession && s.previewsConfigured);
   const [previewAvailable, setPreviewAvailable] = useState(false);
-  const [previewThread, setPreviewThread] = useState<string>();
+  const [sessions] = useState(() => new PreviewSessions());
+  const snapshot = useSessions(sessions);
+  const { items, pending } = snapshot;
+  const [closing, setClosing] = useState<{ id: string; mode: typeof rightPanelMode }>();
+  const previewProject = useStudioSelector((s) => activeThread && s.getProject(activeThread.projectId)?.name);
+  const previewThreads = useStudioSelector((s) => {
+    if (!previewConfigured) return [];
+    return previewThreadIds(snapshot, hasRightPreview ? activeThread?.id : undefined).filter((id) => {
+      const thread = s.threads.find((t) => t.id === id);
+      return thread && s.getThreadAccess(thread).canRead;
+    });
+  }, shallowEqual);
+  useEffect(() => {
+    if (bootstrapSettled && previewConfigured) sessions.retain((item) => previewThreads.includes(item.threadId));
+  }, [sessions, previewThreads, items, bootstrapSettled, previewConfigured]);
+
+  const togglePanel = useCallback((mode: typeof rightPanelMode) => {
+    if (!activeThread) return;
+    const id = activeThread.id;
+    if (rightPanelOpen && rightPanelMode === mode && (pending === id || items.some((s) => s.threadId === id))) {
+      setClosing({ id, mode });
+      return;
+    }
+    toggleRightPanelMode(mode, id);
+  }, [activeThread, rightPanelOpen, rightPanelMode, items, pending, toggleRightPanelMode]);
   useEffect(() => {
     if (!previewConfigured || !isThreadView) return;
     const controller = new AbortController();
@@ -237,26 +260,23 @@ function StudioWorkspaceShell(): JSX.Element {
     }).catch(() => { if (!controller.signal.aborted) setPreviewAvailable(false); });
     return () => controller.abort();
   }, [previewConfigured, isThreadView]);
-  // Preserve live iframes across workbench modes, only for the open thread.
-  if (hasRightPreview && previewThread !== activeThread?.id) setPreviewThread(activeThread?.id);
-  else if (previewThread && (!hasThreadRightOpen || activeThread?.id !== previewThread)) setPreviewThread(undefined);
   const hasEditorFiles = hasRightEditor && fileBrowserOpen;
 
   const closeMobilePanels = useCallback(() => {
     setPanel(null);
-    if (isMobile && isThreadView && activeThread && rightPanelOpen) {
-      toggleRightPanelMode(rightPanelMode, activeThread.id);
+    if (isMobile && hasThreadRightOpen && activeThread) {
+      void togglePanel(rightPanelMode);
     }
-  }, [activeThread, isMobile, isThreadView, rightPanelMode, rightPanelOpen, toggleRightPanelMode]);
+  }, [activeThread, hasThreadRightOpen, isMobile, rightPanelMode, togglePanel]);
 
   const prevIsMobileRef = useRef(isMobile);
   useEffect(() => {
     const crossedToMobile = !prevIsMobileRef.current && isMobile;
     prevIsMobileRef.current = isMobile;
     if (crossedToMobile && isThreadView && activeThread && rightPanelOpen) {
-      toggleRightPanelMode(rightPanelMode, activeThread.id);
+      closeRightPanel(activeThread.id, rightPanelMode);
     }
-  }, [activeThread, isMobile, isThreadView, rightPanelMode, rightPanelOpen, toggleRightPanelMode]);
+  }, [activeThread, isMobile, isThreadView, rightPanelMode, rightPanelOpen, closeRightPanel]);
 
   useEffect(() => {
     if (!isMobile || (!mobileNavOpen && !isMobileRightOpen)) return;
@@ -359,10 +379,10 @@ function StudioWorkspaceShell(): JSX.Element {
   ) : null;
 
   const handleToggleMobileNav = () => {
-    if (!mobileNavOpen && isThreadView && activeThread && rightPanelOpen) {
-      toggleRightPanelMode(rightPanelMode, activeThread.id);
-    }
-    setPanel(mobileNavOpen ? null : { ...panelRoute, kind: 'navigation', closingRight: hasThreadRightOpen });
+    // Cover the panel temporarily without closing the thread's live preview.
+    setPanel(mobileNavOpen ? null : {
+      ...panelRoute, kind: 'navigation', coveredMode: hasThreadRightOpen ? rightPanelMode : undefined,
+    });
   };
 
   const handleToggleMobileWikiToc = () => {
@@ -503,64 +523,73 @@ function StudioWorkspaceShell(): JSX.Element {
             </aside>
           )}
 
-          {hasRightPane && isThreadView && activeThread && (
-            <aside className="gl-right">
-              {rightResizeHandle}
-              {mobileSheetBar}
-              <ScopedErrorBoundary
-                className="gl-right-scroll"
-                resetKey={`${activeThread.id}:${rightPanelMode}`}
-              >
-                <Suspense fallback={null}>
-                  {previewConfigured && (hasRightPreview || previewThread === activeThread.id) && (
-                    <PreviewPane key={`preview-${activeThread.id}`} threadId={activeThread.id} visible={hasRightPreview} />
-                  )}
-                  {hasRightPreview && !previewConfigured && <div ref={rightScrollRef} className="gl-right-scroll">{tp('previewDisabled')}</div>}
-                  {hasRightPreview ? null : rightPanelMode === 'editor' ? (
-                    <StudioEditorPane
-                      key={activeThread.id}
-                      thread={activeThread}
-                      compact={isMobile}
-                      fileBrowserWidth={sizes.fileBrowserWidth}
-                      rightPaneWidth={isMobile ? undefined : rightWidth}
-                      onFileBrowserWidthChange={(next) => setPanelSize('fileBrowserWidth', next)}
-                    />
-                  ) : rightPanelMode === 'devtools' ? (
-                    <DevtoolsSidebar
-                      key={activeThread.id}
-                      thread={activeThread}
-                      detailHeight={sizes.devtoolsDetailHeight}
-                      onDetailHeightChange={(next) => setPanelSize('devtoolsDetailHeight', next)}
-                    />
-                  ) : rightPanelMode === 'git' ? (
-                    <div ref={rightScrollRef} className="gl-right-scroll">
-                      <GitSidebar key={activeThread.id} thread={activeThread} />
-                    </div>
-                  ) : rightPanelMode === 'runs' ? (
-                    <div ref={rightScrollRef} className="gl-right-scroll">
-                      <AgentRunsSidebar thread={activeThread} />
-                    </div>
-                  ) : rightPanelMode === 'secrets' ? (
-                    <div ref={rightScrollRef} className="gl-right-scroll">
-                      <ThreadSecretsSidebar key={activeThread.id} thread={activeThread} />
-                    </div>
-                  ) : (
-                    <div ref={rightScrollRef} className="gl-right-scroll">
-                      <ThreadInfoSidebar key={activeThread.id} thread={activeThread} />
-                    </div>
-                  )}
-                </Suspense>
-              </ScopedErrorBoundary>
+          {(hasThreadRightOpen || previewThreads.length > 0) && (
+            <aside className="gl-right" hidden={!hasThreadRightOpen}>
+              {hasThreadRightOpen && rightResizeHandle}
+              {hasThreadRightOpen && mobileSheetBar}
+              {previewThreads.map((id) => (
+                <ScopedErrorBoundary key={id} resetKey={id}>
+                  <Suspense fallback={null}>
+                    <PreviewPane sessions={sessions} label={activeThread?.id === id
+                      ? [previewProject, activeThread.title].filter(Boolean).join(' / ') : id} threadId={id} visible={hasRightPreview && activeThread?.id === id} />
+                  </Suspense>
+                </ScopedErrorBoundary>
+              ))}
+              {hasThreadRightOpen && activeThread && (
+                <ScopedErrorBoundary
+                  className="gl-right-scroll"
+                  resetKey={`${activeThread.id}:${rightPanelMode}`}
+                >
+                  <Suspense fallback={null}>
+                    {hasRightPreview && !previewConfigured && <div ref={rightScrollRef} className="gl-right-scroll">{tp('previewDisabled')}</div>}
+                    {hasRightPreview ? null : rightPanelMode === 'editor' ? (
+                      <StudioEditorPane
+                        key={activeThread.id}
+                        thread={activeThread}
+                        compact={isMobile}
+                        fileBrowserWidth={sizes.fileBrowserWidth}
+                        rightPaneWidth={isMobile ? undefined : rightWidth}
+                        onFileBrowserWidthChange={(next) => setPanelSize('fileBrowserWidth', next)}
+                      />
+                    ) : rightPanelMode === 'devtools' ? (
+                      <DevtoolsSidebar
+                        key={activeThread.id}
+                        thread={activeThread}
+                        detailHeight={sizes.devtoolsDetailHeight}
+                        onDetailHeightChange={(next) => setPanelSize('devtoolsDetailHeight', next)}
+                      />
+                    ) : rightPanelMode === 'git' ? (
+                      <div ref={rightScrollRef} className="gl-right-scroll">
+                        <GitSidebar key={activeThread.id} thread={activeThread} />
+                      </div>
+                    ) : rightPanelMode === 'runs' ? (
+                      <div ref={rightScrollRef} className="gl-right-scroll">
+                        <AgentRunsSidebar thread={activeThread} />
+                      </div>
+                    ) : rightPanelMode === 'secrets' ? (
+                      <div ref={rightScrollRef} className="gl-right-scroll">
+                        <ThreadSecretsSidebar key={activeThread.id} thread={activeThread} />
+                      </div>
+                    ) : (
+                      <div ref={rightScrollRef} className="gl-right-scroll">
+                        <ThreadInfoSidebar key={activeThread.id} thread={activeThread} />
+                      </div>
+                    )}
+                  </Suspense>
+                </ScopedErrorBoundary>
+              )}
             </aside>
           )}
 
           {isThreadView && activeThread && (
             <Suspense fallback={null}>
-              <RightRailSwitcher previewAvailable={previewAvailable} thread={activeThread} />
+              <RightRailSwitcher onToggle={togglePanel} previewAvailable={previewAvailable} thread={activeThread} />
             </Suspense>
           )}
         </div>
       </Content>
+      {closing && <StopPreviews sessions={sessions} targets={items.filter((s) => s.threadId === closing.id)}
+        cancel={() => setClosing(undefined)} onStopped={() => closeRightPanel(closing.id, closing.mode)} />}
 
       <ScopedErrorBoundary
         className="cb-scoped-error-overlay"

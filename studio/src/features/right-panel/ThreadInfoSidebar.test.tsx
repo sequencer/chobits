@@ -5,7 +5,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
 import { INITIAL_IDENTITIES, INITIAL_PROJECTS, INITIAL_THREADS } from '../../__tests__/fixtures';
 import * as api from '../../api/httpClient';
-import { useStudioSelector } from '../../api/studioContext';
+import { useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { StudioProvider } from '../../api/studioStore';
 import { normalizeThread } from '../../api/wireAdapters';
 import { StudioFeatureFlags } from '../../components/StudioFeatureFlags';
@@ -19,6 +19,7 @@ import { ThreadSecretsSidebar } from './ThreadSecretsSidebar';
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 function Inspector() {
+  const actions = useStudioActions();
   const thread = useStudioSelector((s) => s.threads[0]);
   const rightPanelOpen = useStudioSelector((s) => s.rightPanelOpen);
   const rightPanelMode = useStudioSelector((s) => s.rightPanelMode);
@@ -26,7 +27,7 @@ function Inspector() {
   return thread && (
     <>
       {spawnTarget && <output>{spawnTarget}</output>}
-      <RightRailSwitcher thread={thread} />
+      <RightRailSwitcher thread={thread} onToggle={(mode) => actions.toggleRightPanelMode(mode, thread.id)} />
       {rightPanelOpen && (
         rightPanelMode === 'secrets'
           ? <ThreadSecretsSidebar key={thread.id} thread={thread} />

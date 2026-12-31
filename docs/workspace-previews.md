@@ -2,9 +2,18 @@
 
 Use **Preview** below **Editor** in a thread's right rail. Pick a plugin, review
 its inputs and select **Start preview**. The plus button opens another launcher.
-Switching tabs or opening Editor preserves the iframe. Closing the panel leaves
-the process running. Reopen the panel to reconnect or select **Stop preview**
-to terminate it. Full screen and a separate tab are available from the toolbar.
+Switching threads, projects or sidebar tabs preserves open previews. The
+sidebar also keeps them when it folds automatically on a narrow screen.
+
+Each Studio page can have three previews open across all threads. To start
+or reconnect a fourth, select a preview to stop first. Cancel to keep all
+three. If the selected service fails to stop, Studio won't start the new one.
+
+**Stop preview** ends one service. Closing the sidebar manually asks you
+to stop all previews open in that thread on this page, including hidden
+ones. Save your work before confirming. Stopping a service also disconnects
+separate windows using it. Closing the browser tab or losing the connection
+leaves cleanup to the server's idle timeout.
 
 **Remember inputs on this browser** is optional. Studio keeps up to 30 entries in
 local storage per site, user ID and workspace ID, with pinned entries first.

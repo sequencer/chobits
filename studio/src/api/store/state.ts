@@ -1,17 +1,18 @@
+import { useThreadPanels } from './threadPanels';
 import { createSnapshotWrites } from '../snapshotWrites';
 import { useBrowserTheme } from '../../lib/browserPreferences';
 import { useMemo, useReducer, useState } from 'react';
 import type {
   ApprovalHistoryItem, Attachment, ComposerQuoteItem, Cronjob, CronjobModalState, DashboardExpandedPane,
   ExecutionGateHold, ExecutionGatePolicy, GitCloneHistoryEntry, Identity, IdentityPopoverState, MultiQuoteMode, NewThreadDraft,
-  Project, ProjectWikiPage, ReplyTarget, ResourceShare, RightPanelMode, SettingsSection, SiteInfo, StudioTeam,
+  Project, ProjectWikiPage, ReplyTarget, ResourceShare, SettingsSection, SiteInfo, StudioTeam,
   UserPreferences, Thread, ThreadInvitation, ThreadManagedRepository, TimelineFilter, UserSecret, WorkerAccountSlot, WorkerResource,
   WorkspaceFile, WorkspaceGitRepo,
 } from '../../types/models';
 import type { SiteReadinessResponse, StudioBootstrapResponse } from '../httpClient';
 import { parseStudioLocation } from '../../lib/studioRouter';
 import {
-  EMPTY_EXECUTION_GATE_POLICY, defaultRightPanelOpen, normalizeThreadParticipants, reconcileInitialRouteState,
+  EMPTY_EXECUTION_GATE_POLICY, normalizeThreadParticipants, reconcileInitialRouteState,
 } from '../studioHelpers';
 import { editorTabsReducer, initialEditorTabs } from '../editorTabs';
 import { navigationReducer } from '../studioNavigation';
@@ -77,16 +78,13 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
   });
   const [dashboardExpandedPane, setDashboardExpandedPane] = useState<DashboardExpandedPane>('none');
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(() => initialRoute.settingsSection ?? 'general');
-  const [activeThreadId, setActiveThreadId] = useState(reconciledInit.threadId);
+  const { activeThreadId, panelsByThread, panel, updates: panelUpdates } = useThreadPanels(reconciledInit.threadId, initialRoute);
   const [scrollTargetSeq, setScrollTargetSeq] = useState<{ seq: number; nonce: number } | null>(() =>
     initialRoute.postSeq !== undefined ? { seq: initialRoute.postSeq, nonce: 1 } : null,
   );
   const [threadFocusSeq, setThreadFocusSeqState] = useState<number | null>(() => initialRoute.focusSeq ?? null);
 
   const [timelineFilter, setTimelineFilterState] = useState<TimelineFilter>('conversation');
-  const [rightPanelOpen, setRightPanelOpen] = useState(initialRoute.rightPanelOpen ?? defaultRightPanelOpen());
-  const [rightPanelMode, setRightPanelMode] = useState<RightPanelMode>(initialRoute.rightPanelMode ?? 'info');
-  const [fileBrowserOpen, setFileBrowserOpenState] = useState(initialRoute.fileBrowserOpen ?? false);
   const [selectedRunIdByThread, setSelectedRunIdByThread] = useState<Record<string, string | null>>({});
 
   const [{ openTabsByThread, activeFileByThread, previewTabByThread }, dispatchTabs] = useReducer(
@@ -154,8 +152,8 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     setStreamReconnecting, setPeeringEnabled, setAigisOrigin, setBabylonOrigin, setServiceReadiness, setIsSiteAdmin, setActionErrors, setWorkspaceFileErrorByThread, setResourceShares,
     setApprovalHistory, setWorkerResources, setTeams, setCronjobs, setCronjobModalState,
     setSecrets, setGitCloneHistory, setThreadRepositoriesByThread, setThemeState, setViewerState, setSites, setIdentities, setProjects, setThreads,
-    dispatchNavigation, setDashboardExpandedPane, setSettingsSection, setActiveThreadId, setScrollTargetSeq, setThreadFocusSeqState,
-    setTimelineFilterState, setRightPanelOpen, setRightPanelMode, setFileBrowserOpenState,
+    dispatchNavigation, setDashboardExpandedPane, setSettingsSection, ...panelUpdates, setScrollTargetSeq, setThreadFocusSeqState,
+    setTimelineFilterState,
     setSelectedRunIdByThread, dispatchTabs, setFilesByThread, setFoldersByThread, setGitByThread, setWorkspaceLoad,
     setCompareFileByThread, setLanguageOverridesByThread, setMarkdownPreviewByThread, setRevealFileRequest,
     setEditorWordWrapState, setCompareSideBySideState, setComposerAttachmentsByThread, setReplyTargetByThread,
@@ -165,7 +163,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     setCompletionModel, setExecutionGatePolicy, setIdentityPopoverState, setSiteConsoleOpenState,
     setNewThreadModalOpen, setNewThreadDefaultProjectId, setSpawnAgentModalOpen, setSpawnAgentOriginThreadId,
     setLastAgentRename, setNewProjectModalOpenState,
-  }), []);
+  }), [panelUpdates]);
 
   return {
     reconciledInit,
@@ -176,7 +174,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
       isLiveSession, streamReconnecting, peeringEnabled, aigisOrigin, babylonOrigin, serviceReadiness, isSiteAdmin, actionErrors, actionError: actionErrors.length ? actionErrors[actionErrors.length - 1]! : null, workspaceFileErrorByThread, resourceShares, approvalHistory,
       workerResources, workerAccounts, teams, cronjobs, cronjobModalState, secrets, gitCloneHistory, threadRepositoriesByThread, theme, themePreference, viewer, sites,
       identities, projects, threads, centerView, dashboardExpandedPane, activeProjectId, projectSection, settingsSection, activeThreadId,
-      scrollTargetSeq, threadFocusSeq, timelineFilter, rightPanelOpen, rightPanelMode, fileBrowserOpen,
+      scrollTargetSeq, threadFocusSeq, timelineFilter, panelsByThread, ...panel,
       selectedRunIdByThread, openTabsByThread, activeFileByThread, previewTabByThread, filesByThread,
       foldersByThread, gitByThread, workspaceLoad, compareFileByThread, languageOverridesByThread, markdownPreviewByThread,
       revealFileRequest, editorWordWrap, compareSideBySide, composerAttachmentsByThread, replyTargetByThread,
