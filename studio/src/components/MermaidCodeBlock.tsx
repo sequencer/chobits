@@ -503,6 +503,7 @@ export const MermaidCodeBlock = memo(function MermaidCodeBlock({
       ref={containerRef}
       className="cb-mermaid-block"
       data-streamdown="mermaid-block"
+      data-pinch-zoom-host=""
       data-language="mermaid"
       dir="ltr"
     >

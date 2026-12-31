@@ -33,6 +33,14 @@ const baseStreamdownPlugins: PluginConfig = {
   ],
 };
 
+export const STUDIO_CUSTOM_RENDERER_LANGUAGES: ReadonlySet<string> = new Set(
+  (baseStreamdownPlugins.renderers ?? []).flatMap((renderer) =>
+    (Array.isArray(renderer.language) ? renderer.language : [renderer.language]).map((lang) =>
+      lang.toLowerCase(),
+    ),
+  ),
+);
+
 let loadedMathPlugin: MathPlugin | null = null;
 let fullStreamdownPlugins: PluginConfig | null = null;
 let mathLoadPromise: Promise<void> | null = null;

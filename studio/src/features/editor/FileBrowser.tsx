@@ -1,3 +1,4 @@
+import type { TextZoomPinchOptions } from '../../lib/textZoom';
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type DragEvent } from 'react';
 import { Breadcrumb, BreadcrumbItem, Button, InlineNotification, Modal, TextInput } from '@carbon/react';
 import { ArrowUp, At, CollapseAll, Copy, Download, Edit, FolderAdd, FolderOpen, TrashCan, Upload, View, ViewOff } from '@carbon/icons-react';
@@ -28,6 +29,7 @@ export interface FileBrowserProps {
   canTalk: boolean;
   fontSize: number;
   onZoom: (step: -1 | 0 | 1) => void;
+  pinch?: TextZoomPinchOptions;
 }
 
 interface CollisionPrompt {
@@ -43,7 +45,7 @@ const EMPTY_MARKS = new Map<string, GitMark>();
 
 /** Pure scratchpad workspace FileBrowser with Breadcrumb, toolbar, create-only Upload, and virtualized FileTree. */
 export const FileBrowser = memo(function FileBrowser({
-  thread, files, activeFile, canTalk, fontSize, onZoom,
+  thread, files, activeFile, canTalk, fontSize, onZoom, pinch,
 }: FileBrowserProps) {
   const { locale, tc } = useI18n();
   const t = useSliceT(PANEL_MESSAGES);
@@ -496,6 +498,7 @@ export const FileBrowser = memo(function FileBrowser({
 
       <FileTree
         rows={rows} marks={EMPTY_MARKS} dark={dark} fontSize={fontSize} onZoom={onZoom}
+        pinch={pinch}
         root={folder} rootName={basename(folder) || s.slug}
         selected={selected} focused={focused} renaming={renaming} dropTarget={dropTarget} reveal={revealObj}
         menuActions={buildRowMenuActions} rootMenuActions={buildRootMenuActions}

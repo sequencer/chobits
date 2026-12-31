@@ -8,18 +8,18 @@ import { I18nProvider } from '../i18n';
 import { MarkdownBody } from '../lib/markdownRenderer';
 import { GfmMarkdown } from './GfmMarkdown';
 import {
-  CODE_FONT_SIZE_DEFAULT,
+  CodeFontSizeContext,
   CODE_FONT_SIZE_STORAGE_KEY,
-  StudioCodeBlock,
-  getCodeBlockFontSize,
-  resetCodeBlockFontSizeStoreForTests,
-} from './StudioCodeBlock';
+  getCodeBlockFontSizePreference,
+  resetCodeBlockFontSize,
+} from '../lib/codeBlockFontSize';
+import { StudioCodeBlock } from './StudioCodeBlock';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-function makeTouchList(points: Array<{ x: number; y: number }>): TouchList {
+function makeTouchList(target: HTMLElement, points: Array<{ x: number; y: number }>): TouchList {
   const list = points.map((p, idx) => ({
-    identifier: idx,
+    identifier: idx, target,
     clientX: p.x,
     clientY: p.y,
   })) as unknown as Touch[];
@@ -34,7 +34,7 @@ function dispatchTouch(
   points: Array<{ x: number; y: number }>,
 ): Event {
   const event = new Event(type, { bubbles: true, cancelable: true });
-  Object.defineProperty(event, 'touches', { value: makeTouchList(points) });
+  Object.defineProperty(event, 'touches', { value: makeTouchList(el, points) });
   el.dispatchEvent(event);
   return event;
 }
@@ -44,7 +44,7 @@ describe('StudioCodeBlock', () => {
   let root: Root;
 
   beforeEach(() => {
-    resetCodeBlockFontSizeStoreForTests();
+    resetCodeBlockFontSize();
     document.documentElement.dataset.theme = 'light';
     host = document.createElement('div');
     document.body.appendChild(host);
@@ -54,7 +54,7 @@ describe('StudioCodeBlock', () => {
   afterEach(() => {
     act(() => root.unmount());
     host.remove();
-    resetCodeBlockFontSizeStoreForTests();
+    resetCodeBlockFontSize();
     vi.useRealTimers();
   });
 
@@ -145,7 +145,7 @@ describe('StudioCodeBlock', () => {
       dispatchTouch(body, 'touchmove', [{ x: 0, y: 0 }, { x: 150, y: 0 }]);
     });
 
-    expect(getCodeBlockFontSize()).toBe(21);
+    expect(getCodeBlockFontSizePreference()).toBe(21);
     expect(window.localStorage.getItem(CODE_FONT_SIZE_STORAGE_KEY)).toBe('21');
     expect(wrap.style.getPropertyValue('--cb-code-font-size')).toBe('21px');
 
@@ -162,7 +162,7 @@ describe('StudioCodeBlock', () => {
     await act(async () => {
       pill!.click();
     });
-    expect(getCodeBlockFontSize()).toBe(CODE_FONT_SIZE_DEFAULT);
+    expect(getCodeBlockFontSizePreference()).toBeNull();
     expect(window.localStorage.getItem(CODE_FONT_SIZE_STORAGE_KEY)).toBeNull();
     expect(wrap.style.getPropertyValue('--cb-code-font-size')).toBe('');
     expect(wrap.querySelector('.cb-code-zoom-pill')?.textContent).toBe('14px');
@@ -172,6 +172,51 @@ describe('StudioCodeBlock', () => {
       vi.advanceTimersByTime(1250);
     });
     expect(wrap.querySelector('.cb-code-zoom-pill')).toBeNull();
+  });
+
+  it('starts from the preview size and distinguishes explicit 14px from inheritance', async () => {
+    await act(async () => {
+      root.render(
+        <CodeFontSizeContext.Provider value={20}>
+          <StudioCodeBlock code="hello" language="text" />
+        </CodeFontSizeContext.Provider>,
+      );
+    });
+    const body = host.querySelector<HTMLElement>('[data-streamdown="code-block-body"]')!;
+    const points = (x: number) => [{ x: 0, y: 0 }, { x, y: 0 }];
+    act(() => {
+      dispatchTouch(body, 'touchstart', points(100));
+      dispatchTouch(body, 'touchmove', points(105));
+    });
+    expect(getCodeBlockFontSizePreference()).toBe(21);
+    act(() => {
+      dispatchTouch(body, 'touchmove', points(70));
+      dispatchTouch(body, 'touchend', []);
+    });
+    expect(localStorage.getItem(CODE_FONT_SIZE_STORAGE_KEY)).toBe('14');
+    act(() => host.querySelector<HTMLButtonElement>('button[aria-label="View fullscreen"]')!.click());
+    const reset = document.querySelector<HTMLButtonElement>('.cb-code-zoom-readout')!;
+    expect(reset.textContent).toBe('14px');
+    act(() => reset.click());
+    expect(reset.textContent).toBe('20px');
+    expect(getCodeBlockFontSizePreference()).toBeNull();
+  });
+
+  it('keeps the inherited editor size when spreading at the upper limit', async () => {
+    await act(async () => {
+      root.render(
+        <CodeFontSizeContext.Provider value={28}>
+          <StudioCodeBlock code="hello" language="text" />
+        </CodeFontSizeContext.Provider>,
+      );
+    });
+    const body = host.querySelector<HTMLElement>('[data-streamdown="code-block-body"]')!;
+    act(() => {
+      dispatchTouch(body, 'touchstart', [{ x: 0, y: 0 }, { x: 100, y: 0 }]);
+      dispatchTouch(body, 'touchmove', [{ x: 0, y: 0 }, { x: 110, y: 0 }]);
+      dispatchTouch(body, 'touchend', []);
+    });
+    expect(host.querySelector('.cb-code-zoom-pill')?.textContent).toBe('28px');
   });
 
   it('opens fullscreen dialog, supports zoom/reset/wrap/pinch controls, and closes on cancel and close button', async () => {

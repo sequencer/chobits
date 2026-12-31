@@ -14,7 +14,7 @@ import { entryRows, findByName, type EntryRow, type Row } from '../../files/tree
 import { useI18n } from '../../i18n';
 import type { Locale } from '../../i18n/common';
 import { treeMeasures } from './fileTreeMeasures';
-import { useTextZoom } from './textZoom';
+import { useTextZoom, type TextZoomPinchOptions } from '../../lib/textZoom';
 import '../../styles/carbon-overflow-menu.scss';
 
 
@@ -119,7 +119,9 @@ const FileTreeRow = memo(function FileTreeRow({
 
 export interface FileTreeProps {
   rows: readonly Row[]; marks: ReadonlyMap<string, GitMark>; dark: boolean; fontSize: number;
-  onZoom: (step: -1 | 0 | 1) => void; root: string; rootName: string;
+  onZoom: (step: -1 | 0 | 1) => void;
+  pinch?: TextZoomPinchOptions;
+  root: string; rootName: string;
   selected: ReadonlySet<string>; focused: string | undefined; renaming: string | undefined;
   dropTarget: string | undefined; reveal: { path: string; nonce: number } | undefined;
   menuActions: (paths: string[]) => ContextMenuAction[]; rootMenuActions: () => ContextMenuAction[];
@@ -138,7 +140,7 @@ export const FileTree = memo(function FileTree(p: FileTreeProps) {
   const { locale } = useI18n();
   const { rowHeight, style: measures } = treeMeasures(p.fontSize, false);
   const scroller = useRef<HTMLDivElement>(null);
-  useTextZoom(scroller, p.onZoom, { whileOver: true });
+  useTextZoom(scroller, p.onZoom, { whileOver: true, pinch: p.pinch });
 
   const elements = useRef(new Map<string, HTMLElement>());
   const [view, setView] = useState({ top: 0, height: 600 });

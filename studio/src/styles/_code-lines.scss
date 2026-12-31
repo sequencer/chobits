@@ -1,0 +1,30 @@
+@use '@carbon/react/scss/spacing' as *;
+
+@mixin code-lines {
+  pre {
+    margin: 0;
+    > code {
+      display: block;
+      counter-reset: line;
+      > span {
+        display: block;
+        &::before {
+          content: counter(line);
+          counter-increment: line;
+          display: inline-block;
+          width: 1.5rem;
+          margin-right: $spacing-04;
+          text-align: right;
+          font-family: var(--mono);
+          color: var(--cds-text-helper);
+          user-select: none;
+        }
+        > span { color: var(--sdm-c, inherit); }
+      }
+    }
+  }
+
+  html[data-theme='dark'] & pre > code > span > span {
+    color: var(--shiki-dark, var(--sdm-c, inherit));
+  }
+}

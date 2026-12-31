@@ -1,3 +1,4 @@
+import { CodeFontSizeContext } from '../../lib/codeBlockFontSize';
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { Button, InlineLoading, InlineNotification } from '@carbon/react';
 import { FastTag as Tag } from '../../components/FastCarbon';
@@ -32,7 +33,7 @@ import { GitBranchPopover } from './GitBranchPopover';
 import { LanguagePicker, type LanguageOptionInfo } from './LanguagePicker';
 import { LineCounts } from './LineCounts';
 import type { CompareControls } from './MonacoCompareSurface';
-import { appleKeyboard, useTextZoom } from './textZoom';
+import { appleKeyboard, useTextZoom, type TextZoomPinchOptions } from '../../lib/textZoom';
 import './editor.scss';
 
 const MonacoSurface = lazy(() =>
@@ -223,13 +224,15 @@ const MarkdownPreviewSurface = memo(function MarkdownPreviewSurface({
   text,
   fontSize,
   onZoom,
+  pinch,
 }: {
   text: string;
   fontSize: number;
   onZoom: (step: -1 | 0 | 1) => void;
+  pinch?: TextZoomPinchOptions;
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
-  useTextZoom(hostRef, onZoom);
+  useTextZoom(hostRef, onZoom, { pinch });
 
   return (
     <div
@@ -237,7 +240,9 @@ const MarkdownPreviewSurface = memo(function MarkdownPreviewSurface({
       className="cb-code-preview"
       style={{ '--editor-font-size': `${fontSize}px` } as CSSProperties}
     >
-      <div className="cb-code-preview-inner"><GfmMarkdown text={text} /></div>
+      <CodeFontSizeContext.Provider value={fontSize}>
+        <div className="cb-code-preview-inner"><GfmMarkdown text={text} /></div>
+      </CodeFontSizeContext.Provider>
     </div>
   );
 });
@@ -346,6 +351,13 @@ export const StudioEditorPane = memo(function StudioEditorPane({
   const zoomBy = useCallback((step: -1 | 0 | 1) => {
     setFontSize((prev) => step === 0 ? DEFAULT_FONT_SIZE : Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, prev + step)));
   }, []);
+
+  const pinch = useMemo<TextZoomPinchOptions>(() => ({
+    getFontSize: () => fontSize,
+    min: MIN_FONT_SIZE,
+    max: MAX_FONT_SIZE,
+    onSetFontSize: setFontSize,
+  }), [fontSize]);
 
   useEffect(() => {
     try { localStorage.setItem(ZOOM_STORAGE_KEY, String(fontSize)); } catch { /* ignore */ }
@@ -468,6 +480,7 @@ export const StudioEditorPane = memo(function StudioEditorPane({
         threadId={thread.id} filePath={activePath} value={activeText} chosenLanguage={chosenLanguage}
         theme={s.theme} readOnly={true} fontSize={fontSize} wordWrap={s.editorWordWrap}
         onWrapToggle={onWrapToggle} onZoom={zoomBy}
+        pinch={pinch}
         onCursorChange={setCursorPos} onLanguageName={setHighlightedLang} onIndentation={setIndentation} onEol={setEolLabel}
       />
     </Suspense>
@@ -475,7 +488,7 @@ export const StudioEditorPane = memo(function StudioEditorPane({
   const mdPreview = isSvg && activePath ? (
     <SvgTextPreview text={activeText} name={basename(activePath)} />
   ) : (
-    <MarkdownPreviewSurface text={activeText} fontSize={fontSize} onZoom={zoomBy} />
+    <MarkdownPreviewSurface text={activeText} fontSize={fontSize} onZoom={zoomBy} pinch={pinch} />
   );
 
   return (
@@ -550,7 +563,10 @@ export const StudioEditorPane = memo(function StudioEditorPane({
             className={`cb-browser-col${isCompactPane ? ' is-overlay' : ''}`}
             style={isCompactPane ? undefined : { width: `${effectiveBrowserWidth}px` }}
           >
-            <FileBrowser thread={thread} files={s.files} activeFile={activePath} canTalk={s.canTalk} fontSize={fontSize} onZoom={zoomBy} />
+            <FileBrowser
+              thread={thread} files={s.files} activeFile={activePath} canTalk={s.canTalk}
+              fontSize={fontSize} onZoom={zoomBy} pinch={pinch}
+            />
             {!isCompactPane && onFileBrowserWidthChange && (
               <PanelResizeHandle orientation="vertical" edge="right" value={effectiveBrowserWidth} min={browserBounds.min} max={effectiveBrowserMax} defaultValue={browserBounds.defaultValue} ariaLabel={t('resizeFileBrowserAria')} onChange={onFileBrowserWidthChange} />
             )}
@@ -699,7 +715,8 @@ export const StudioEditorPane = memo(function StudioEditorPane({
                     threadId={thread.id} filePath={activePath} original={activeHead} modifiedValue={activeDeleted ? '' : activeText}
                     fileExists={!activeDeleted} chosenLanguage={chosenLanguage} theme={s.theme} readOnly={true}
                     fontSize={fontSize} wordWrap={s.editorWordWrap} sideBySide={s.compareSideBySide} controlsRef={controlsRef}
-                    onZoom={zoomBy} onStats={onDiffStats} onLanguageName={setHighlightedLang}
+                    onZoom={zoomBy} pinch={pinch}
+                    onStats={onDiffStats} onLanguageName={setHighlightedLang}
                   />
                 </Suspense>
               ) : monacoSurface}

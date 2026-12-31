@@ -12,11 +12,12 @@ import { MermaidCodeBlock } from './MermaidCodeBlock';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-function makeTouchList(points: Array<{ x: number; y: number }>): TouchList {
+function makeTouchList(target: EventTarget, points: Array<{ x: number; y: number }>): TouchList {
   const list = points.map((p, idx) => ({
     identifier: idx,
     clientX: p.x,
     clientY: p.y,
+    target,
   })) as unknown as Touch[];
   return Object.assign(list, {
     item: (index: number) => list[index] ?? null,
@@ -29,7 +30,7 @@ function dispatchTouch(
   points: Array<{ x: number; y: number }>,
 ): Event {
   const event = new Event(type, { bubbles: true, cancelable: true });
-  Object.defineProperty(event, 'touches', { value: makeTouchList(points) });
+  Object.defineProperty(event, 'touches', { value: makeTouchList(el, points) });
   el.dispatchEvent(event);
   return event;
 }

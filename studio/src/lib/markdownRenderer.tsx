@@ -18,6 +18,7 @@ import { Streamdown, StreamdownContext, defaultComponents, type Components } fro
 import { StudioStoreContext, useOptionalStudioSelector } from '../api/studioContext';
 import { parseIdentityAddress } from '../api/wakePlan';
 import { Avatar } from '../components/Avatar';
+import { extractStreamdownCodeBlockProps, isStreamdownCustomRendererLanguage } from './streamdownCodeAdapter';
 import { StudioCodeBlock } from '../components/StudioCodeBlock';
 import type { Attachment, Identity } from '../types/models';
 import { parseChobitsThreadUri, resolveThreadFromRef } from './studioRouter';
@@ -531,9 +532,6 @@ const MarkdownBlockquote: Components['blockquote'] = function MarkdownBlockquote
   return <DefaultBq {...props}>{enrichChildren(children, ctx)}</DefaultBq>;
 };
 
-const CODE_LANGUAGE_RE = /language-([^\s]+)/;
-const START_LINE_RE = /(?:startLine|showLineNumbers)=(\d+)/;
-const NO_LINE_NUMBERS_RE = /\b(?:noLineNumbers|no-line-numbers)\b/;
 const DefaultCode = defaultComponents.code;
 
 const MarkdownCode: Components['code'] = function MarkdownCode({
@@ -556,10 +554,8 @@ const MarkdownCode: Components['code'] = function MarkdownCode({
     );
   }
 
-  const langMatch = className?.match(CODE_LANGUAGE_RE);
-  const language = langMatch?.[1] ?? '';
-
-  if (language.toLowerCase() === 'mermaid' && DefaultCode) {
+  const block = extractStreamdownCodeBlockProps(className, children, node);
+  if (isStreamdownCustomRendererLanguage(block.language) && DefaultCode) {
     return (
       <DefaultCode node={node} className={className} {...props}>
         {children}
@@ -567,30 +563,10 @@ const MarkdownCode: Components['code'] = function MarkdownCode({
     );
   }
 
-  let code = '';
-  if (
-    isValidElement<{ children?: unknown }>(children) &&
-    typeof children.props.children === 'string'
-  ) {
-    code = children.props.children;
-  } else if (typeof children === 'string') {
-    code = children;
-  }
-
-  const rawMeta = node?.properties?.metastring;
-  const metastring = typeof rawMeta === 'string' ? rawMeta : undefined;
-  const startLineMatch = metastring?.match(START_LINE_RE);
-  const parsedStartLine = startLineMatch ? Number.parseInt(startLineMatch[1]!, 10) : undefined;
-  const startLine = parsedStartLine !== undefined && parsedStartLine >= 1 ? parsedStartLine : undefined;
-  const lineNumbers =
-    !(metastring ? NO_LINE_NUMBERS_RE.test(metastring) : false) && contextLineNumbers !== false;
-
   return (
     <StudioCodeBlock
-      code={code}
-      language={language}
-      startLine={startLine}
-      lineNumbers={lineNumbers}
+      {...block}
+      lineNumbers={block.lineNumbers && contextLineNumbers !== false}
       className={className}
     />
   );

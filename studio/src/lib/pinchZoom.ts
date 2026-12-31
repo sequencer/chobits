@@ -25,6 +25,8 @@ export interface AttachPinchZoomOptions {
   minDistancePx?: number;
   /** Optional capture flag for touch listeners (useful when wrapping widgets like Monaco). */
   capture?: boolean;
+  /** Optional predicate restricting valid pinch touches to a specific sub-region of `element`. */
+  shouldAcceptTarget?: (target: EventTarget | null) => boolean;
   /** Optional predicate to skip touches starting on interactive controls (e.g. buttons). */
   shouldIgnoreTarget?: (target: EventTarget | null) => boolean;
   onStart?: () => void;
@@ -33,6 +35,7 @@ export interface AttachPinchZoomOptions {
 }
 
 const DEFAULT_MIN_DISTANCE_PX = 12;
+const PINCH_HOST_ATTR = 'data-pinch-zoom-host';
 
 export function computePinchDistance(a: PinchPoint, b: PinchPoint): number {
   return Math.hypot(b.x - a.x, b.y - a.y);
@@ -66,31 +69,50 @@ export function computePinchedValue(
   return Math.max(safeMin, Math.min(safeMax, next));
 }
 
-function readTwoTouches(touches: TouchList): [PinchPoint, PinchPoint] | null {
-  if (touches.length !== 2) return null;
-  const first = touches.item(0);
-  const second = touches.item(1);
-  if (!first || !second) return null;
-  return [
-    { x: first.clientX, y: first.clientY },
-    { x: second.clientX, y: second.clientY },
-  ];
+function isOwnedTouch(element: HTMLElement, touch: Touch, options: AttachPinchZoomOptions): boolean {
+  const target = touch.target;
+  if (!(target instanceof Node)) return false;
+  const targetEl = target instanceof Element ? target : target.parentElement;
+  const closestHost = targetEl?.closest(`[${PINCH_HOST_ATTR}]`);
+  if (closestHost !== element) return false;
+
+  if (options.shouldAcceptTarget && !options.shouldAcceptTarget(target)) return false;
+  if (options.shouldIgnoreTarget?.(target)) return false;
+  return true;
+}
+
+function findTrackedPair(
+  touches: TouchList,
+  ids: readonly [number, number],
+): [PinchPoint, PinchPoint] | null {
+  let first: PinchPoint | null = null;
+  let second: PinchPoint | null = null;
+  for (let i = 0; i < touches.length; i += 1) {
+    const touch = touches.item(i);
+    if (!touch) continue;
+    if (touch.identifier === ids[0]) first = { x: touch.clientX, y: touch.clientY };
+    else if (touch.identifier === ids[1]) second = { x: touch.clientX, y: touch.clientY };
+  }
+  return first && second ? [first, second] : null;
 }
 
 /**
- * Attaches two-finger pinch-to-zoom touch listeners to an element while leaving
- * single-finger scrolling, panning, tapping, and text selection untouched.
+ * Attaches two-finger pinch-to-zoom touch listeners to an element while enforcing
+ * strict per-touch ownership, touch identifier tracking, and single-owner arbitration
+ * across nested or sibling pinch containers.
  */
 export function attachPinchZoom(element: HTMLElement, options: AttachPinchZoomOptions): () => void {
   const minDistancePx = options.minDistancePx ?? DEFAULT_MIN_DISTANCE_PX;
   const capture = options.capture ?? false;
+  element.setAttribute(PINCH_HOST_ATTR, '');
 
+  let trackedIds: [number, number] | null = null;
   let active = false;
   let startValue = 0;
   let startDistance = 0;
   let lastMidpoint: PinchPoint = { x: 0, y: 0 };
 
-  const begin = (pair: [PinchPoint, PinchPoint]) => {
+  const anchor = (pair: [PinchPoint, PinchPoint]): boolean => {
     const dist = computePinchDistance(pair[0], pair[1]);
     if (dist < minDistancePx) return false;
     active = true;
@@ -102,33 +124,57 @@ export function attachPinchZoom(element: HTMLElement, options: AttachPinchZoomOp
   };
 
   const finish = () => {
-    if (!active) return;
+    const wasActive = active;
+    trackedIds = null;
     active = false;
     startDistance = 0;
-    options.onEnd?.();
+    if (wasActive) {
+      options.onEnd?.();
+    }
   };
 
   const onTouchStart = (event: TouchEvent) => {
     if (event.touches.length !== 2) {
-      if (active) finish();
+      if (trackedIds !== null) finish();
       return;
     }
-    if (options.shouldIgnoreTarget?.(event.target)) return;
-    const pair = readTwoTouches(event.touches);
-    if (pair) begin(pair);
+    const first = event.touches.item(0);
+    const second = event.touches.item(1);
+    if (!first || !second || first.identifier === second.identifier) return;
+
+    if (
+      !isOwnedTouch(element, first, options) ||
+      !isOwnedTouch(element, second, options)
+    ) {
+      if (trackedIds !== null) finish();
+      return;
+    }
+
+    trackedIds = [first.identifier, second.identifier];
+    active = false;
+    startDistance = 0;
+
+    anchor([
+      { x: first.clientX, y: first.clientY },
+      { x: second.clientX, y: second.clientY },
+    ]);
   };
 
   const onTouchMove = (event: TouchEvent) => {
+    if (trackedIds === null) return;
     if (event.touches.length !== 2) {
-      if (active) finish();
+      finish();
       return;
     }
-    const pair = readTwoTouches(event.touches);
-    if (!pair) return;
+
+    const pair = findTrackedPair(event.touches, trackedIds);
+    if (!pair) {
+      finish();
+      return;
+    }
 
     if (!active) {
-      if (options.shouldIgnoreTarget?.(event.target)) return;
-      if (!begin(pair)) return;
+      if (!anchor(pair)) return;
     }
 
     if (event.cancelable) event.preventDefault();
@@ -159,13 +205,14 @@ export function attachPinchZoom(element: HTMLElement, options: AttachPinchZoomOp
   };
 
   const onTouchEnd = (event: TouchEvent) => {
-    if (active && event.touches.length < 2) {
+    if (trackedIds === null) return;
+    if (event.touches.length < 2 || !findTrackedPair(event.touches, trackedIds)) {
       finish();
     }
   };
 
   const onTouchCancel = () => {
-    finish();
+    if (trackedIds !== null) finish();
   };
 
   element.addEventListener('touchstart', onTouchStart, { passive: true, capture });
@@ -175,6 +222,7 @@ export function attachPinchZoom(element: HTMLElement, options: AttachPinchZoomOp
 
   return () => {
     finish();
+    element.removeAttribute(PINCH_HOST_ATTR);
     element.removeEventListener('touchstart', onTouchStart, { capture });
     element.removeEventListener('touchmove', onTouchMove, { capture });
     element.removeEventListener('touchend', onTouchEnd, { capture });

@@ -38,7 +38,7 @@ import { language as detectLanguageId } from '../../files/paths';
 import type { ThemeMode } from '../../types/models';
 import { registerSessionCleanup } from '../../api/sessionCleanup';
 import { grammars, loadGrammar, loadThemes } from './highlighter';
-import { useTextZoom } from './textZoom';
+import { useTextZoom, type TextZoomPinchOptions } from '../../lib/textZoom';
 
 export { monaco };
 
@@ -169,14 +169,16 @@ export function followSize(el: HTMLElement, editor: monaco.editor.IStandaloneCod
 export interface BaseMonacoProps {
   threadId: string; filePath: string; chosenLanguage: string | undefined; theme: ThemeMode;
   readOnly: true; fontSize: number; wordWrap: boolean;
-  onZoom: (step: -1 | 0 | 1) => void; onLanguageName: (name: string) => void;
+  onZoom: (step: -1 | 0 | 1) => void;
+  pinch?: TextZoomPinchOptions;
+  onLanguageName: (name: string) => void;
 }
 
 export function useMonacoHost<P extends BaseMonacoProps>(props: P) {
   const hostRef = useRef<HTMLDivElement>(null);
   const cbRef = useRef(props);
   useEffect(() => { cbRef.current = props; });
-  useTextZoom(hostRef, props.onZoom);
+  useTextZoom(hostRef, props.onZoom, { pinch: props.pinch });
   useEffect(() => {
     currentShade = props.theme === 'dark' ? 'dark' : 'light';
     void themesReady.then(() => monaco.editor.setTheme(THEMES[currentShade]));
