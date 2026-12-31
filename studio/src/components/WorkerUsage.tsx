@@ -62,13 +62,14 @@ function useWorkerUsage(thread?: string) {
         pending = false;
       }
     }
-    void refresh();
-    const poll = window.setInterval(refresh, POLL_MS);
-    document.addEventListener('visibilitychange', refresh);
+    const requestRefresh = () => { void refresh(); };
+    requestRefresh();
+    const poll = window.setInterval(requestRefresh, POLL_MS);
+    document.addEventListener('visibilitychange', requestRefresh);
     return () => {
       controller.abort();
       window.clearInterval(poll);
-      document.removeEventListener('visibilitychange', refresh);
+      document.removeEventListener('visibilitychange', requestRefresh);
     };
   }, [thread]);
   useEffect(() => {
