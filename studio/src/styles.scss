@@ -1367,7 +1367,7 @@ html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-bo
     transform: translateX(-100%);
     transition: transform $duration-moderate-01 motion(exit, productive);
     box-shadow: var(--cds-shadow);
-    touch-action: pan-y;
+    touch-action: pan-y pinch-zoom;
     &.is-swiping { transition: none !important; }
   }
   .gl-shell.mobile-nav-open > .gl-left { transform: translateX(0); transition-timing-function: motion(entrance, productive); }
@@ -1381,7 +1381,7 @@ html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-bo
     box-shadow: var(--cds-shadow);
     padding-right: env(safe-area-inset-right, 0px);
     padding-bottom: env(safe-area-inset-bottom, 0px);
-    touch-action: pan-y;
+    touch-action: pan-y pinch-zoom;
     animation: cb-mobile-drawer-in-right $duration-moderate-01 motion(entrance, productive);
     &.is-swiping { transition: none !important; animation: none; }
   }
@@ -1391,6 +1391,13 @@ html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-bo
   .session-rail { padding-bottom: calc(#{$spacing-03} + env(safe-area-inset-bottom, 0px)); }
   .gl-left > .gl-resize-handle, .gl-right > .gl-resize-handle { display: none; }
   .cb-hide-mobile { display: none !important; }
+  .cb-mermaid-fullscreen { padding: 0; }
+  .cb-mermaid-fullscreen-panel { width: 100%; height: 100%; border: none; }
+  .cb-mermaid-fullscreen-header {
+    padding-top: calc(#{$spacing-03} + env(safe-area-inset-top, 0px));
+    padding-inline: calc(#{$spacing-04} + env(safe-area-inset-left, 0px)) calc(#{$spacing-04} + env(safe-area-inset-right, 0px));
+  }
+  .cb-mermaid-fullscreen-stage { padding-bottom: calc(#{$spacing-05} + env(safe-area-inset-bottom, 0px)); }
 }
 
 @media (max-width: 540px) {
@@ -1622,6 +1629,13 @@ html[data-vv-keyboard='true'] {
     min-width: 2.5rem;
     min-height: 2.5rem;
     &:active { background: var(--cds-layer-active-01); }
+  }
+
+  .cb-mermaid-block .cb-mermaid-action-btn,
+  .cb-mermaid-fullscreen .cb-mermaid-action-btn,
+  .cb-mermaid-fullscreen-actions .cb-mermaid-action-btn {
+    min-width: 2rem;
+    min-height: 2rem;
   }
 }
 

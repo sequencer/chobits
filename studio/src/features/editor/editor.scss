@@ -232,6 +232,12 @@ $git-colors: (
   background: var(--cds-background);
   color: var(--cds-text-primary);
   font-size: var(--editor-font-size, 0.875rem);
+
+  .chobits-streamdown-root [data-streamdown='code-block-body'],
+  [data-streamdown='code-block-body'] {
+    font-size: var(--cb-code-font-size, var(--editor-font-size, 0.875rem));
+    line-height: 1.45;
+  }
 }
 .cb-code-preview-inner { max-width: var(--read-max-width, 76ch); margin: 0 auto; }
 .cb-editor-empty { flex: 1; display: flex; align-items: center; justify-content: center; padding: $spacing-06; background: var(--cds-background); }
@@ -320,8 +326,46 @@ $git-colors: (
   white-space: nowrap;
   overflow: visible;
 }
+.cb-editor-status-cursor { min-width: 0; @include ellipsis; }
 .cb-editor-status-dirty { color: var(--cds-support-warning); font-weight: 600; }
 .cb-editor-status-gap, .cb-file-toolbar-spacer { flex: 1; min-width: $spacing-02; }
+
+.cb-editor-zoom-controls {
+  @include irow;
+  flex-shrink: 0;
+}
+
+.cb-editor-zoom-btn {
+  justify-content: center;
+  min-width: 1.5rem;
+  min-height: 1.5rem;
+  padding: 0;
+  color: var(--cds-icon-secondary);
+  transition: background-color $duration-fast-01 motion(standard, productive), color $duration-fast-01 motion(standard, productive);
+
+  &:hover:not(:disabled) {
+    background: var(--cds-layer-hover-01);
+    color: var(--cds-icon-primary);
+  }
+
+  &:disabled {
+    color: var(--cds-icon-disabled);
+    cursor: not-allowed;
+  }
+}
+
+.cb-editor-zoom-readout {
+  justify-content: center;
+  min-width: 2.25rem;
+  padding: 0 $spacing-01;
+  font-variant-numeric: tabular-nums;
+  color: var(--cds-text-primary);
+
+  &:disabled {
+    color: var(--cds-text-secondary);
+    cursor: default;
+  }
+}
 
 @container gl-right (max-width: 30rem) {
   .cb-editor-toolbar:has(.cb-line-counts) .cb-editor-file-meta { display: none; }
@@ -340,7 +384,7 @@ $git-colors: (
   color: var(--cds-text-secondary);
   @include type.type-style('code-01');
   cursor: pointer;
-  &:hover { background: var(--cds-layer-hover-01); color: var(--cds-text-primary); }
+  &:hover:not(:disabled) { background: var(--cds-layer-hover-01); color: var(--cds-text-primary); }
   &:focus-visible { @include focus-inset; }
 }
 .cb-branch-trigger { min-width: 0; max-width: 100%; }
@@ -480,6 +524,15 @@ $git-colors: (
 }
 
 @media (pointer: coarse) {
+  .cb-editor-zoom-btn {
+    min-width: 2rem;
+    min-height: 2rem;
+  }
+
+  .cb-editor-zoom-readout {
+    min-height: 2rem;
+  }
+
   .cb-file-tree-input {
     min-height: 2rem;
     font-size: max(16px, 1rem);
@@ -562,5 +615,5 @@ $git-colors: (
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .cb-editor-tab, .cb-file-tree-row, .cb-file-tree-twisty, .cb-file-tree-more { transition: none; }
+  .cb-editor-tab, .cb-editor-zoom-btn, .cb-file-tree-row, .cb-file-tree-twisty, .cb-file-tree-more { transition: none; }
 }

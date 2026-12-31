@@ -182,6 +182,8 @@ export const PANEL_MESSAGES = definePairs({
   uploadDestPathLabel: ["目标路径", "Destination path"], uploadRetryBtn: ["使用新路径上传", "Upload with new path"], uploadSkipBtn: ["跳过", "Skip"],
   uploadInvalidPath: ["请输入合法的工作区相对路径。", "Enter a valid workspace-relative path."],
   zoomResetTitle: ["当前字体大小 {size}px（点击或按 Ctrl+0 重置为 13px）", "Font size {size}px (click or press Ctrl+0 to reset)"],
+  editorZoomIn: ["放大字体", "Zoom in"],
+  editorZoomOut: ["缩小字体", "Zoom out"],
   langPickerTitle: ["切换语法高亮语言", "Select syntax language mode"], langAutoDetect: ["自动检测", "Auto detect"],
   langSearchPlaceholder: ["搜索语言语法...", "Search languages..."], langNoMatch: ["无匹配语言", "No language matches"], filesTabFiles: ["文件树", "Files"],
   filesTabChanges: ["Git 变更", "Changes"], newFolderBtn: ["新建文件夹", "New folder"],

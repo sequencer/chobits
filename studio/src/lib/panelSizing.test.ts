@@ -130,10 +130,10 @@ describe('panelSizing helpers', () => {
       computeVisualViewportState({ innerHeight: 844, vvHeight: 714, vvOffsetTop: 0, vvScale: 1, isEditableFocused: false }).keyboardOpen,
     ).toBe(false);
 
-    // Pinch-zoom should never be mistaken for a virtual keyboard
+    // Pinch-zoom should never be mistaken for a virtual keyboard or collapse/shift the shell frame
     expect(
       computeVisualViewportState({ innerHeight: 844, vvHeight: 500, vvOffsetTop: 40, vvScale: 1.5, isEditableFocused: true }),
-    ).toEqual({ height: 500, offsetTop: 40, shifted: true, keyboardOpen: false, keyboardInset: 0, useDynamicHeight: true });
+    ).toEqual({ height: 844, offsetTop: 0, shifted: false, keyboardOpen: false, keyboardInset: 0, useDynamicHeight: false });
 
     // Keyboard dismissed
     expect(
@@ -154,5 +154,10 @@ describe('panelSizing helpers', () => {
     expect(
       computeVisualViewportState({ innerHeight: 844, vvHeight: 780, vvOffsetTop: 24, vvScale: 1, isEditableFocused: false, isStandalone: true }),
     ).toEqual({ height: 780, offsetTop: 24, shifted: true, keyboardOpen: false, keyboardInset: 0, useDynamicHeight: true });
+
+    // iOS standalone PWA: pinch-zoom keeps layout height stable without dynamic height or viewport shift
+    expect(
+      computeVisualViewportState({ innerHeight: 844, vvHeight: 500, vvOffsetTop: 40, vvScale: 1.5, isEditableFocused: false, isStandalone: true }),
+    ).toEqual({ height: 844, offsetTop: 0, shifted: false, keyboardOpen: false, keyboardInset: 0, useDynamicHeight: false });
   });
 });

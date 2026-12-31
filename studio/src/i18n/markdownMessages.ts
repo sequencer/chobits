@@ -21,6 +21,14 @@ export const MARKDOWN_MESSAGES = definePairs({
   mermaidStreaming: ['正在接收 Mermaid 图表…', 'Streaming Mermaid diagram…'],
   mermaidErrorTitle: ['Mermaid 图表渲染失败', 'Failed to render Mermaid diagram'],
   mermaidRetry: ['重试', 'Retry'],
+  codeLabel: ['代码', 'code'],
+  codeWrap: ['自动换行', 'Wrap lines'],
+  codeUnwrap: ['取消换行', 'Unwrap lines'],
+  codeFullscreen: ['全屏查看', 'View fullscreen'],
+  codeExitFullscreen: ['退出全屏', 'Exit fullscreen'],
+  codeZoomIn: ['放大字号', 'Increase font size'],
+  codeZoomOut: ['缩小字号', 'Decrease font size'],
+  codeResetZoom: ['重置字号', 'Reset font size'],
 });
 
 export type MarkdownMessageKey = Extract<keyof (typeof MARKDOWN_MESSAGES)['zh-CN'], string>;

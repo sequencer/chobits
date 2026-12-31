@@ -27,6 +27,7 @@ import type { CustomRendererProps } from 'streamdown/core';
 import { useOptionalStudioSelector } from '../api/studioContext';
 import { useOptionalI18n } from '../i18n';
 import { MARKDOWN_MESSAGES, type MarkdownMessageKey } from '../i18n/markdownMessages';
+import { attachPinchZoom } from '../lib/pinchZoom';
 import {
   cleanMermaidSource,
   convertSvgToPngBlob,
@@ -169,9 +170,15 @@ function MermaidFullscreenModal({
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
+  const zoomRef = useRef(zoom);
+  const pinchingRef = useRef(false);
   const dragStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    zoomRef.current = zoom;
+  }, [zoom]);
 
   useEffect(() => {
     const dialog = dialogRef.current!;
@@ -203,9 +210,39 @@ function MermaidFullscreenModal({
     return () => stage.removeEventListener('wheel', wheel);
   }, [adjustZoom]);
 
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return undefined;
+    return attachPinchZoom(stage, {
+      getValue: () => zoomRef.current,
+      min: MIN_ZOOM,
+      max: MAX_ZOOM,
+      step: 0.01,
+      onStart: () => {
+        dragStartRef.current = null;
+        pinchingRef.current = true;
+        setDragging(true);
+      },
+      onChange: ({ value, deltaMidpoint }) => {
+        zoomRef.current = value;
+        setZoom(value);
+        if (deltaMidpoint.x !== 0 || deltaMidpoint.y !== 0) {
+          setPan((prev) => ({
+            x: prev.x + deltaMidpoint.x,
+            y: prev.y + deltaMidpoint.y,
+          }));
+        }
+      },
+      onEnd: () => {
+        pinchingRef.current = false;
+        setDragging(false);
+      },
+    });
+  }, []);
+
   const handlePointerDown = useCallback(
     (e: ReactPointerEvent<HTMLDivElement>) => {
-      if (e.button !== 0 || !e.isPrimary) return;
+      if (pinchingRef.current || e.button !== 0 || !e.isPrimary) return;
       dragStartRef.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y };
       setDragging(true);
       e.currentTarget.setPointerCapture?.(e.pointerId);
@@ -214,6 +251,7 @@ function MermaidFullscreenModal({
   );
 
   const handlePointerMove = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (pinchingRef.current) return;
     const start = dragStartRef.current;
     if (!start) return;
     setPan({ x: start.panX + (e.clientX - start.x), y: start.panY + (e.clientY - start.y) });
@@ -222,7 +260,7 @@ function MermaidFullscreenModal({
   const handlePointerUp = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
     if (!dragStartRef.current) return;
     dragStartRef.current = null;
-    setDragging(false);
+    if (!pinchingRef.current) setDragging(false);
     e.currentTarget.releasePointerCapture?.(e.pointerId);
   }, []);
 

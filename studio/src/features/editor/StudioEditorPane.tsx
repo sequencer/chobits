@@ -6,7 +6,7 @@ import '../../lib/carbonSetup';
 import '../../styles/carbon-empty-states.scss';
 import '../../styles/carbon-inline-loading.scss';
 import '../../styles/carbon-modal.scss';
-import { At, Book, ChevronDown, ChevronUp, Close, Code, Column, Compare, Copy, Download, FolderOpen, OpenPanelLeft, Pin, Renew, SplitScreen, TextWrap, Video, VolumeUp } from '@carbon/icons-react';
+import { At, Book, ChevronDown, ChevronUp, Close, Code, Column, Compare, Copy, Download, FolderOpen, OpenPanelLeft, Pin, Renew, SplitScreen, TextWrap, Video, VolumeUp, ZoomIn, ZoomOut } from '@carbon/icons-react';
 import { apiDownloadWorkspaceFile } from '../../api/httpClient';
 import { formatServiceErrorMessage } from '../../api/studioHelpers';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
@@ -32,7 +32,7 @@ import { GitBranchPopover } from './GitBranchPopover';
 import { LanguagePicker, type LanguageOptionInfo } from './LanguagePicker';
 import { LineCounts } from './LineCounts';
 import type { CompareControls } from './MonacoCompareSurface';
-import { appleKeyboard } from './textZoom';
+import { appleKeyboard, useTextZoom } from './textZoom';
 import './editor.scss';
 
 const MonacoSurface = lazy(() =>
@@ -215,6 +215,29 @@ const SvgTextPreview = memo(function SvgTextPreview({ text, name }: { text: stri
       <div className="cb-editor-media-stage">
         <img src={src} alt={name} className="cb-editor-media-image" />
       </div>
+    </div>
+  );
+});
+
+const MarkdownPreviewSurface = memo(function MarkdownPreviewSurface({
+  text,
+  fontSize,
+  onZoom,
+}: {
+  text: string;
+  fontSize: number;
+  onZoom: (step: -1 | 0 | 1) => void;
+}) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  useTextZoom(hostRef, onZoom);
+
+  return (
+    <div
+      ref={hostRef}
+      className="cb-code-preview"
+      style={{ '--editor-font-size': `${fontSize}px` } as CSSProperties}
+    >
+      <div className="cb-code-preview-inner"><GfmMarkdown text={text} /></div>
     </div>
   );
 });
@@ -452,9 +475,7 @@ export const StudioEditorPane = memo(function StudioEditorPane({
   const mdPreview = isSvg && activePath ? (
     <SvgTextPreview text={activeText} name={basename(activePath)} />
   ) : (
-    <div className="cb-code-preview" style={{ '--editor-font-size': `${fontSize}px` } as CSSProperties}>
-      <div className="cb-code-preview-inner"><GfmMarkdown text={activeText} /></div>
-    </div>
+    <MarkdownPreviewSurface text={activeText} fontSize={fontSize} onZoom={zoomBy} />
   );
 
   return (
@@ -685,15 +706,46 @@ export const StudioEditorPane = memo(function StudioEditorPane({
 
               <div className="cb-editor-status">
                 {!isNonTextOrOversized && (
-                  <span>
+                  <span className="cb-editor-status-cursor">
                     {t('editorCursorPos', { line: cursorPos.lineNumber, col: cursorPos.column })}
                     {cursorPos.selectedLength > 0 ? ` ${t('editorSelectedChars', { count: cursorPos.selectedLength })}` : ''}
                   </span>
                 )}
                 {comparing && diffStats && <LineCounts added={diffStats[0]} removed={diffStats[1]} />}
                 <span className="cb-editor-status-gap" />
-                {!isNonTextOrOversized && fontSize !== DEFAULT_FONT_SIZE && (
-                  <button type="button" className="cb-status-trigger" title={t('zoomResetTitle', { size: fontSize })} onClick={() => zoomBy(0)}>{fontSize}px</button>
+                {!isNonTextOrOversized && (
+                  <div className="cb-editor-zoom-controls" role="group" aria-label={t('zoomResetTitle', { size: fontSize })}>
+                    <button
+                      type="button"
+                      className="cb-status-trigger cb-editor-zoom-btn"
+                      aria-label={t('editorZoomOut')}
+                      title={t('editorZoomOut')}
+                      disabled={fontSize <= MIN_FONT_SIZE}
+                      onClick={() => zoomBy(-1)}
+                    >
+                      <ZoomOut size={14} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="cb-status-trigger cb-editor-zoom-readout"
+                      title={t('zoomResetTitle', { size: fontSize })}
+                      aria-label={t('zoomResetTitle', { size: fontSize })}
+                      disabled={fontSize === DEFAULT_FONT_SIZE}
+                      onClick={() => zoomBy(0)}
+                    >
+                      {fontSize}px
+                    </button>
+                    <button
+                      type="button"
+                      className="cb-status-trigger cb-editor-zoom-btn"
+                      aria-label={t('editorZoomIn')}
+                      title={t('editorZoomIn')}
+                      disabled={fontSize >= MAX_FONT_SIZE}
+                      onClick={() => zoomBy(1)}
+                    >
+                      <ZoomIn size={14} aria-hidden="true" />
+                    </button>
+                  </div>
                 )}
                 <span className="cb-editor-status-detail">{formatSize(activeByteSize)}</span>
                 {!isNonTextOrOversized && (

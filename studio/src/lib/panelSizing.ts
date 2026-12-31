@@ -181,12 +181,23 @@ export function isEditableElement(el: Element | null): boolean {
 }
 
 export function computeVisualViewportState(input: VisualViewportInput): VisualViewportState {
+  const scale = input.vvScale ?? 1;
+  const isPinchZoomed = scale > 1.05;
+  if (isPinchZoomed) {
+    return {
+      height: Math.max(200, Math.round(input.innerHeight)),
+      offsetTop: 0,
+      shifted: false,
+      keyboardOpen: false,
+      keyboardInset: 0,
+      useDynamicHeight: false,
+    };
+  }
   const height = Math.max(200, Math.round(input.vvHeight ?? input.innerHeight));
   const offsetTop = Math.max(0, Math.round(input.vvOffsetTop ?? 0));
   const shifted = offsetTop > 0;
-  const scale = input.vvScale ?? 1;
   const rawInset = input.vvHeight != null ? Math.max(0, Math.round(input.innerHeight - input.vvHeight)) : 0;
-  const keyboardOpen = scale <= 1.05 && rawInset >= 120 && (input.isEditableFocused || rawInset >= 150);
+  const keyboardOpen = rawInset >= 120 && (input.isEditableFocused || rawInset >= 150);
   const keyboardInset = keyboardOpen ? rawInset : 0;
   const useDynamicHeight = !input.isStandalone || keyboardOpen || shifted;
   return { height, offsetTop, shifted, keyboardOpen, keyboardInset, useDynamicHeight };

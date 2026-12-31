@@ -12,6 +12,28 @@ import { MermaidCodeBlock } from './MermaidCodeBlock';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+function makeTouchList(points: Array<{ x: number; y: number }>): TouchList {
+  const list = points.map((p, idx) => ({
+    identifier: idx,
+    clientX: p.x,
+    clientY: p.y,
+  })) as unknown as Touch[];
+  return Object.assign(list, {
+    item: (index: number) => list[index] ?? null,
+  }) as unknown as TouchList;
+}
+
+function dispatchTouch(
+  el: HTMLElement,
+  type: 'touchstart' | 'touchmove' | 'touchend' | 'touchcancel',
+  points: Array<{ x: number; y: number }>,
+): Event {
+  const event = new Event(type, { bubbles: true, cancelable: true });
+  Object.defineProperty(event, 'touches', { value: makeTouchList(points) });
+  el.dispatchEvent(event);
+  return event;
+}
+
 async function waitForSelector(
   rootEl: ParentNode,
   selector: string,
@@ -214,5 +236,56 @@ describe('MermaidCodeBlock', () => {
       dialog!.dispatchEvent(new Event('cancel', { cancelable: true }));
     });
     expect(document.body.querySelector('[data-streamdown="mermaid-fullscreen"]')).toBeNull();
+  });
+
+  it('supports two-finger pinch-to-zoom and midpoint pan in the fullscreen modal with clamping', async () => {
+    const chart = 'flowchart LR\n  A[Start] --> B[Finish]';
+
+    await act(async () => {
+      root.render(<MermaidCodeBlock code={chart} language="mermaid" isIncomplete={false} />);
+    });
+
+    await waitForSelector(host, 'img.cb-mermaid-svg');
+    const fsBtn = host.querySelector('button[aria-label="View fullscreen"]') as HTMLButtonElement | null;
+    expect(fsBtn).not.toBeNull();
+
+    await act(async () => {
+      fsBtn!.click();
+    });
+
+    const dialog = document.body.querySelector('[data-streamdown="mermaid-fullscreen"]');
+    const stage = dialog?.querySelector('.cb-mermaid-fullscreen-stage') as HTMLElement | null;
+    const canvas = dialog?.querySelector('.cb-mermaid-fullscreen-canvas') as HTMLImageElement | null;
+    const readout = dialog?.querySelector('.cb-mermaid-zoom-readout');
+    expect(stage).not.toBeNull();
+    expect(canvas).not.toBeNull();
+    expect(readout?.textContent).toBe('100%');
+
+    // Pinch-in zoom 100px -> 150px (150%) while shifting midpoint by (+25, +15)
+    await act(async () => {
+      dispatchTouch(stage!, 'touchstart', [{ x: 100, y: 100 }, { x: 200, y: 100 }]);
+      dispatchTouch(stage!, 'touchmove', [{ x: 100, y: 115 }, { x: 250, y: 115 }]);
+    });
+    expect(stage!.classList.contains('is-dragging')).toBe(true);
+    expect(readout?.textContent).toBe('150%');
+    expect(canvas!.style.transform).toBe('translate(25px, 15px) scale(1.5)');
+
+    // Expanding far beyond 4x clamps cleanly to 400%
+    await act(async () => {
+      dispatchTouch(stage!, 'touchmove', [{ x: 0, y: 115 }, { x: 600, y: 115 }]);
+      dispatchTouch(stage!, 'touchend', [{ x: 0, y: 115 }]);
+    });
+    expect(stage!.classList.contains('is-dragging')).toBe(false);
+    expect(readout?.textContent).toBe('400%');
+    expect(canvas!.style.transform).toBe('translate(150px, 15px) scale(4)');
+
+    // Shrinking far below 0.25x clamps cleanly to 25%
+    await act(async () => {
+      dispatchTouch(stage!, 'touchstart', [{ x: 0, y: 100 }, { x: 400, y: 100 }]);
+      dispatchTouch(stage!, 'touchmove', [{ x: 195, y: 100 }, { x: 205, y: 100 }]);
+      dispatchTouch(stage!, 'touchend', []);
+    });
+    expect(readout?.textContent).toBe('25%');
+    expect(canvas!.style.transform).toBe('translate(150px, 15px) scale(0.25)');
   });
 });
