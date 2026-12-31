@@ -1583,22 +1583,6 @@ $proj-colors: (
   align-items: center;
 }
 
-html[data-vv-keyboard='true'] {
-  .cds--modal,
-  .c4p--tearsheet {
-    top: var(--cb-vv-top, 0px);
-    bottom: auto;
-    height: var(--cb-vvh, 100dvh);
-    align-items: flex-start;
-  }
-
-  .cds--modal-container,
-  .c4p--tearsheet__container {
-    max-height: calc(var(--cb-vvh, 100dvh) - #{$spacing-04});
-    margin-block: $spacing-02;
-  }
-}
-
 @media (pointer: coarse) {
   html {
     -webkit-text-size-adjust: 100%;
