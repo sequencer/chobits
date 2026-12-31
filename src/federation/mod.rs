@@ -27,6 +27,7 @@ pub mod repositories;
 mod thread_secrets;
 pub mod thread_sync;
 pub mod worker_api;
+mod worker_resources;
 pub mod workspace_fs;
 
 pub mod gate;
@@ -406,6 +407,7 @@ pub struct FederationEngine {
     sync_notify: Arc<Notify>,
     turn_notifiers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
     harness_waiters: Arc<Mutex<HashMap<String, HarnessWaiterEntry>>>,
+    worker_resources: Arc<worker_resources::ResourceCache>,
     seen_workers: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     boot_confirmed_remote_threads: Arc<Mutex<std::collections::HashSet<(String, String)>>>,
     deadline_notify: Arc<Notify>,
@@ -535,6 +537,7 @@ impl FederationEngine {
             sync_notify: Arc::new(Notify::new()),
             turn_notifiers: Arc::new(Mutex::new(HashMap::new())),
             harness_waiters: Arc::new(Mutex::new(HashMap::new())),
+            worker_resources: Arc::default(),
             seen_workers: Arc::new(Mutex::new(HashMap::new())),
             boot_confirmed_remote_threads: Arc::new(Mutex::new(std::collections::HashSet::new())),
             deadline_notify: Arc::new(Notify::new()),

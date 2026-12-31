@@ -1253,10 +1253,24 @@ pub struct HarnessModelSpec {
     pub default_reasoning_effort: Option<String>,
 }
 
+/// Latest Linux host and workspace filesystem usage reported by a worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerResources {
+    pub cpu_usage_pct: u8,
+    pub memory_usage_pct: u8,
+    pub memory_available_bytes: u64,
+    pub disk_usage_pct: u8,
+    pub disk_available_bytes: u64,
+    pub sampled_at: DateTime<Utc>,
+}
+
 /// Worker catalog entry returned by `GET /agent/v1/workers` (`server-spec.md` §5.2, `worker-spec.md` §4.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerCatalogEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<WorkerResources>,
     pub address: String,
     pub site: String,
     pub harness: String,

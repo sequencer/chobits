@@ -2085,3 +2085,96 @@ async fn worker_poll_signals_models_needed_after_restart_without_blocking() {
     assert_ne!(poll3.get("models_needed"), Some(&json!(true)));
     assert_eq!(poll3["commands"], json!([]));
 }
+
+#[tokio::test]
+async fn worker_resources_are_authenticated_fresh_and_ordered() {
+    let (_dir, engine, url) = spawn_test_site("site-a", &["codex"]).await;
+    let http = reqwest::Client::new();
+    let now = chrono::Utc::now();
+    let instance = Uuid::new_v4();
+    let report = |age, cpu| {
+        http.post(format!("{url}/worker/v1/resources"))
+            .json(&json!({
+                "workerInstanceId": instance, "harness": "codex", "cpuUsagePct": cpu, "memoryUsagePct": 50,
+                "diskUsagePct": 10, "memoryAvailableBytes": 1234, "diskAvailableBytes": 9876,
+                "sampledAt": now - chrono::Duration::seconds(age),
+            }))
+    };
+    assert!(!report(0, 10).send().await.unwrap().status().is_success());
+    assert_eq!(
+        report(0, 101)
+            .bearer_auth(WORKER_TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    for (age, cpu) in [(31, 1), (0, 25), (5, 50)] {
+        let response = report(age, cpu)
+            .bearer_auth(WORKER_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let catalog = engine.build_local_worker_catalog(None).await.unwrap();
+        let sample = catalog[0].resources.as_ref();
+        assert_eq!(sample.map(|s| s.cpu_usage_pct), (age < 30).then_some(25));
+    }
+}
+
+#[tokio::test]
+async fn worker_resources_cross_sites_for_thread_members() {
+    let (_a, home, url) = spawn_test_site("home", &[]).await;
+    let (_b, remote, peer) = spawn_test_site("peer", &["codex"]).await;
+    publish_codex_worker(&remote).await;
+    for (source, target) in [(&home, &remote), (&remote, &home)] {
+        source
+            .upsert_peer_site(&target.local_site_entry())
+            .await
+            .unwrap();
+        source
+            .pin_and_verify_remote_site(target.site_id(), None, None, &target.public_key_b64())
+            .await
+            .unwrap();
+    }
+    for person in ["alice", "bob"] {
+        home.ensure_human_user("idp", person, person, person)
+            .await
+            .unwrap();
+    }
+    let http = reqwest::Client::new();
+    let thread = create_thread_id(&http, &url, "alice", "Worker resources").await;
+    http.post(format!("{peer}/worker/v1/resources"))
+        .bearer_auth(WORKER_TOKEN)
+        .json(&json!({
+            "workerInstanceId": Uuid::new_v4(), "harness": "codex", "cpuUsagePct": 42, "memoryUsagePct": 50,
+            "diskUsagePct": 10, "memoryAvailableBytes": 1234, "diskAvailableBytes": 9876,
+            "sampledAt": chrono::Utc::now(),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let get = |subject: &str| {
+        http.get(format!("{url}/api/v1/studio/threads/{thread}/workers"))
+            .header("x-auth-issuer", "idp")
+            .header("x-auth-subject", subject)
+    };
+    assert_eq!(
+        get("bob").send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let rows: Value = get("alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rows[0]["address"], "codex@peer", "{rows}");
+    assert_eq!(rows[0]["resources"]["cpuUsagePct"], 42);
+}

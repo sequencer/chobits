@@ -1,0 +1,15 @@
+@use '@carbon/react/scss/spacing' as *;
+
+.cb-worker-usage,
+.cb-worker-usage-row,
+.cb-worker-usage-metrics {
+  display: grid;
+  gap: $spacing-03;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.cb-worker-usage-metrics {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+  gap: $spacing-05;
+}

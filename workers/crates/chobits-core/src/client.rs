@@ -70,6 +70,10 @@ pub trait WorkerApi: Send + Sync {
         Ok(BatchBalanceReportResponse::default())
     }
 
+    fn report_resources(&self, _report: &crate::types::ResourceReport) -> Result<(), WorkerError> {
+        Ok(())
+    }
+
     /// POST `/worker/v1/models`.
     fn report_harness_models(
         &self,
@@ -169,18 +173,20 @@ impl WorkerClient {
         }
     }
 
-    /// POST to a worker account-pool route, returning `Ok((404, None))` cleanly on HTTP 404.
-    fn post_account_raw(
+    /// Optional worker endpoints can be missing on older servers (HTTP 404).
+    fn post_optional_json(
         &self,
         path: &str,
-        body_bytes: &[u8],
+        body: &impl serde::Serialize,
     ) -> Result<(u16, Option<Vec<u8>>), WorkerError> {
         let url = format!("{}{path}", self.base_url);
+        let body_bytes = serde_json::to_vec(body)
+            .map_err(|err| WorkerError::Protocol(format!("POST {path} serialization failed: {err}")))?;
         let mut req = self
             .client
             .post(&url)
             .header(CONTENT_TYPE, "application/json")
-            .body(body_bytes.to_vec());
+            .body(body_bytes);
         if let Some(tok) = &self.token {
             req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
         }
@@ -313,8 +319,7 @@ impl WorkerApi for WorkerClient {
         req: &AccountControlPollRequest,
     ) -> Result<Option<AccountControlPollResponse>, WorkerError> {
         let path = "/worker/v1/accounts/poll";
-        let body_bytes = encode_checkpoint_json(req);
-        let (status, maybe_body) = self.post_account_raw(path, &body_bytes)?;
+        let (status, maybe_body) = self.post_optional_json(path, req)?;
         if status == 404 {
             return Ok(None);
         }
@@ -340,8 +345,7 @@ impl WorkerApi for WorkerClient {
         payload: &LoginSnapshotPayload,
     ) -> Result<LoginSnapshotAck, WorkerError> {
         let path = format!("/worker/v1/accounts/login/{login_id}/snapshot");
-        let body_bytes = encode_checkpoint_json(payload);
-        let (status, maybe_body) = self.post_account_raw(&path, &body_bytes)?;
+        let (status, maybe_body) = self.post_optional_json(&path, payload)?;
         if status == 404 {
             return Ok(LoginSnapshotAck {
                 cancel_requested: true,
@@ -364,8 +368,7 @@ impl WorkerApi for WorkerClient {
         payload: &LoginCompletePayload,
     ) -> Result<LoginCompleteAck, WorkerError> {
         let path = format!("/worker/v1/accounts/login/{login_id}/complete");
-        let body_bytes = encode_checkpoint_json(payload);
-        let (status, maybe_body) = self.post_account_raw(&path, &body_bytes)?;
+        let (status, maybe_body) = self.post_optional_json(&path, payload)?;
         if status == 404 || status == 204 {
             return Ok(LoginCompleteAck::default());
         }
@@ -386,8 +389,7 @@ impl WorkerApi for WorkerClient {
         payload: &LogoutSlotAckPayload,
     ) -> Result<LogoutSlotAckResponse, WorkerError> {
         let path = format!("/worker/v1/accounts/logout/{slot_id}/ack");
-        let body_bytes = encode_checkpoint_json(payload);
-        let (status, maybe_body) = self.post_account_raw(&path, &body_bytes)?;
+        let (status, maybe_body) = self.post_optional_json(&path, payload)?;
         if status == 404 || status == 204 {
             return Ok(LogoutSlotAckResponse::default());
         }
@@ -407,8 +409,7 @@ impl WorkerApi for WorkerClient {
         req: &BatchBalanceReportRequest,
     ) -> Result<BatchBalanceReportResponse, WorkerError> {
         let path = "/worker/v1/accounts/balance";
-        let body_bytes = encode_checkpoint_json(req);
-        let (status, maybe_body) = self.post_account_raw(path, &body_bytes)?;
+        let (status, maybe_body) = self.post_optional_json(path, req)?;
         if status == 404 || status == 204 {
             return Ok(BatchBalanceReportResponse::default());
         }
@@ -423,13 +424,17 @@ impl WorkerApi for WorkerClient {
         })
     }
 
+    fn report_resources(&self, report: &crate::types::ResourceReport) -> Result<(), WorkerError> {
+        self.post_optional_json("/worker/v1/resources", report)?;
+        Ok(())
+    }
+
     fn report_harness_models(
         &self,
         req: &HarnessModelsReportRequest,
     ) -> Result<HarnessModelsReportResponse, WorkerError> {
         let path = "/worker/v1/models";
-        let body_bytes = encode_checkpoint_json(req);
-        let (status, maybe_body) = self.post_account_raw(path, &body_bytes)?;
+        let (status, maybe_body) = self.post_optional_json(path, req)?;
         if status == 404 || status == 204 {
             return Ok(HarnessModelsReportResponse::default());
         }

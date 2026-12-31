@@ -964,6 +964,14 @@ where
         "Starting worker claim loop"
     );
 
+    #[cfg(target_os = "linux")]
+    let _resource_monitor = {
+        let reporter = Arc::clone(&client);
+        crate::resources::start(config, worker_instance_id, Duration::from_secs(10), move |sample| {
+            reporter.report_resources(sample)
+        })
+    };
+
     // Spawn background Account Control Manager unless disabled or running bounded unit-test iterations.
     let acct_stop = Arc::new(AtomicBool::new(false));
     let acct_thread = if opts.enable_account_control && opts.max_iterations.is_none() {

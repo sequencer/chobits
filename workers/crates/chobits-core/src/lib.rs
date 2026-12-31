@@ -13,6 +13,8 @@ pub mod json_stream;
 pub mod pool;
 pub mod prompt;
 pub mod pty;
+#[cfg(target_os = "linux")]
+mod resources;
 pub mod runtime;
 pub mod sandbox;
 pub mod types;

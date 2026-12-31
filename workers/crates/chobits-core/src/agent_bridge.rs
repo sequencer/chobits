@@ -1679,7 +1679,7 @@ fn handle_get_harnesses(
         let status = w.get("status").and_then(Value::as_str).unwrap_or("");
         let models_loading = w.get("modelsLoading").and_then(Value::as_bool).unwrap_or(false);
         let models = w.get("models").and_then(Value::as_array).cloned().unwrap_or_default();
-        let attrs = format!(
+        let mut attrs = format!(
             "worker=\"{}\" site=\"{}\" harness=\"{}\" default_model=\"{}\" permission=\"{}\" allowed_permissions=\"{}\" status=\"{}\" models_loading=\"{models_loading}\"",
             xml_escape_attr(worker),
             xml_escape_attr(site),
@@ -1689,6 +1689,22 @@ fn handle_get_harnesses(
             xml_escape_attr(&allowed_perms),
             xml_escape_attr(status),
         );
+        if let Some(r) = w.get("resources") {
+            for (field, attr) in [
+                ("cpuUsagePct", "cpu_usage_pct"),
+                ("memoryUsagePct", "memory_usage_pct"),
+                ("memoryAvailableBytes", "memory_available_bytes"),
+                ("diskUsagePct", "disk_usage_pct"),
+                ("diskAvailableBytes", "disk_available_bytes"),
+            ] {
+                if let Some(value) = r[field].as_u64() {
+                    attrs.push_str(&format!(r#" {attr}="{value}""#));
+                }
+            }
+            if let Some(time) = r["sampledAt"].as_str() {
+                attrs.push_str(&format!(r#" sampled_at="{}""#, xml_escape_attr(time)));
+            }
+        }
         if models.is_empty() {
             lines.push(format!("<harness {attrs} />"));
         } else {
@@ -3451,6 +3467,7 @@ mod tests {
                         "modelsLoading": false,
                         "permission": "workspace-write",
                         "allowedPermissions": ["read-only", "workspace-write"],
+                        "resources": {"cpuUsagePct": 42, "diskAvailableBytes": 999},
                         "defaultModel": "rev-1",
                         "models": []
                     }]))
@@ -3587,6 +3604,9 @@ mod tests {
         // Harnesses XML includes allowed_permissions
         let h_xml = client.get(format!("{}/harnesses", guard.url())).send().unwrap().text().unwrap();
         assert!(h_xml.contains("allowed_permissions=\"read-only,workspace-write\""));
+
+        assert!(h_xml.contains(r#"cpu_usage_pct="42""#));
+        assert!(h_xml.contains(r#"disk_available_bytes="999""#));
 
         // Spawn returns 201 reservation XML immediately with handle
         let s_resp = client

@@ -6339,20 +6339,23 @@ impl FederationEngine {
         }
         // Idle polls establish presence without taking ownership. Unexpired
         // execution leases also survive restarts and long, fully occupied turns.
-        let leased: Vec<String> = sqlx::query_scalar(
-            "SELECT harness FROM harness_worker_leases WHERE site_id = $1 AND lease_expires_at > $2",
+        let now = Utc::now();
+        let leased: Vec<(String, String)> = sqlx::query_as(
+            "SELECT harness, worker_instance_id FROM harness_worker_leases
+             WHERE site_id = $1 AND lease_expires_at > $2",
         )
         .bind(self.site_id())
-        .bind(dt_to_ms(Utc::now()))
+        .bind(dt_to_ms(now))
         .fetch_all(self.db.pool())
         .await?;
-        let harnesses: std::collections::BTreeSet<_> = leased
-            .into_iter()
-            .chain(self.active_worker_harnesses())
-            .map(|name| name.to_ascii_lowercase())
+        let mut harnesses: BTreeMap<_, _> = self.active_worker_harnesses().into_iter()
+            .map(|name| (name, None))
             .collect();
+        for (name, instance) in leased {
+            harnesses.insert(name.to_ascii_lowercase(), Some(instance));
+        }
         let mut out = Vec::with_capacity(harnesses.len());
-        for harness in harnesses {
+        for (harness, owner) in harnesses {
             let (default_model, models) = self
                 .account_pool
                 .harness_models(&harness)
@@ -6360,6 +6363,7 @@ impl FederationEngine {
             let (default_perm, allowed) = self.catalog_permissions(&harness);
             let models_loading = models.is_empty() && !self.account_pool.has_models_loaded(&harness);
             out.push(WorkerCatalogEntry {
+                resources: self.worker_resources.latest(&harness, owner.as_deref(), now),
                 address: format!("{harness}@{}", self.site_id()),
                 site: self.site_id().to_owned(),
                 harness,
@@ -6541,6 +6545,21 @@ impl FederationEngine {
     }
 
     pub async fn list_agent_workers(
+        &self,
+        requester: &Address,
+        thread: &ThreadRef,
+        site_filter: Option<&str>,
+    ) -> FedResult<Vec<WorkerCatalogEntry>> {
+        let mut catalog = self.fetch_worker_catalog(requester, thread, site_filter).await?;
+        // A sample may expire while awaiting replies from the remaining peers.
+        let now = Utc::now();
+        for worker in &mut catalog {
+            worker.resources = worker.resources.take().filter(|r| super::worker_resources::current(r, now));
+        }
+        Ok(catalog)
+    }
+
+    async fn fetch_worker_catalog(
         &self,
         requester: &Address,
         thread: &ThreadRef,

@@ -757,7 +757,9 @@ export const apiDecideThreadInvitation = async (
 export const apiWithdrawThreadInvitation = (threadId: string, invitationId: string) =>
   del<void>(`/api/v1/threads/${enc(threadId)}/invitations/${enc(invitationId)}`);
 
-export const apiListWorkerResources = () => get<WorkerResource[]>('/api/v1/studio/workers');
+export const apiListWorkerResources = (signal?: AbortSignal) => get<WorkerResource[]>('/api/v1/studio/workers', { signal });
+export const apiThreadWorkers = (threadId: string, signal?: AbortSignal) =>
+  get<Pick<WorkerResource, 'address' | 'resources'>[]>(`/api/v1/studio/threads/${enc(threadId)}/workers`, { signal });
 export const apiSpawnStudioAgent = (input: SpawnAgentInput) => {
   const { originThreadId, ...settings } = input;
   return post<Identity>('/api/v1/studio/agents', { ...settings, threadId: originThreadId });

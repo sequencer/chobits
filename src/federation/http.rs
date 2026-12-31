@@ -212,6 +212,7 @@ fn worker_routes_inner(engine: FederationEngine) -> Router<FederationEngine> {
             post(worker_logout_ack),
         )
         .route("/worker/v1/accounts/balance", post(worker_accounts_balance))
+        .route("/worker/v1/resources", post(worker_report_resources))
         .route("/worker/v1/models", post(worker_report_models))
         .route_layer(middleware::from_fn_with_state(
             engine,
@@ -446,6 +447,7 @@ fn human_routes_inner() -> Router<FederationEngine> {
             post(reconcile_studio_run),
         )
         // Workers, agents, spawn requests
+        .route("/api/v1/studio/threads/{thread_id}/workers", get(list_thread_workers))
         .route("/api/v1/studio/workers", get(list_studio_workers))
         .route("/api/v1/studio/agents", post(spawn_studio_agent))
         .route(
@@ -1053,6 +1055,14 @@ async fn worker_accounts_balance(
     Ok(Json(serde_json::to_value(
         engine.worker_report_balances(req).await?,
     )?))
+}
+
+async fn worker_report_resources(
+    State(engine): State<FederationEngine>,
+    Json(report): Json<super::worker_resources::ResourceReport>,
+) -> FedResult<StatusCode> {
+    engine.worker_resources.record(report, chrono::Utc::now())?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn worker_report_models(
@@ -2194,6 +2204,19 @@ async fn reconcile_studio_run(
 }
 
 // Workers, agents, spawn requests
+async fn list_thread_workers(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(thread_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    let (_, thread) = engine.resolve_thread_ref(&thread_id).await?;
+    if engine.get_actor_thread_role_pool(&thread, &actor).await?.is_none() {
+        return Err(FedError::Forbidden("Not a member of this thread".into()));
+    }
+    let workers = engine.list_agent_workers(&actor.address, &thread, None).await?;
+    Ok(Json(serde_json::to_value(workers)?))
+}
+
 async fn list_studio_workers(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,

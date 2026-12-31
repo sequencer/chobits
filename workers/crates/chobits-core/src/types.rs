@@ -899,6 +899,19 @@ pub struct HarnessModelSpec {
     pub default_reasoning_effort: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceReport {
+    pub harness: String,
+    pub worker_instance_id: Uuid,
+    pub cpu_usage_pct: u8,
+    pub memory_usage_pct: u8,
+    pub memory_available_bytes: u64,
+    pub disk_usage_pct: u8,
+    pub disk_available_bytes: u64,
+    pub sampled_at: chrono::DateTime<chrono::Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessModelsReportRequest {
     pub worker_id: String,

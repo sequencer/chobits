@@ -16,6 +16,7 @@ import type { Identity, SiteInfo } from '../types/models';
 import { ScopedErrorBoundary } from './AppErrorBoundary';
 import { Avatar } from './Avatar';
 import { IdentityBadge } from './IdentityBadge';
+import { WorkerUsage } from './WorkerUsage';
 import { TeamsSection } from './TeamsSection';
 const WebCliLoginModal = lazy(() =>
   import('./WebCliLoginModal').then((m) => ({ default: m.WebCliLoginModal })),
@@ -52,11 +53,11 @@ function SiteSection({ title, count, tagType = 'cool-gray', emptyText, children 
 const SiteConsoleModalBody = memo(function SiteConsoleModalBody(): JSX.Element {
   const actions = useStudioActions();
   const {
-    isSiteAdmin, sites, identities, workerAccountCount, teamCount, activeThread,
+    backendConnected, isSiteAdmin, sites, identities, workerAccountCount, teamCount, activeThread,
     centerView, executionGatePolicy, getThreadAccess,
   } = useStudioSelector(
     (s) => ({
-      isSiteAdmin: s.isSiteAdmin, sites: s.sites, identities: s.identities,
+      backendConnected: s.backendConnected, isSiteAdmin: s.isSiteAdmin, sites: s.sites, identities: s.identities,
       workerAccountCount: s.workerAccounts.length, teamCount: s.teams.length,
       activeThread: s.threads.find((th) => th.id === s.activeThreadId) ?? null,
       centerView: s.centerView, executionGatePolicy: s.executionGatePolicy,
@@ -89,6 +90,7 @@ const SiteConsoleModalBody = memo(function SiteConsoleModalBody(): JSX.Element {
 
   const canTalkInThread = activeThread?.status === 'open' && getThreadAccess(activeThread).canTalk;
   const isViewingThread = centerView === 'thread' && activeThread !== null;
+  const usageThread = isViewingThread ? activeThread.id : undefined;
 
   const openAndFocusComposer = (mentionAddress?: string): void => {
     if (!activeThread || !canTalkInThread) return;
@@ -162,6 +164,9 @@ const SiteConsoleModalBody = memo(function SiteConsoleModalBody(): JSX.Element {
               <Search id="cb-site-global-search" size="md" labelText={t('searchAriaLabel')} placeholder={t('searchPlaceholder')} value={query} onChange={(e) => setQuery(e.target.value)} onClear={() => setQuery('')} />
             </div>
           </div>
+          {backendConnected && (activeTab === 0 || activeTab === 2) && (
+            <WorkerUsage key={usageThread} thread={usageThread} query={query} />
+          )}
           {(activeTab === 0 || activeTab === 2) && <WorkerAccountsSection query={query} onOpenLogin={setLoginModalReq} />}
           {(activeTab === 0 || activeTab === 3) && <TeamsSection query={query} />}
           {(activeTab === 0 || activeTab === 1) && (

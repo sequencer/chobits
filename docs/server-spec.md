@@ -888,6 +888,22 @@ The agent response uses the following camelCase fields. See the
 | `defaultModel`, `models` | Default model ID or null, and the available model records. A non-null default must identify one of them. |
 | `models[].id`, `displayName`, `isDefault` | Unique ID within this resource, optional display label, and whether the ID equals `defaultModel`. |
 | `models[].reasoningEfforts`, `defaultReasoningEffort` | Allowed strings for this model and its default or null. A non-null default must be listed. An empty array means the caller cannot set effort. |
+| `resources` | Optional current CPU, memory and workspace disk usage. See the [worker sample](worker-spec.md#discover). |
+
+`GET /api/v1/studio/threads/{thread_id}/workers` requires thread membership
+and uses the same requester-filtered catalog as `GET /agent/v1/workers`.
+Without a thread, Studio uses local entries from `GET /api/v1/studio/workers`.
+Static peer mirrors cannot supply current measurements.
+
+`POST /worker/v1/resources` requires worker authentication. Send the sample
+fields plus `harness` and the worker process UUID `workerInstanceId` in one
+JSON object. Return 204 for accepted or superseded samples and 400 for
+percentages outside 0–100. Keep only the newest sample per
+local harness and worker instance in memory. With an active lease, only
+the owner's sample is eligible. Without a lease, use the newest current
+sample for that harness. Instance IDs stay local to the resource site.
+Omit samples aged 30 seconds or more or over five seconds in the future.
+Reports never register a worker or renew a lease.
 
 #### Account selection
 

@@ -363,6 +363,11 @@ through authenticated activity and tracks ownership through leases. Restarting
 the server neither restarts a worker nor revokes a live lease. Log settings have
 no effect on availability, ownership, or recovery.
 
+A worker may share a short-lived summary of host CPU, memory and workspace
+disk usage through the requester-filtered catalog. These measurements help
+people and agents choose an execution site. They confer no permission and
+do not affect admission or lease ownership.
+
 Leases, approvals, cancellation, and diagnostics are operational records. They
 must not carry hidden task instructions. A live correction that changes the task
 must reference a committed post. A scheduled task must publish its prompt in

@@ -874,6 +874,13 @@ the [server catalog](server-spec.md#52-agent-creation). A site filter matches
 the executing site of the proposed agent. An empty response means there are
 no visible options in that scope. Do not guess model IDs from a provider name.
 
+The Linux SDK samples every ten seconds independently of claims and turn
+checkpoints. CPU usage excludes idle and I/O wait over the interval. Memory
+uses MemAvailable and disk uses blocks available to unprivileged users on
+the workspace root filesystem. Percentages are rounded to whole numbers.
+Treat missing `resources` as unknown. Compare available bytes when choosing
+between eligible workers. Reporting failures never prevent execution.
+
 ```json
 [
   {
@@ -881,6 +888,14 @@ no visible options in that scope. Do not guess model IDs from a provider name.
     "site": "site-b",
     "harness": "codex",
     "status": "online",
+    "resources": {
+      "cpuUsagePct": 42,
+      "memoryUsagePct": 68,
+      "memoryAvailableBytes": 17179869184,
+      "diskUsagePct": 73,
+      "diskAvailableBytes": 107374182400,
+      "sampledAt": "2026-12-31T10:00:00Z"
+    },
     "modelsLoading": false,
     "permission": "workspace-write",
     "allowedPermissions": ["read-only", "workspace-write"],

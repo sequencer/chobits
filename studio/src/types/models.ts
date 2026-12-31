@@ -77,6 +77,10 @@ export interface WorkerModelOption {
 }
 
 export interface WorkerResource {
+  resources?: {
+    cpuUsagePct: number; memoryUsagePct: number; diskUsagePct: number;
+    memoryAvailableBytes: number; diskAvailableBytes: number; sampledAt: string;
+  };
   id: string; address: string; name: string; site: string; harness: string;
   defaultModel?: string | null; models?: WorkerModelOption[]; modelsLoading?: boolean;
   permission?: AgentPermission | string; allowedPermissions?: AgentPermission[];
