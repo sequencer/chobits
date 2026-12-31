@@ -1,6 +1,6 @@
 import { memo, useCallback, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Button, InlineLoading, Modal, Tag, Theme } from '@carbon/react';
+import { Button, InlineLoading, Tag, Theme } from '@carbon/react';
 import { Code, Download, Image as ImageIcon, Renew, Video, VolumeUp } from '@carbon/icons-react';
 import { apiDownloadBlob } from '../../api/httpClient';
 import { useStudioActions, useStudioSelector } from '../../api/studioContext';
@@ -11,12 +11,13 @@ import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { getBlobDownloadUrl } from '../../lib/blobUri';
 import { resolveSafeMediaInfo } from '../../lib/mediaPreview';
+import { normalizeBaseMimeType } from '../../lib/mediaTypes';
+import { AttachmentFileModal } from './AttachmentFileModal';
 import { attachmentGalleryItem, AttachmentImage, ImagePlaceholder, useAttachmentMedia, type AttachmentMediaEntry } from './AttachmentMedia';
 import { MediaGallery } from '../../components/MediaGallery';
 import type { Attachment } from '../../types/models';
 import { downloadBlobFile } from '../editor/editorUtils';
 import '../../styles/carbon-inline-loading.scss';
-import '../../styles/carbon-modal.scss';
 
 export interface PostAttachmentsError {
   title: string;
@@ -194,6 +195,15 @@ const MediaAttachmentItem = memo(function MediaAttachmentItem({
   );
 });
 
+function isSnapshotAttachment(att: Attachment) {
+  return Boolean(att.format || att.fileCount !== undefined || att.baseCommit);
+}
+
+function isHtmlDocument(att: Attachment) {
+  if (isSnapshotAttachment(att)) return false;
+  return normalizeBaseMimeType(att.mediaType) === 'text/html' || /\.html?$/i.test(att.name || att.path);
+}
+
 function renderAttachmentIcon(kind: Attachment['kind']) {
   if (kind === 'image') return <ImageIcon size={14} aria-hidden="true" />;
   if (kind === 'audio') return <VolumeUp size={14} aria-hidden="true" />;
@@ -209,14 +219,15 @@ export const PostAttachments = memo(function PostAttachments({
   const actions = useStudioActions();
   const backendConnected = useStudioSelector((s) => s.backendConnected);
   const theme = useStudioSelector((s) => s.theme);
-  const { locale, tc } = useI18n();
+  const { locale } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
   const [selection, setSelection] = useState<{ threadId: string; index: number; sha?: string | null } | null>(null);
 
   const triggerDownload = useCallback(
-    (att: Attachment) => {
+    (att: Attachment, loadedBlob?: Blob) => {
       const sha256 = att.sha256;
       const name = att.name || att.path || 'attachment.bin';
+      if (loadedBlob) return downloadBlobFile(name, loadedBlob);
       if (!sha256) return;
       if (!backendConnected) {
         const url = getBlobDownloadUrl(sha256);
@@ -271,6 +282,7 @@ export const PostAttachments = memo(function PostAttachments({
   const active = selected && selected.sha256 === selection?.sha ? selected : null;
   const position = mediaEntries.findIndex(({ index }) => index === selection?.index);
   const preview = mediaEntries[position];
+  const htmlSha = backendConnected && active && isHtmlDocument(active) ? active.sha256 : undefined;
   const lightboxNode = active ? (
     <Theme theme={theme === 'dark' ? 'g100' : 'g10'}>
       {preview ? (
@@ -295,23 +307,15 @@ export const PostAttachments = memo(function PostAttachments({
           )}
         </MediaGallery>
       ) : (
-        <Modal
-          open
-          size="sm"
-          className="cb-image-lightbox-modal"
-          modalHeading={active.name || active.path}
-          modalLabel={active.size}
-          closeButtonLabel={tc('close')}
-          onRequestClose={() => setSelection(null)}
-          primaryButtonText={t('attachmentDownloadLabel')}
-          secondaryButtonText={tc('cancel')}
-          onRequestSubmit={() => {
-            triggerDownload(active);
-            setSelection(null);
-          }}
-        >
-          <p>{t('confirmAttachmentDownload')}</p>
-        </Modal>
+        <AttachmentFileModal
+          key={htmlSha}
+          name={active.name || active.path}
+          size={active.size}
+          threadId={threadId}
+          htmlSha={htmlSha}
+          onClose={() => setSelection(null)}
+          onDownload={(blob) => triggerDownload(active, blob)}
+        />
       )}
     </Theme>
   ) : null;
@@ -349,7 +353,7 @@ export const PostAttachments = memo(function PostAttachments({
       <div className="cb-att-list">
         {attachments.map((att, idx) => {
           const blobUrl = getBlobDownloadUrl(att.sha256);
-          const isSnapshot = Boolean(att.format || att.fileCount !== undefined || att.baseCommit);
+          const isSnapshot = isSnapshotAttachment(att);
           const key = `att-${att.sha256 ?? att.uri ?? att.name}-${idx}`;
           const label = (
             <>

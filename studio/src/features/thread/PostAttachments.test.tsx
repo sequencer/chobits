@@ -74,6 +74,61 @@ async function renderConnected(attachments: Attachment[]) {
   });
 }
 
+describe('PostAttachments HTML preview', () => {
+  const sha256 = 'a'.repeat(64);
+  const file: Attachment = {
+    name: 'demo.HTML', path: 'demo.HTML', kind: 'text', size: '1 KB', isText: true, sha256, uri: '',
+  };
+
+  it('loads only on click and removes the sandboxed document on close', async () => {
+    const html = '<h1>Hello</h1><script>document.title = "Ready"</script>';
+    const download = vi.spyOn(httpClient, 'apiDownloadBlob').mockResolvedValue(new Blob([html]));
+    await renderConnected([file]);
+    expect(download).not.toHaveBeenCalled();
+    await act(async () => container.querySelector<HTMLElement>('.gl-att-chip')!.click());
+    expect(download).toHaveBeenCalledWith(sha256, 'th-42');
+    const frame = document.querySelector('iframe')!;
+    expect(frame.title).toBe(file.name);
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts');
+    expect(frame.srcdoc).toContain("default-src 'none'");
+    expect(frame.srcdoc.endsWith(html)).toBe(true);
+    await act(async () => document.querySelector<HTMLElement>('.cds--modal-close')!.click());
+    expect(frame.isConnected).toBe(false);
+  });
+
+  it('downloads the original .htm blob without fetching it twice', async () => {
+    const blob = new Blob(['<p>Original</p>']);
+    const download = vi.spyOn(httpClient, 'apiDownloadBlob').mockResolvedValue(blob);
+    const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:original');
+    await renderConnected([{ ...file, name: 'report.htm' }]);
+    await act(async () => container.querySelector<HTMLElement>('.gl-att-chip')!.click());
+    const save = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    await act(async () => document.querySelector<HTMLElement>('.cds--modal-footer .cds--btn--primary')!.click());
+    expect(download).toHaveBeenCalledTimes(1);
+    expect(createUrl.mock.calls[0]?.[0]).toBe(blob);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('iframe')).toBeNull();
+  });
+
+  it('keeps snapshots in the download confirmation flow even with an HTML name', async () => {
+    const download = vi.spyOn(httpClient, 'apiDownloadBlob').mockResolvedValue(new Blob());
+    await renderConnected([{ ...file, fileCount: 0 }]);
+    await act(async () => container.querySelector<HTMLElement>('.gl-att-chip')!.click());
+    expect(download).not.toHaveBeenCalled();
+    expect(document.querySelector('iframe')).toBeNull();
+    expect(document.querySelector('.cds--modal-footer .cds--btn--primary')).toBeTruthy();
+  });
+
+  it('recognizes HTML by MIME type and keeps download available after a load error', async () => {
+    vi.spyOn(httpClient, 'apiDownloadBlob').mockRejectedValue(new Error('offline'));
+    await renderConnected([{ ...file, name: 'demo', mediaType: 'text/html; charset=utf-8' }]);
+    await act(async () => container.querySelector<HTMLElement>('.gl-att-chip')!.click());
+    expect(document.querySelector('.cb-image-lightbox-modal [role="alert"]')).toBeTruthy();
+    expect(document.querySelector('iframe')).toBeNull();
+    expect(document.querySelector('.cds--modal-footer .cds--btn--primary')).toBeTruthy();
+  });
+});
+
 describe('PostAttachments inline image, audio, and video rendering', () => {
   it('fetches authorized blobs via apiDownloadBlob and renders image, audio, and video elements inline', async () => {
     const shaImg = '1'.repeat(64);

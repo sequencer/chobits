@@ -1,7 +1,6 @@
 @use '@carbon/react/scss/spacing' as *;
 @use '@carbon/react/scss/type';
 
-.cb-image-lightbox-modal.cb-image-lightbox-modal { z-index: 9400; }
 .cb-gallery {
   .cds--modal-header { padding-inline: $spacing-05 $spacing-10; }
   .cb-gallery-title {
