@@ -273,6 +273,7 @@ export const ComposerAttachments = memo(function ComposerAttachments({
     ...imageEntries.map((entry) => attachmentGalleryItem(entry, threadId, backendConnected)),
     ...markdownEmbeds.map((embed): AttachmentGalleryItem => ({
       source: 'markdown',
+      kind: 'image',
       embed,
       key: embed.src,
       name: embed.label,

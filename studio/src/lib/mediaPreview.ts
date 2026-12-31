@@ -285,12 +285,21 @@ export function useMediaObjectUrl({
   const [isVisible, setIsVisible] = useState(!supportsObserver);
   const [manualLoadKey, setManualLoadKey] = useState<string | null>(null);
   const [retryCount, setRetryCount] = useState(0);
+  const requestKey = cacheKey ? `${cacheKey}::${retryCount}` : null;
   const [state, setState] = useState<{
     requestKey: string | null;
     status: MediaObjectUrlStatus;
     url: string | null;
     error: string | null;
-  }>({ requestKey: null, status: 'idle', url: null, error: null });
+  }>(() => {
+    // An inline preview or thumbnail already holds this URL. Paint it on the
+    // first gallery frame while the effect acquires the new viewer's reference.
+    const cached = !lazy && enabled && !useSwStreaming && cacheKey ? mediaUrlCache.get(cacheKey) : null;
+    if (cached?.url && cached.refCount > 0) {
+      return { requestKey, status: 'ready', url: cached.url, error: null };
+    }
+    return { requestKey: null, status: 'idle', url: null, error: null };
+  });
 
   const loaderRef = useRef(loader);
   const formatErrorRef = useRef(formatError);
@@ -341,7 +350,6 @@ export function useMediaObjectUrl({
   const shouldAcquire = Boolean(
     !useSwStreaming && enabled && cacheKey && mimeType && (userRequested || isVisible),
   );
-  const requestKey = cacheKey ? `${cacheKey}::${retryCount}` : null;
 
   useEffect(() => {
     if (!shouldAcquire || !cacheKey || !mimeType || !requestKey) return undefined;

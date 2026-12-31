@@ -226,9 +226,20 @@ describe('PostAttachments inline image, audio, and video rendering', () => {
     expect(document.querySelector('.cb-gallery-stage button')).toBeNull();
     expect(document.querySelectorAll('.cb-gallery-strip button')).toHaveLength(4);
     expect(document.querySelector('.cb-gallery-strip [aria-current]')?.getAttribute('aria-label')).toBe('one.png');
+    const zoomControls = toolbar.querySelector('.cb-gallery-zoom');
     await click('.cb-gallery-zoom button:last-child');
     expect(document.querySelector<HTMLImageElement>('.cb-image-lightbox-img')?.style.transform).toContain('scale(2)');
+    // Cached images should never replace the viewer with a loading placeholder.
+    const added: Node[] = [];
+    const observer = new MutationObserver((records) => {
+      for (const record of records) added.push(...record.addedNodes);
+    });
+    observer.observe(document.querySelector('.cb-gallery-stage')!, { childList: true, subtree: true });
     await click('.cb-gallery-strip button:nth-child(3)');
+    observer.disconnect();
+    expect(added.some((node) => node instanceof Element &&
+      (node.matches('.cb-media-placeholder') || node.querySelector('.cb-media-placeholder')))).toBe(false);
+    expect(toolbar.querySelector('.cb-gallery-zoom')).toBe(zoomControls);
     expect(document.querySelector('.cb-gallery-strip [aria-current]')?.getAttribute('aria-label')).toBe('two.png');
     expect(document.querySelector<HTMLImageElement>('.cb-image-lightbox-img')?.style.transform).toContain('scale(1)');
     await click('.cb-gallery-strip button:first-child');
@@ -309,7 +320,7 @@ describe('PostAttachments inline image, audio, and video rendering', () => {
 
     await act(async () => { gallery.querySelector<HTMLButtonElement>('.cb-media-navigation button:last-child')!.click(); });
     expect(gallery.querySelector('.cb-media-placeholder button')).toBeTruthy();
-    expect(gallery.querySelector('.cb-gallery-zoom')).toBeNull();
+    expect(gallery.querySelectorAll('.cb-gallery-zoom button:disabled')).toHaveLength(3);
     expect(download).toHaveBeenCalledTimes(1);
     expect(download).toHaveBeenCalledWith('1'.repeat(64), 'th-42');
   });

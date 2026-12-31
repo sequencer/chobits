@@ -54,6 +54,7 @@
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
     }
+    .cb-gallery-position { display: inline-block; text-align: end; }
     > div + div::before {
       content: '';
       height: $spacing-06;

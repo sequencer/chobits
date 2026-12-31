@@ -24,7 +24,7 @@ interface SourceProps {
   backendConnected: boolean;
 }
 
-export function useAttachmentMedia({ entry, threadId, backendConnected }: SourceProps) {
+export function useAttachmentMedia({ entry, threadId, backendConnected, lazy = true }: SourceProps & { lazy?: boolean }) {
   const { locale } = useI18n();
   const { att, media, blobUrl } = entry;
   const sha = att.sha256?.trim().toLowerCase() ?? null;
@@ -57,6 +57,7 @@ export function useAttachmentMedia({ entry, threadId, backendConnected }: Source
 
   return useMediaObjectUrl({
     cacheKey,
+    lazy,
     mimeType: media.mimeType,
     enabled: hasAuthorizedSource,
     fallbackUrl,
@@ -81,6 +82,7 @@ export function attachmentGalleryItem(
   const Icon = media.kind === 'audio' ? VolumeUp : Video;
   return {
     source: 'attachment',
+    kind: media.kind,
     entry,
     key,
     name: att.name || att.path,
@@ -99,7 +101,7 @@ function AttachmentThumbnail(source: SourceProps) {
 }
 
 export function AttachmentImage({ zoom, ...source }: SourceProps & { zoom: ImageZoom }) {
-  const state = useAttachmentMedia(source);
+  const state = useAttachmentMedia({ ...source, lazy: false });
   const { status, url, onMediaError } = state;
   const { att } = source.entry;
   if (status === 'ready' && url) {

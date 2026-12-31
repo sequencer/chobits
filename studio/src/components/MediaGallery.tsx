@@ -9,6 +9,7 @@ import './MediaGallery.scss';
 
 export interface GalleryItem {
   key: string;
+  kind: 'image' | 'audio' | 'video';
   name: string;
   size?: string;
   thumbnail: ReactNode;
@@ -28,6 +29,7 @@ export function MediaGallery({ items, index, onSelect, onClose, onDownload, chil
   const { tc } = useI18n();
   const t = useSliceT(GALLERY_MESSAGES);
   const current = items[index];
+  const isImage = current?.kind === 'image';
   const multiple = items.length > 1;
   const zoom = useImageZoom();
   const stage = useRef<HTMLDivElement>(null);
@@ -105,20 +107,23 @@ export function MediaGallery({ items, index, onSelect, onClose, onDownload, chil
             ))}
           </div>
         )}
-        {(multiple || zoom.active || onDownload) && (
+        {(multiple || isImage || onDownload) && (
           <div className="cb-gallery-toolbar" role="group" aria-label={t('galleryControls')}>
             {multiple && (
               <div className="cb-media-navigation">
                 <IconButton kind="ghost" size="md" label={t('previousMedia')} onClick={() => move(-1)}>
                   <ChevronLeft size={20} />
                 </IconButton>
-                <span aria-live="polite">{index + 1} / {items.length}</span>
+                <span aria-live="polite">
+                  <span className="cb-gallery-position" style={{ inlineSize: `${String(items.length).length}ch` }}>{index + 1}</span>
+                  {' / '}{items.length}
+                </span>
                 <IconButton kind="ghost" size="md" label={t('nextMedia')} onClick={() => move(1)}>
                   <ChevronRight size={20} />
                 </IconButton>
               </div>
             )}
-            {zoom.active && <ZoomControls zoom={zoom} />}
+            {isImage && <ZoomControls zoom={zoom} />}
             {onDownload && (
               <div>
                 <IconButton className="cb-gallery-download" kind="ghost" size="md" label={t('download')} onClick={onDownload}>
@@ -172,7 +177,7 @@ function ZoomControls({ zoom }: { zoom: ImageZoom }) {
       <IconButton kind="ghost" size="md" label={t('galleryReset')} disabled={zoom.scale === 1} onClick={zoom.reset}>
         <ZoomReset size={20} />
       </IconButton>
-      <IconButton kind="ghost" size="md" label={t('galleryZoomIn')} disabled={zoom.scale === maxScale} onClick={zoom.zoomIn}>
+      <IconButton kind="ghost" size="md" label={t('galleryZoomIn')} disabled={!zoom.active || zoom.scale === maxScale} onClick={zoom.zoomIn}>
         <ZoomIn size={20} />
       </IconButton>
     </div>
