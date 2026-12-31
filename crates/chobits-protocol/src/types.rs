@@ -1265,11 +1265,28 @@ pub struct WorkerResources {
     pub sampled_at: DateTime<Utc>,
 }
 
+impl WorkerResources {
+    pub fn valid_percentages(&self) -> bool {
+        self.cpu_usage_pct <= 100 && self.memory_usage_pct <= 100 && self.disk_usage_pct <= 100
+    }
+}
+
+// Consume the entire optional field before decoding it. Bad telemetry must
+// never discard a peer's catalog. Direct worker reports still decode strictly.
+fn catalog_resources<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<WorkerResources>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value)
+        .ok()
+        .filter(WorkerResources::valid_percentages))
+}
+
 /// Worker catalog entry returned by `GET /agent/v1/workers` (`server-spec.md` §5.2, `worker-spec.md` §4.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerCatalogEntry {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "catalog_resources", skip_serializing_if = "Option::is_none")]
     pub resources: Option<WorkerResources>,
     pub address: String,
     pub site: String,
@@ -1627,6 +1644,30 @@ pub type FedResult<T> = Result<T, FedError>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_tolerates_only_invalid_telemetry() {
+        let worker = serde_json::json!({
+            "address": "codex@peer", "site": "peer", "harness": "codex", "status": "online",
+            "modelsLoading": false, "permission": "read-only", "allowedPermissions": ["read-only"],
+            "models": [], "resources": {
+                "cpuUsagePct": 42, "memoryUsagePct": 50, "diskUsagePct": 82,
+                "memoryAvailableBytes": 1024, "diskAvailableBytes": 2048, "sampledAt": Utc::now()
+            }
+        });
+        let mut rows = vec![worker.clone(), worker.clone(), worker];
+        rows[1]["resources"].as_object_mut().unwrap().remove("sampledAt");
+        rows[2]["resources"]["cpuUsagePct"] = Value::from(150);
+        let decode = |rows: &[Value]| {
+            serde_json::from_value::<Vec<WorkerCatalogEntry>>(Value::Array(rows.to_vec()))
+        };
+        let catalog = decode(&rows).unwrap();
+        assert_eq!(catalog.len(), 3);
+        assert_eq!(catalog[0].resources.as_ref().unwrap().cpu_usage_pct, 42);
+        assert!(catalog[1].resources.is_none() && catalog[2].resources.is_none());
+        rows[1]["address"] = Value::Null;
+        assert!(decode(&rows).is_err());
+    }
 
     #[test]
     fn v3_address_grammar_and_case_rules() {

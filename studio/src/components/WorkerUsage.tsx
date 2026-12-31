@@ -10,6 +10,7 @@ import './WorkerUsage.scss';
 const SAMPLE_TTL_MS = 30_000;
 const CLOCK_SKEW_MS = 5_000;
 const POLL_MS = 10_000;
+const REQUEST_TIMEOUT_MS = 20_000;
 
 type Entry = Pick<WorkerResource, 'address' | 'resources'>;
 
@@ -40,12 +41,13 @@ function useWorkerUsage(thread?: string) {
   const [now, setNow] = useState(Date.now);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    let pending = false;
+    let active: AbortController | undefined;
     async function refresh() {
-      if (pending || document.hidden) return;
-      pending = true;
+      if (active || document.hidden) return;
+      const controller = new AbortController();
+      const { signal } = controller;
+      active = controller;
+      const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
       try {
         const rows = thread
           ? await apiThreadWorkers(thread, signal)
@@ -55,11 +57,12 @@ function useWorkerUsage(thread?: string) {
         setEntries(rows);
         setFailed(false);
       } catch {
-        if (signal.aborted) return;
+        if (active !== controller) return;
         setEntries([]);
         setFailed(true);
       } finally {
-        pending = false;
+        window.clearTimeout(timeout);
+        active = undefined;
       }
     }
     const requestRefresh = () => { void refresh(); };
@@ -67,7 +70,8 @@ function useWorkerUsage(thread?: string) {
     const poll = window.setInterval(requestRefresh, POLL_MS);
     document.addEventListener('visibilitychange', requestRefresh);
     return () => {
-      controller.abort();
+      active?.abort();
+      active = undefined;
       window.clearInterval(poll);
       document.removeEventListener('visibilitychange', requestRefresh);
     };

@@ -25,12 +25,12 @@ it('shows available capacity and hides expired worker samples', () => {
   expect(render(30000)).not.toContain('42%');
 });
 
-it('clears rows after lost access and cancels polling on unmount', async () => {
+it('clears rows after lost access', async () => {
   vi.useFakeTimers();
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const host = document.createElement('div');
   const root = createRoot(host);
-  const request = vi.mocked(apiThreadWorkers);
+  const request = vi.mocked(apiThreadWorkers).mockReset();
   request.mockResolvedValueOnce([{ address: 'codex@peer' }]).mockRejectedValueOnce(new Error('403'));
   try {
     await act(async () => root.render(<I18nProvider><WorkerUsage thread="topic" query="" /></I18nProvider>));
@@ -43,5 +43,35 @@ it('clears rows after lost access and cancels polling on unmount', async () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
   }
-  expect(request.mock.calls[0]?.[1]?.aborted).toBe(true);
+});
+
+it('aborts a stalled poll, recovers on the next interval and cancels on unmount', async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  const request = vi.mocked(apiThreadWorkers).mockReset();
+  const stall: typeof apiThreadWorkers = (_, signal) => new Promise((_, reject) => {
+    signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+  });
+  request.mockImplementationOnce(stall)
+    .mockResolvedValueOnce([{ address: 'codex@peer' }])
+    .mockImplementationOnce(stall);
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  try {
+    await act(async () => root.render(<I18nProvider><WorkerUsage thread="topic" query="" /></I18nProvider>));
+    await advance(10_000);
+    expect(request).toHaveBeenCalledTimes(1);
+    await advance(10_000);
+    expect(request.mock.calls[0]?.[1]?.aborted).toBe(true);
+    await advance(10_000);
+    expect(host.textContent).toContain('codex@peer');
+    await advance(10_000);
+    expect(request.mock.calls[2]?.[1]?.aborted).toBe(false);
+  } finally {
+    await act(async () => root.unmount());
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+  expect(request.mock.calls[2]?.[1]?.aborted).toBe(true);
 });

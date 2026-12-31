@@ -893,7 +893,9 @@ The agent response uses the following camelCase fields. See the
 `GET /api/v1/studio/threads/{thread_id}/workers` requires thread membership
 and uses the same requester-filtered catalog as `GET /agent/v1/workers`.
 Without a thread, Studio uses local entries from `GET /api/v1/studio/workers`.
-Static peer mirrors cannot supply current measurements.
+Static peer mirrors cannot supply current measurements. When decoding a peer
+catalog, discard malformed or out-of-range resource samples independently.
+Keep the worker entry and continue validating its required fields.
 
 `POST /worker/v1/resources` requires worker authentication. Send the sample
 fields plus `harness` and the worker process UUID `workerInstanceId` in one
