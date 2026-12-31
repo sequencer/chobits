@@ -252,11 +252,11 @@ EOF
             t = threading.Thread(target=run_turn, args=(tid, turn_id, prompt_text, params), daemon=True)
             t.start()
         elif method == "turn/steer":
-            turn_id = params.get("turnId")
+            turn_id = params.get("expectedTurnId") or params.get("turnId")
             parts = [p.get("text", "") for p in params.get("input", []) if p.get("type") == "text"]
             with lock:
                 steers.setdefault(turn_id, []).append("\n".join(parts))
-            send({"id": req_id, "result": {"ok": True}})
+            send({"id": req_id, "result": {"turnId": turn_id, "ok": True}})
         elif method == "turn/interrupt":
             with lock:
                 for k in list(steers.keys()):
