@@ -8,7 +8,7 @@ import {
 } from '@carbon/react';
 import { FastHeaderGlobalAction as HeaderGlobalAction, FastTag as Tag } from '../../components/FastCarbon';
 import {
-  Book, ChevronDown, EventSchedule, Logout, Notification, Settings, SidePanelClose, SidePanelOpen, WifiOff,
+  Book, Home, ChevronDown, EventSchedule, Logout, Notification, Settings, SidePanelClose, SidePanelOpen, WifiOff,
 } from '@carbon/icons-react';
 import { useOptionalSession } from '../../api/sessionStore';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
@@ -21,6 +21,7 @@ import { navigateToSignOut } from '../auth/oauth';
 import { GlobalNotifications } from './GlobalNotifications';
 
 export interface TopbarProps {
+  threadTitle?: string;
   mobileNavAvailable?: boolean;
   mobileNavOpen?: boolean;
   onToggleMobileNav?: () => void;
@@ -42,6 +43,7 @@ function isInteractiveTopbarTarget(target: EventTarget | null): boolean {
 }
 
 export const Topbar = memo(function Topbar({
+  threadTitle,
   mobileNavAvailable = false,
   mobileNavOpen = false,
   onToggleMobileNav,
@@ -51,6 +53,7 @@ export const Topbar = memo(function Topbar({
   onScrollToTop,
   onSignOut,
 }: TopbarProps) {
+  const isThreadView = threadTitle !== undefined;
   const t = useSliceT(SHELL_MESSAGES);
   const tStore = useSliceT(STORE_MESSAGES);
   const actions = useStudioActions();
@@ -242,11 +245,16 @@ export const Topbar = memo(function Topbar({
         onDoubleClick={handleHeaderDoubleClick}
         onPointerUp={handleHeaderPointerUp}
       >
-        <Header aria-label={banner || 'Chobits Studio'}>
+        <Header className={isThreadView ? 'cb-thread-shell' : undefined} aria-label={banner || 'Chobits Studio'}>
           {mobileNavAvailable && onToggleMobileNav && (
             <HeaderMenuButton aria-label={mobileNavOpen ? t('topbarMobileMenuCloseAria') : t('topbarMobileMenuAria')} isActive={mobileNavOpen} onClick={onToggleMobileNav} isCollapsible />
           )}
 
+          {isThreadView && (
+            <a className="cb-thread-home" href="#" aria-label={t('topbarBrandTooltip')} onClick={navClick(() => actions.openDashboard())}>
+              <Home size={16} />
+            </a>
+          )}
           <HeaderName
             className={banner ? 'cb-header-brand cb-header-brand--custom' : 'cb-header-brand'}
             href="#"
@@ -257,21 +265,25 @@ export const Topbar = memo(function Topbar({
             {banner || 'Studio'}
           </HeaderName>
 
-          <HeaderNavigation aria-label={t('topbarNavAria')}>
-            <HeaderMenuItem href="#" isActive={centerView === 'dashboard'} onClick={navClick(() => actions.openDashboard())}>
-              <span>{t('topbarDashboard')}</span>
-            </HeaderMenuItem>
+          {isThreadView ? (
+            <h1 className="cb-header-thread" title={threadTitle}>{threadTitle}</h1>
+          ) : (
+            <HeaderNavigation aria-label={t('topbarNavAria')}>
+              <HeaderMenuItem href="#" isActive={centerView === 'dashboard'} onClick={navClick(() => actions.openDashboard())}>
+                <span>{t('topbarDashboard')}</span>
+              </HeaderMenuItem>
 
-            <HeaderMenuItem href="#" isActive={centerView === 'wiki'} title={t('topbarWikiTitle')} onClick={navClick(() => actions.openGlobalWiki())}>
-              <span className="cb-header-inline-icon"><Book size={16} aria-hidden="true" /><span>{t('topbarWiki')}</span></span>
-              {totalWikiPages > 0 && <Tag size="sm" type="gray" className="cb-header-badge">{totalWikiPages}</Tag>}
-            </HeaderMenuItem>
+              <HeaderMenuItem href="#" isActive={centerView === 'wiki'} title={t('topbarWikiTitle')} onClick={navClick(() => actions.openGlobalWiki())}>
+                <span className="cb-header-inline-icon"><Book size={16} aria-hidden="true" /><span>{t('topbarWiki')}</span></span>
+                {totalWikiPages > 0 && <Tag size="sm" type="gray" className="cb-header-badge">{totalWikiPages}</Tag>}
+              </HeaderMenuItem>
 
-            <HeaderMenuItem href="#" isActive={centerView === 'cronjobs'} title={t('topbarCronjobsTitle')} onClick={navClick(() => actions.openCronjobsPage())}>
-              <span className="cb-header-inline-icon"><EventSchedule size={16} aria-hidden="true" /><span>{t('topbarCronjobs')}</span></span>
-              {enabledCronjobsCount > 0 && <Tag size="sm" type="gray" className="cb-header-badge">{enabledCronjobsCount}</Tag>}
-            </HeaderMenuItem>
-          </HeaderNavigation>
+              <HeaderMenuItem href="#" isActive={centerView === 'cronjobs'} title={t('topbarCronjobsTitle')} onClick={navClick(() => actions.openCronjobsPage())}>
+                <span className="cb-header-inline-icon"><EventSchedule size={16} aria-hidden="true" /><span>{t('topbarCronjobs')}</span></span>
+                {enabledCronjobsCount > 0 && <Tag size="sm" type="gray" className="cb-header-badge">{enabledCronjobsCount}</Tag>}
+              </HeaderMenuItem>
+            </HeaderNavigation>
+          )}
 
           <HeaderGlobalBar>
             {degradedLabel && (

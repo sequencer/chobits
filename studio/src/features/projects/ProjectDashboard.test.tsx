@@ -10,7 +10,7 @@ import { I18nProvider } from '../../i18n';
 import { UNCATEGORIZED_PROJECT_ID } from '../../types/models';
 import { LeftSidebar } from '../sidebar/LeftSidebar';
 import { Composer } from '../thread/Composer';
-import { ThreadHeader } from '../thread/ThreadHeader';
+import { ThreadInfoCard } from '../right-panel/ThreadInfoCard';
 import { ProjectDashboard } from './ProjectDashboard';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -24,7 +24,7 @@ function Workspace() {
       <output>{target?.seq}</output>
       <LeftSidebar />
       <LeftSidebar collapsed />
-      {thread ? <><ThreadHeader thread={thread} /><Composer thread={thread} /></> : <ProjectDashboard />}
+      {thread ? <><ThreadInfoCard key={thread.id} thread={thread} /><Composer thread={thread} /></> : <ProjectDashboard />}
     </>
   );
 }
@@ -87,7 +87,7 @@ it('shows even pinned closed threads only under Closed and restores them on reop
     expect(sidebar()).not.toContain(third.title);
     expect(sidebar()).toContain(second.title);
     await click('.cb-left-rail-scroll button:last-child');
-    expect(container.querySelector('h1')?.textContent).toBe(second.title);
+    expect(container.querySelector('header > h2')?.textContent).toBe(second.title);
     await click(`[data-project-folder-id="${first.projectId}"] .cb-folder-title-btn`);
     expect(titles()).toEqual([]);
     expect(container.querySelector('[aria-label="最近进展"]')?.textContent).toContain(second.title);

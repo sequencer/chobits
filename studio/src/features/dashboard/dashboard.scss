@@ -74,7 +74,7 @@
 }
 
 .cb-project-card-desc { @include type.type-style('body-compact-01'); color: var(--cds-text-secondary); margin: 0; @include clamp(3); }
-.cb-thread-meta-row, .cb-wiki-article-meta { @include row($spacing-03); @include type.type-style('label-01'); color: var(--cds-text-secondary); }
+.cb-wiki-article-meta { @include row($spacing-03); @include type.type-style('label-01'); color: var(--cds-text-secondary); }
 .cb-wiki-article-title { @include type.type-style('heading-05'); color: var(--cds-text-primary); margin: 0; }
 .cb-wiki-pager-label { @include irow($spacing-02); @include type.type-style('label-01'); color: var(--cds-text-secondary); }
 

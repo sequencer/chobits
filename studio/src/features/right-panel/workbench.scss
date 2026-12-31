@@ -40,6 +40,35 @@
   }
 }
 .cb-wb-card { @include col($spacing-03); padding: $spacing-04; border: 1px solid var(--cds-border-subtle-01); background: var(--cds-layer-01); min-width: 0; flex-shrink: 0; }
+
+// Thread information card
+.cb-thread-eyebrow-row { @include row($spacing-02, flex-start, wrap); justify-content: space-between; min-height: 2rem; }
+.cb-thread-breadcrumb {
+  min-width: 0;
+  flex: 1 1 10rem;
+  overflow: hidden;
+  nav, ol { max-width: 100%; flex-wrap: wrap; row-gap: $spacing-01; }
+  li { max-width: 100%; min-width: 0; }
+  a { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+}
+.cb-thread-actions { @include irow($spacing-01); flex-shrink: 0; }
+
+.cb-thread-title {
+  font-family: var(--sans);
+  @include type.type-style('heading-compact-02');
+  line-height: 1.32;
+  letter-spacing: -0.01em;
+  margin: 0;
+  color: var(--cds-text-primary);
+  overflow-wrap: anywhere;
+}
+
+.cb-thread-info-meta { @include row($spacing-03, center, wrap); font-family: var(--sans); @include type.type-style('label-01'); color: var(--cds-text-secondary); }
+
+.cb-thread-starter-byline { @include irow($spacing-02); flex-wrap: wrap; }
+.cb-thread-author-inline { @include irow($spacing-02); }
+.cb-thread-author-inline .gl-id:not(.is-full) .id-site { display: none; }
+
 .cb-wb-card-head, .cb-wb-row-between { @include row($spacing-03); justify-content: space-between; min-width: 0; }
 .cb-wb-card-title { @include irow($spacing-02); @include type.type-style('heading-compact-01'); color: var(--cds-text-primary); min-width: 0; }
 .cb-thread-secret {

@@ -58,6 +58,27 @@ describe('Topbar account menu and sign-out', () => {
     vi.restoreAllMocks();
   });
 
+  it('replaces global navigation with the current thread title only', async () => {
+    root = createRoot(container);
+    const threadTitle = 'Thread title';
+    await act(async () => {
+      root!.render(
+        <StudioFeatureFlags>
+          <I18nProvider>
+            <StudioProvider initialBootstrap={makeBootstrap('alice@laptop')}>
+              <Topbar threadTitle={threadTitle} />
+            </StudioProvider>
+          </I18nProvider>
+        </StudioFeatureFlags>,
+      );
+    });
+    expect(container.querySelector('header nav')).toBeNull();
+    expect(container.querySelector('.cb-header-thread')?.textContent).toBe(threadTitle);
+    expect(container.querySelector('h1')?.title).toBe(threadTitle);
+    expect(container.querySelector('.cds--icon-indicator')).toBeNull();
+    expect(container.querySelector('a.cb-header-brand')).not.toBeNull();
+  });
+
   it.each([
     [undefined, 'Chobits Studio'],
     ['   ', 'Chobits Studio'],

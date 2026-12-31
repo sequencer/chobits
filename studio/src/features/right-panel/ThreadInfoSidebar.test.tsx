@@ -10,7 +10,6 @@ import { StudioProvider } from '../../api/studioStore';
 import { normalizeThread } from '../../api/wireAdapters';
 import { StudioFeatureFlags } from '../../components/StudioFeatureFlags';
 import { MoveThreadModal } from '../modals/ThreadActionModal';
-import { ThreadHeader } from '../thread/ThreadHeader';
 import { I18nProvider } from '../../i18n';
 import type { ThreadInvitation } from '../../types/models';
 import { RightRailSwitcher } from './RightRailSwitcher';
@@ -26,7 +25,6 @@ function Inspector() {
   const spawnTarget = useStudioSelector((s) => s.spawnAgentModalOpen && s.spawnAgentOriginThreadId);
   return thread && (
     <>
-      <ThreadHeader thread={thread} />
       {spawnTarget && <output>{spawnTarget}</output>}
       <RightRailSwitcher thread={thread} />
       {rightPanelOpen && (

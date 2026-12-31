@@ -106,8 +106,8 @@ const WikiLeftSidebar = lazy(() =>
 const Composer = lazy(() =>
   import('./features/thread/Composer').then((m) => ({ default: m.Composer })),
 );
-const ThreadHeader = lazy(() =>
-  import('./features/thread/ThreadHeader').then((m) => ({ default: m.ThreadHeader })),
+const ThreadNotices = lazy(() =>
+  import('./features/thread/ThreadNotices').then((m) => ({ default: m.ThreadNotices })),
 );
 const ThreadSummaryBox = lazy(() =>
   import('./features/thread/ThreadSummaryBox').then((m) => ({ default: m.ThreadSummaryBox })),
@@ -398,6 +398,7 @@ function StudioWorkspaceShell(): JSX.Element {
     <GlobalTheme theme={carbonTheme}>
       <div ref={shellWrapperRef} className={isOfflineBlocked ? 'cb-shell-frame cb-shell-blurred' : 'cb-shell-frame'}>
       <Topbar
+        threadTitle={isThreadView ? activeThread?.title : undefined}
         mobileNavAvailable={isMobile}
         mobileNavOpen={isMobile && mobileNavOpen}
         onToggleMobileNav={handleToggleMobileNav}
@@ -464,7 +465,7 @@ function StudioWorkspaceShell(): JSX.Element {
                         <>
                           {threadFocusSeq === null && (
                             <div className="cb-main-thread-chromes">
-                              <ThreadHeader thread={activeThread} />
+                              <ThreadNotices thread={activeThread} />
                               <ThreadSummaryBox key={activeThread.id} thread={activeThread} />
                             </div>
                           )}

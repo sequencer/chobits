@@ -6,7 +6,7 @@ import { StudioProvider } from '../api/studioStore';
 import { StudioFeatureFlags } from '../components/StudioFeatureFlags';
 import { I18nProvider } from '../i18n';
 import { ActivityDashboard } from '../features/dashboard/ActivityDashboard';
-import { ThreadHeader } from '../features/thread/ThreadHeader';
+import { ThreadNotices } from '../features/thread/ThreadNotices';
 import { ThreadInfoSidebar } from '../features/right-panel/ThreadInfoSidebar';
 import { ThreadTimeline } from '../features/thread/ThreadTimeline';
 import { ExecutionGateHoldCard } from '../features/thread/ExecutionGateHoldCard';
@@ -90,14 +90,13 @@ describe('Chobits v3 Studio features', () => {
   });
 
   it('renders joined remote thread home site badge, stale banner, pending submissions, and hides home-only project controls', () => {
-    const headerHtml = wrap(<ThreadHeader thread={REMOTE_JOINED_THREAD_SEED} />);
-    expect(headerHtml).toContain('主站：idc');
-    expect(headerHtml).toContain('r12');
-    expect(headerHtml).toContain('当前视图来自缓存且可能已过期');
-
     const infoHtml = wrap(<ThreadInfoSidebar thread={REMOTE_JOINED_THREAD_SEED} />);
+    expect(infoHtml).toContain('主站：idc');
+    expect(infoHtml).toContain('r12');
+    expect(wrap(<ThreadNotices thread={REMOTE_JOINED_THREAD_SEED} />)).toContain('当前视图来自缓存且可能已过期');
+
     expect(infoHtml).toContain('远端加入的话题不包含主站项目或 Wiki 控制权');
-    expect(headerHtml).not.toContain('移至项目');
+    expect(infoHtml).not.toContain('移至项目');
 
     const timelineHtml = wrap(<ThreadTimeline thread={REMOTE_JOINED_THREAD_SEED} />);
     expect(timelineHtml).toContain('data-testid="pending-remote-submissions"');

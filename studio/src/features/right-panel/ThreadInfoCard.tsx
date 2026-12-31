@@ -1,25 +1,25 @@
 import { memo, useRef, useState } from 'react';
-import { Breadcrumb, BreadcrumbItem, InlineNotification, Modal, preview__IconIndicator as IconIndicator } from '@carbon/react';
+import { Breadcrumb, BreadcrumbItem, InlineNotification, Modal } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import { Locked, Unlocked } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
-import { translateRoleLabel } from '../../i18n/common';
 import { useI18n, useSliceT } from '../../i18n/index';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
+import { formatLocalDateTime } from '../../lib/localTime';
 import { isRemoteThread } from '../../lib/studioRouter';
 import { UNCATEGORIZED_PROJECT_ID, type Thread } from '../../types/models';
-import './thread.scss';
+import './workbench.scss';
 import '../../styles/carbon-breadcrumb.scss';
 import '../../styles/carbon-modal.scss';
 
-export interface ThreadHeaderProps {
+export interface ThreadInfoCardProps {
   thread: Thread;
 }
 
-function CloseThreadButton({ thread, onStatusChange }: ThreadHeaderProps & { onStatusChange: (status: Thread['status']) => Promise<void> }) {
+function CloseThreadButton({ thread, onStatusChange }: ThreadInfoCardProps & { onStatusChange: (status: Thread['status']) => Promise<void> }) {
   const { tc } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -52,7 +52,7 @@ function CloseThreadButton({ thread, onStatusChange }: ThreadHeaderProps & { onS
   );
 }
 
-const ThreadHeaderInner = memo(function ThreadHeaderInner({ thread }: ThreadHeaderProps) {
+export const ThreadInfoCard = memo(function ThreadInfoCard({ thread }: ThreadInfoCardProps) {
   const { tc } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
   const ts = useSliceT(SHELL_MESSAGES);
@@ -64,13 +64,11 @@ const ThreadHeaderInner = memo(function ThreadHeaderInner({ thread }: ThreadHead
     const res = await actions.setThreadStatus(thread.id, status);
     if (res.error) setActionError(res.error);
   };
-  const { canTalk, canAdmin, roleLabel, project } =
+  const { canAdmin, project } =
     useStudioSelector((s) => {
       const access = s.getThreadAccess(thread);
       return {
-        canTalk: access.canTalk,
         canAdmin: access.canAdmin,
-        roleLabel: access.roleLabel,
         project: thread.projectId !== null ? (access.project ?? s.getProject(thread.projectId)) : null,
       };
     }, shallowEqual);
@@ -80,7 +78,7 @@ const ThreadHeaderInner = memo(function ThreadHeaderInner({ thread }: ThreadHead
   const crumbName = thread.projectId !== null && project ? project.name : ts('sidebarDefaultFolderName');
 
   return (
-    <header className="cb-thread-header">
+    <header className="cb-wb-card">
       <div className="cb-thread-eyebrow-row">
         <div className="cb-thread-breadcrumb">
           <Breadcrumb noTrailingSlash>
@@ -120,21 +118,9 @@ const ThreadHeaderInner = memo(function ThreadHeaderInner({ thread }: ThreadHead
         />
       )}
 
-      {thread.syncStatus === 'stale' && (
-        <InlineNotification kind="warning" lowContrast hideCloseButton title={t('remoteSyncStaleBanner')} />
-      )}
-      {thread.syncStatus === 'syncing' && (
-        <InlineNotification kind="info" lowContrast hideCloseButton title={t('remoteSyncSyncingBanner', { site: thread.hostSite })} />
-      )}
-      {thread.syncStatus === 'revoked' && (
-        <InlineNotification kind="error" lowContrast hideCloseButton title={t('remoteSyncRevokedBanner')} />
-      )}
+      <h2 className="cb-thread-title">{thread.title}</h2>
 
-      <h1 className="cb-thread-title">{thread.title}</h1>
-
-      <div className="cb-thread-meta-row">
-        <IconIndicator kind={thread.status === 'open' ? 'succeeded' : 'not-started'} label={thread.status === 'open' ? tc('statusOpen') : tc('statusClosed')} />
-        <span className="cb-thread-meta-sep" aria-hidden="true">&middot;</span>
+      <div className="cb-thread-info-meta">
         <span className="cb-thread-starter-byline">
           {t('startedByBefore') ? <span>{t('startedByBefore')}</span> : null}
           <span className="cb-thread-author-inline">
@@ -143,17 +129,8 @@ const ThreadHeaderInner = memo(function ThreadHeaderInner({ thread }: ThreadHead
           </span>
           {t('startedByAfter') ? <span>{t('startedByAfter')}</span> : null}
         </span>
-        {!canTalk && (
-          <>
-            <span className="cb-thread-meta-sep" aria-hidden="true">&middot;</span>
-            <span className="cb-thread-readonly-role">{translateRoleLabel(roleLabel, tc)}</span>
-          </>
-        )}
+        <time dateTime={thread.createdAt}>{formatLocalDateTime(thread.createdAt)}</time>
       </div>
     </header>
   );
-});
-
-export const ThreadHeader = memo(function ThreadHeader({ thread }: ThreadHeaderProps) {
-  return <ThreadHeaderInner key={thread.id} thread={thread} />;
 });

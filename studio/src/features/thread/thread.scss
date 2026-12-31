@@ -33,37 +33,8 @@
   .cb-whisper-hint { display: none; }
 }
 
-// 1. Thread Header
-.cb-thread-header { @include col($spacing-04); padding-bottom: $spacing-06; margin-bottom: $spacing-06; border-bottom: 1px solid var(--cds-border-subtle-01); }
-.cb-thread-eyebrow-row { @include row($spacing-02, flex-start, wrap); justify-content: space-between; min-height: 2rem; }
-.cb-thread-breadcrumb {
-  min-width: 0;
-  flex: 1 1 10rem;
-  overflow: hidden;
-  nav, ol { max-width: 100%; flex-wrap: wrap; row-gap: $spacing-01; }
-  li { max-width: 100%; min-width: 0; }
-  a { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
-}
-.cb-thread-actions { @include irow($spacing-01); flex-shrink: 0; }
+.cb-hold-time, .cb-chain-range { @include mono-xs; }
 
-.cb-thread-title {
-  font-family: var(--sans);
-  @include type.type-style('heading-04');
-  font-weight: 400;
-  line-height: 1.32;
-  letter-spacing: -0.01em;
-  margin: 0;
-  color: var(--cds-text-primary);
-  overflow-wrap: anywhere;
-}
-
-.cb-thread-meta-row { @include row($spacing-03, center, wrap); font-family: var(--sans); @include type.type-style('label-01'); color: var(--cds-text-secondary); }
-.cb-thread-meta-sep { color: var(--cds-text-helper); }
-.cb-thread-starter-byline { @include irow($spacing-02, center, wrap); }
-.cb-thread-author-inline { @include irow($spacing-02); }
-.cb-thread-readonly-role, .cb-hold-time, .cb-chain-range { @include mono-xs; }
-
-.cb-thread-author-inline .gl-id:not(.is-full) .id-site,
 .cb-hold-title-line .gl-id:not(.is-full) .id-site,
 .cb-live-run-trigger .gl-id:not(.is-full) .id-site { display: none; }
 
