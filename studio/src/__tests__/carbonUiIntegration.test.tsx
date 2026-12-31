@@ -65,8 +65,8 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
       </StudioProvider>,
     );
     const agent = INITIAL_IDENTITIES.find((id) => id.address === 'claude-opus@idc')!;
-    expect(renderAvatar({ ...agent, harness: ' OMP ' })).toContain('/harnesses/omp.svg');
-    expect(renderAvatar({ ...agent, harness: 'claude' })).toContain('/harnesses/claude.svg');
+    expect(renderAvatar({ ...agent, harness: ' OMP ' })).toContain('/harnesses/avatars/omp.svg');
+    expect(renderAvatar({ ...agent, harness: 'claude' })).toContain('/harnesses/avatars/claude.svg');
     expect(renderAvatar({ ...agent, harness: 'custom' })).toContain('data:image/svg+xml');
     expect(renderAvatar({ ...agent, kind: 'human', harness: 'codex' })).toContain('data:image/svg+xml');
   });

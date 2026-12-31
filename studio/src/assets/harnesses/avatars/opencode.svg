@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="32 32 448 448">
+  <style>:target { fill: white }</style>
+  <g id="light">
+    <path fill-rule="evenodd" d="M384 416H128V96H384V416ZM320 160H192V352H320V160Z"/>
+    <path opacity=".45" d="M320 224V352H192V224H320Z"/>
+  </g>
+</svg>

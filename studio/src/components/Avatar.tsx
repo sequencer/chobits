@@ -2,7 +2,6 @@ import { isDeletedSentinelAddress } from '../lib/identity';
 import { memo, type JSX, type KeyboardEvent, type MouseEvent } from 'react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
 import { useOptionalI18n } from '../i18n';
-import { getHarnessLogo } from '../lib/harnessLogo';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import { AvatarImage } from './AvatarImage';
 
@@ -121,7 +120,7 @@ export const Avatar = memo(function Avatar({
   return (
     <AvatarImage
       address={resolvedAddress}
-      logo={getHarnessLogo(harness)}
+      harness={harness}
       alt={alt ?? visibleLabel}
       title={title ?? (isDeleted ? (i18n?.tc('deletedAccount') ?? 'Deleted account') : visibleLabel)}
       width={px}

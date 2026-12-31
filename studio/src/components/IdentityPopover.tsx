@@ -5,7 +5,6 @@ import { FastIconButton as IconButton } from './FastCarbon';
 import { Archive, Chat, Checkmark, Close, Copy, Edit } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
 import { isAgentReadyToMention } from '../api/wakePlan';
-import { getHarnessLogo } from '../lib/harnessLogo';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import { translateIdentityStatus } from '../i18n/common';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
@@ -116,7 +115,6 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
   const viewerAccess = activeThread ? getThreadAccess(activeThread) : null;
   const participant = activeThread?.participants.find((p) => sameIdentity(p.address, addr));
   const isAgent = (participant?.kind ?? info?.kind) === 'agent';
-  const logo = isAgent ? getHarnessLogo(info?.harness) : undefined;
   const isArchivedAgent = Boolean(info?.archived || info?.status === 'archived');
   const canManageAgent = isAgent && Boolean(info) && (info?.canManage ?? true);
   const canEditAgent = canManageAgent && !isArchivedAgent && Boolean(info?.workerAddress);
@@ -227,7 +225,7 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
       <Layer withBackground>
         <div className="cb-identity-popover-info">
           <div className="cb-identity-popover-head">
-            <AvatarImage address={addr} logo={logo} priority alt={formatMentionHandle(addr)}
+            <AvatarImage address={addr} harness={isAgent ? info?.harness : undefined} priority alt={formatMentionHandle(addr)}
               className={`cb-identity-popover-image${isAgent ? ' is-agent' : ''}`} />
             <div className="cb-identity-popover-title-wrap">
               <h3 className="cb-identity-popover-name">{info?.displayName || parsed.name}</h3>

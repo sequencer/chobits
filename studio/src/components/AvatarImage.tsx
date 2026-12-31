@@ -1,4 +1,5 @@
 import { useCallback, useState, useSyncExternalStore, type ComponentPropsWithoutRef } from 'react';
+import { getHarnessAvatar } from '../lib/harnessLogo';
 import { avatarCache } from '../lib/avatarCache';
 import { avatarSeed, getAvatarSvgDataUri } from '../lib/superformulaAvatarCore';
 
@@ -23,12 +24,13 @@ function observe(image: HTMLImageElement, notify: (visible: boolean) => void) {
 
 type AvatarImageProps = Omit<ComponentPropsWithoutRef<'img'>, 'src'> & {
   address: string;
-  logo?: string;
+  harness?: string;
   priority?: boolean;
 };
 
-export function AvatarImage({ address, logo, priority, ...props }: AvatarImageProps) {
-  if (logo) return <img {...props} src={logo} />;
+export function AvatarImage({ address, harness, priority, ...props }: AvatarImageProps) {
+  const avatar = getHarnessAvatar(harness, address);
+  if (avatar) return <img {...props} src={avatar.src} data-agent-color={avatar.color} />;
   return <GeneratedAvatar {...props} seed={avatarSeed(address)} priority={priority} />;
 }
 

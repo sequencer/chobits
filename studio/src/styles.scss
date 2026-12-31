@@ -2,6 +2,8 @@
   $font-path: '@ibm/plex',
   $use-akamai-cdn: false
 );
+@use 'sass:map';
+@use '@carbon/react/scss/colors';
 @use '@carbon/react/scss/feature-flags' as carbon-flags;
 @use '@carbon/react/scss/motion' as *;
 @use '@carbon/react/scss/spacing' as *;
@@ -777,6 +779,14 @@ $proj-colors: (
 }
 
 .avatar-stack { display: inline-flex; align-items: center; .gl-avatar + .gl-avatar { margin-left: -6px; } }
+@each $hue in red, purple, cyan, green, magenta, blue, teal, orange {
+  @each $grade in 30, 70 {
+    img[data-agent-color="#{'' + $hue}-#{$grade}"] {
+      background-color: map.get(colors.$colors, $hue, $grade);
+    }
+  }
+}
+
 
 .gl-id {
   display: inline-flex;

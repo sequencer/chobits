@@ -17,7 +17,6 @@ import {
   SendAlt,
   SettingsAdjust,
 } from '@carbon/icons-react';
-import { getHarnessLogo } from '../lib/harnessLogo';
 import { AvatarImage } from '../components/AvatarImage';
 import type { DemoLocale } from './demoMessages';
 import { staticPreviewUrl } from './previewPlugins';
@@ -96,7 +95,7 @@ function StaticAvatar({
   return (
     <AvatarImage
       address={address}
-      logo={getHarnessLogo(harness)}
+      harness={harness}
       alt=""
       width={px}
       height={px}
