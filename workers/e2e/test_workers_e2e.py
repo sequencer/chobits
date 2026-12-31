@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+from threading import Thread
 from typing import Any
 import uuid
 
@@ -956,8 +958,33 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
     )
 
 
+@pytest.fixture
+def anthropic_usage_url() -> Iterator[str]:
+    class UsageHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path != "/api/oauth/usage":
+                self.send_error(404)
+                return
+            body = json.dumps({"five_hour": {"utilization": 12.0}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer(("127.0.0.1", 0), UsageHandler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/api/oauth/usage"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def test_worker_claude_alacritty_pty_login_and_live_server(
     tmp_path: Path,
+    anthropic_usage_url: str,
     start_live_site: Callable[[str, str], LiveSite],
 ) -> None:
     site = start_live_site("claude-chan-site", "claude-worker-secret")
@@ -980,7 +1007,7 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
         harness_name="claude",
         extra_env={
             "CHOBITS_CLAUDE_BIN": str(fake_claude),
-            "CHOBITS_ANTHROPIC_USAGE_URL": "disabled",
+            "CHOBITS_ANTHROPIC_USAGE_URL": anthropic_usage_url,
             "CHOBITS_CLAUDE_MODELS_URL": "disabled",
         },
     )
@@ -1043,7 +1070,7 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
             None,
         ),
     )
-    assert ready_slot["remainingPct"] == 100.0
+    assert ready_slot["remainingPct"] == 88.0
 
     # Verify claude-chan discovered real models from fake_claude's published-e2e.json catalog.
     site.wait_for(
