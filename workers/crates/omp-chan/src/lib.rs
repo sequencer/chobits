@@ -1296,10 +1296,10 @@ impl OmpWorkerAdapter {
         let Some(slot_id) = ctx.account_slot_id.as_deref() else {
             return;
         };
-        if is_rate_limit_error(err_msg) {
-            ctx.report_slot_balance(build_exhausted_balance_report(slot_id, err_msg));
-        } else if is_auth_expired_error(err_msg) {
+        if is_auth_expired_error(err_msg) {
             ctx.report_slot_balance(build_auth_expired_balance_report(slot_id, err_msg));
+        } else if is_rate_limit_error(err_msg) {
+            ctx.report_slot_balance(build_exhausted_balance_report(slot_id, err_msg));
         } else if is_timeout_or_unavailable_error(err_msg) {
             ctx.report_slot_balance(build_unavailable_balance_report(slot_id, err_msg));
         }
@@ -2811,10 +2811,10 @@ fn inspect_omp_auth_metadata(
 ) -> (Option<String>, SlotBalanceReport) {
     let auth_file = slot_home.join(".omp").join("agent").join("auth.json");
     let Ok(raw) = fs::read_to_string(&auth_file) else {
-        return (None, SlotBalanceReport::unmeasured_ready(slot_id));
+        return (None, SlotBalanceReport::quota_unknown(slot_id));
     };
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
-        return (None, SlotBalanceReport::unmeasured_ready(slot_id));
+        return (None, SlotBalanceReport::quota_unknown(slot_id));
     };
 
     let mut providers: Vec<String> = Vec::new();
@@ -2890,19 +2890,12 @@ fn inspect_omp_auth_metadata(
     {
         rep
     } else if !api_key_providers.is_empty() {
-        SlotBalanceReport {
-            slot_id: slot_id.to_owned(),
-            remaining_pct: 100.0,
-            reset_at: None,
-            health: chobits_core::SlotHealth::Ready,
-            quota_hint: Some(format!(
-                "{} API key (pay-as-you-go)",
-                api_key_providers.join(", ")
-            )),
-            measured: false,
-        }
+        chobits_core::build_unavailable_balance_report(
+            slot_id,
+            &format!("{} API key (pay-as-you-go): quota unavailable", api_key_providers.join(", ")),
+        )
     } else {
-        SlotBalanceReport::unmeasured_ready(slot_id)
+        SlotBalanceReport::quota_unknown(slot_id)
     };
 
     (suggested_label, balance)
@@ -4057,11 +4050,11 @@ for raw in sys.stdin:
         let adapter = OmpWorkerAdapter::new(cfg, "omp", None);
         let inspected = adapter.verify_and_inspect_slot(&home, "slot-omp-1").unwrap();
         assert_eq!(inspected.suggested_label.as_deref(), Some("Anthropic API Key"));
-        assert_eq!(inspected.balance.health, chobits_core::SlotHealth::Ready);
+        assert_eq!(inspected.balance.health, chobits_core::SlotHealth::Unavailable);
         assert!(!inspected.balance.measured);
         assert_eq!(
             inspected.balance.quota_hint.as_deref(),
-            Some("anthropic API key (pay-as-you-go)")
+            Some("anthropic API key (pay-as-you-go): quota unavailable")
         );
     }
 }

@@ -851,10 +851,11 @@ impl FederationEngine {
         let mut conv_address = target_conv.clone();
         let mut worker_address: Option<Address> = None;
         let mut account_slot_id = String::new();
+        let mut model = String::new();
 
         if let Some(id) = target_conv.discriminator_id() {
             if let Some(row) = sqlx::query(
-                "SELECT address, worker_address, account_slot_id FROM agents
+                "SELECT address, worker_address, account_slot_id, model FROM agents
                  WHERE site_id = $1 AND agent_id = $2",
             )
             .bind(self.site_id())
@@ -865,6 +866,7 @@ impl FederationEngine {
                 let addr_str: String = row.get(0);
                 let worker_str: String = row.get(1);
                 account_slot_id = row.get::<String, _>(2).trim().to_owned();
+                model = row.try_get(3)?;
                 if let Ok(a) = Address::from_str(&addr_str) {
                     conv_address = a;
                 }
@@ -948,6 +950,11 @@ impl FederationEngine {
                         .to_owned(),
                 };
                 return Ok(AgentAccessDecision::Reject { reason });
+            }
+            if slot.quota_for_model(&model).is_none() {
+                return Ok(AgentAccessDecision::Reject {
+                    reason: format!("Bound account slot has no available quota for {model}"),
+                });
             }
             let effective_caller = invoked_by.unwrap_or(original_from);
             match self

@@ -47,6 +47,7 @@ export const IDENTITY_MESSAGES = definePairs({
   workerAccountsHealthAuthExpired: ["登录已过期", "Auth Expired"], workerAccountsHealthLoggedOut: ["已登出", "Logged Out"],
   workerAccountsLoadingQuota: ["正在获取模型、推理强度与剩余额度…", "Fetching models, effort levels, and remaining quota…"],
   workerAccountsUnavailableAdminHint: ["槽位已保留，未被移除；管理员修复后可点击重新检查或等待周期性检测自动恢复。", "Slot preserved (not ejected). Admins can fix the issue and click Recheck or wait for periodic check."],
+  workerAccountsReauthHint: ["认证失败，已停止分配任务。请重新登录该账号。", "Authentication failed. This account is excluded from scheduling until you sign in again."],
   workerAccountsRecheckBtn: ["重新检查", "Recheck"],
   workerAccountsRecheckSent: ["已触发重新检查，正在等待 Worker 上报。", "Recheck queued; waiting for worker report."],
   workerAccountsResetAt: ["预计重置：{time}", "Resets {time}"], workerAccountsRemainingPct: ["剩余 {pct}%", "{pct}% remaining"],

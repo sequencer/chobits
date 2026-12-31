@@ -359,6 +359,8 @@ export const SHELL_MESSAGES = definePairs({
   spawnAgentNoWorkers: ["当前站点尚未注册任何可用 Worker 资源。", "No worker resources are registered on this site yet."],
   spawnAgentAccountSlotLabel: ["账号槽位", "Account Slot"],
   spawnAgentAccountSlotAuto: ["自动均衡（最优剩余配额 · {count} 个可用）", "Auto-balance (best remaining quota · {count} ready)"],
+  spawnAgentUnknownQuotaOption: ["{label} · @{owner}", "{label} · @{owner}"],
+  spawnAgentGroupedQuotaOption: ["{label} · {groups} · @{owner}", "{label} · {groups} · @{owner}"],
   spawnAgentAccountSlotOption: ["{label} · 剩余 {pct}% · @{owner}", "{label} · {pct}% left · @{owner}"],
   spawnAgentSlotReasonExhausted: ["[限额耗尽]", "[Rate-limited]"], spawnAgentSlotReasonAuthExpired: ["[登录过期]", "[Auth expired]"],
   spawnAgentSlotReasonLoading: ["[正在加载模型与额度]", "[Loading models & quota]"], spawnAgentSlotReasonUnavailable: ["[不可用]", "[Unavailable]"],

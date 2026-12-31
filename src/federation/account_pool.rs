@@ -11,7 +11,7 @@ use crate::federation::site_registry::UpsertSiteResource;
 use crate::federation::studio_replay::EventAudience;
 use crate::federation::types::{
     Actor, Address, ResourceKind, PROTOCOL_VERSION, FedError, FedResult, HarnessModelSpec,
-    PeerSlotSyncPayload, SignedPeerSlotSync, is_valid_lowercase_uuid, same_account_id,
+    PeerSlotSyncPayload, QuotaGroup, SignedPeerSlotSync, is_valid_lowercase_uuid, same_account_id,
 };
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -272,14 +272,59 @@ fn default_measured_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlotBalanceReport {
     pub slot_id: String,
-    pub remaining_pct: f64,
+    pub probe_started_at: Option<DateTime<Utc>>,
+    pub remaining_pct: Option<f64>,
     #[serde(default)]
     pub reset_at: Option<String>,
     pub health: String,
     #[serde(default)]
     pub quota_hint: Option<String>,
+    #[serde(default)]
+    pub quota_groups: Vec<QuotaGroup>,
     #[serde(default = "default_measured_true")]
     pub measured: bool,
+}
+
+impl SlotBalanceReport {
+    // A scalar is a shared quota. For independent groups only the server
+    // derives slot-wide availability. Selection uses the requested model.
+    fn normalize(&mut self) {
+        if !matches!(self.health.as_str(), "ready" | "exhausted") {
+            self.quota_groups.clear();
+            self.remaining_pct = None;
+            self.reset_at = None;
+            return;
+        }
+        let valid = |pct: f64| (0.0..=100.0).contains(&pct);
+        let pct = if self.quota_groups.is_empty() {
+            self.remaining_pct.filter(|v| valid(*v))
+        } else if self.quota_groups.iter().all(|g| valid(g.remaining_pct)) {
+            self.reset_at = self.quota_groups.iter().filter_map(|g| g.reset_at.clone()).min();
+            self.quota_groups.iter().map(|g| g.remaining_pct).reduce(f64::max)
+        } else {
+            None
+        };
+        if let Some(pct) = pct.filter(|_| self.measured) {
+            self.health = if pct > 0.0 { "ready" } else { "exhausted" }.into();
+            self.remaining_pct = Some(pct);
+        } else {
+            self.remaining_pct = None;
+            self.reset_at = None;
+            self.health = "unavailable".into();
+            self.quota_groups.clear();
+            self.quota_hint = Some("No valid quota measurement".into());
+        }
+    }
+}
+
+fn model_quota(groups: &[QuotaGroup], shared: f64, model: &str) -> Option<f64> {
+    if groups.is_empty() {
+        return Some(shared);
+    }
+    groups.iter()
+        .filter(|g| g.model_prefixes.is_empty() || g.model_prefixes.iter().any(|prefix| model.starts_with(prefix)))
+        .map(|g| g.remaining_pct)
+        .reduce(f64::min)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,6 +387,15 @@ pub struct SlotPeerDelegationDto {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct QuotaGroupDto {
+    pub name: String,
+    pub window: String,
+    pub remaining_pct: f64,
+    pub reset_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkerAccountSlotDto {
     pub id: String,
     pub resource_address: String,
@@ -353,11 +407,15 @@ pub struct WorkerAccountSlotDto {
     pub custodian_address: Option<String>,
     pub label: String,
     pub health: String,
-    pub remaining_pct: f64,
+    pub remaining_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_models: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_hint: Option<String>,
+    #[serde(default)]
+    pub quota_groups: Vec<QuotaGroupDto>,
     pub local_policy: String,
     pub team_ids: Vec<String>,
     pub external_policy: String,
@@ -527,6 +585,7 @@ pub(crate) struct WorkerAccountRow {
     pub remaining_pct: f64,
     pub reset_at: Option<String>,
     pub quota_hint: Option<String>,
+    pub quota_groups: Vec<QuotaGroup>,
     pub local_policy: String,
     pub team_ids: Vec<String>,
     pub external_policy: String,
@@ -551,6 +610,7 @@ impl WorkerAccountRow {
             remaining_pct: r.get(9),
             reset_at: r.get(10),
             quota_hint: r.get(11),
+            quota_groups: serde_json::from_str(r.get::<&str, _>("quota_groups_json")).unwrap_or_default(),
             local_policy: r.get(12),
             team_ids,
             external_policy: r.get(14),
@@ -559,16 +619,11 @@ impl WorkerAccountRow {
         }
     }
 
-    /// Return effective `(health, remaining_pct)` accounting for expired `reset_at` windows.
-    pub fn effective_health_and_pct(&self, now: DateTime<Utc>) -> (&str, f64) {
-        if self.health == "exhausted"
-            && let Some(ref reset_raw) = self.reset_at
-            && let Ok(reset_dt) = DateTime::parse_from_rfc3339(reset_raw)
-            && reset_dt.with_timezone(&Utc) <= now
-        {
-            return ("ready", 100.0);
+    pub(crate) fn quota_for_model(&self, model: &str) -> Option<f64> {
+        if self.health != "ready" {
+            return None;
         }
-        (self.health.as_str(), self.remaining_pct.clamp(0.0, 100.0))
+        model_quota(&self.quota_groups, self.remaining_pct, model).filter(|p| *p > 0.0)
     }
 }
 
@@ -788,7 +843,7 @@ impl FederationEngine {
         let row = sqlx::query(
             "SELECT id, origin_site, worker_address, harness, owner_address, custodian_address,
                     label, account_fingerprint, health, remaining_pct, reset_at, quota_hint,
-                    local_policy, team_ids_json, external_policy, created_at, updated_at
+                    local_policy, team_ids_json, external_policy, created_at, updated_at, quota_groups_json
              FROM worker_accounts
              WHERE site_id = $1 AND id = $2",
         )
@@ -1012,6 +1067,7 @@ impl FederationEngine {
         sponsored_by: Option<&Address>,
         worker_addr: &Address,
         harness: &str,
+        model: &str,
         explicit_slot_id: Option<&str>,
         is_mirrored_remote: bool,
         now: DateTime<Utc>,
@@ -1029,7 +1085,7 @@ impl FederationEngine {
         let rows = sqlx::query(
             "SELECT id, origin_site, worker_address, harness, owner_address, custodian_address,
                     label, account_fingerprint, health, remaining_pct, reset_at, quota_hint,
-                    local_policy, team_ids_json, external_policy, created_at, updated_at
+                    local_policy, team_ids_json, external_policy, created_at, updated_at, quota_groups_json
              FROM worker_accounts
              WHERE site_id = $1
                AND origin_site = $2
@@ -1078,10 +1134,15 @@ impl FederationEngine {
                 }
                 SlotAccessDecision::Allow => {}
             }
-            let (eff_health, eff_pct) = slot.effective_health_and_pct(now);
+            let eff_health = slot.health.as_str();
             if eff_health == "loading" {
                 return Err(FedError::conflict(
                     "Selected account slot is still loading models and quota",
+                ));
+            }
+            if eff_health == "auth_expired" {
+                return Err(FedError::conflict(
+                    "Selected account slot requires re-login before use",
                 ));
             }
             if eff_health == "unavailable" {
@@ -1096,7 +1157,7 @@ impl FederationEngine {
                 };
                 return Err(FedError::conflict(msg));
             }
-            if eff_health != "ready" || eff_pct <= 0.0 {
+            if slot.quota_for_model(model).is_none() {
                 return Err(FedError::conflict(
                     "Selected account slot is exhausted or unavailable",
                 ));
@@ -1127,15 +1188,15 @@ impl FederationEngine {
                 }
                 SlotAccessDecision::Allow => {}
             }
-            let (eff_health, eff_pct) = slot.effective_health_and_pct(now);
+            let eff_health = slot.health.as_str();
             if eff_health == "loading" {
                 any_loading_allowed = true;
                 continue;
             }
-            if eff_health != "ready" || eff_pct <= 0.0 {
+            let Some(eff_pct) = slot.quota_for_model(model) else {
                 any_exhausted_allowed = true;
                 continue;
-            }
+            };
             let active_turns = *active_turns_map.get(&slot.id).unwrap_or(&0);
             let bound_agents = *bound_agents_map.get(&slot.id).unwrap_or(&0);
             let score = eff_pct / (1.0 + active_turns as f64);
@@ -1258,12 +1319,6 @@ impl FederationEngine {
         bound_agents_map: &HashMap<String, usize>,
         now: DateTime<Utc>,
     ) -> FedResult<WorkerAccountSlotDto> {
-        let (eff_health, eff_pct) = slot.effective_health_and_pct(now);
-        let reset_at = if eff_health == "ready" && slot.health == "exhausted" {
-            None
-        } else {
-            slot.reset_at.clone()
-        };
         let is_home = slot.origin_site == self.site_id();
         let owner_matches = Address::from_str(&slot.owner_address)
             .is_ok_and(|o| same_account_id(&o, &viewer.address));
@@ -1301,10 +1356,25 @@ impl FederationEngine {
             owner_address: slot.owner_address.clone(),
             custodian_address: slot.custodian_address.clone(),
             label: slot.label.clone(),
-            health: eff_health.to_owned(),
-            remaining_pct: eff_pct,
-            reset_at,
+            health: slot.health.clone(),
+            remaining_pct: matches!(slot.health.as_str(), "ready" | "exhausted")
+                .then_some(slot.remaining_pct),
+            available_models: if is_home && !slot.quota_groups.is_empty() {
+                self.account_pool.harness_models(&slot.harness).map(|(_, models)| {
+                    models.into_iter().filter(|m| slot.quota_for_model(&m.id).is_some())
+                        .map(|m| m.id).collect()
+                })
+            } else {
+                None
+            },
+            reset_at: slot.reset_at.clone(),
             quota_hint: slot.quota_hint.clone(),
+            quota_groups: slot.quota_groups.iter().map(|g| QuotaGroupDto {
+                name: g.name.clone(),
+                window: g.window.clone(),
+                remaining_pct: g.remaining_pct,
+                reset_at: g.reset_at.clone(),
+            }).collect(),
             local_policy: slot.local_policy.clone(),
             team_ids: slot.team_ids.clone(),
             external_policy: slot.external_policy.clone(),
@@ -1898,7 +1968,7 @@ impl FederationEngine {
         let rows = sqlx::query(
             "SELECT id, origin_site, worker_address, harness, owner_address, custodian_address,
                     label, account_fingerprint, health, remaining_pct, reset_at, quota_hint,
-                    local_policy, team_ids_json, external_policy, created_at, updated_at
+                    local_policy, team_ids_json, external_policy, created_at, updated_at, quota_groups_json
              FROM worker_accounts
              WHERE site_id = $1
              ORDER BY created_at ASC, id ASC",
@@ -2228,6 +2298,8 @@ impl FederationEngine {
         sqlx::query(
             "UPDATE worker_accounts
              SET health = 'logged_out',
+                 quota_groups_json = '[]',
+                 quota_hint = NULL,
                  remaining_pct = 0.0,
                  reset_at = NULL,
                  external_policy = 'local_only',
@@ -2396,6 +2468,9 @@ impl FederationEngine {
         }
         if slot.health == "logged_out" {
             return Err(FedError::conflict("Logged-out account slots cannot be probed"));
+        }
+        if slot.health == "auth_expired" {
+            return Err(FedError::conflict("Re-login is required before probing this account"));
         }
         let harness = slot.harness.clone();
         let slot_id_owned = slot.id.clone();
@@ -3159,18 +3234,19 @@ impl FederationEngine {
         let now = Utc::now();
         let now_str = dt_to_iso(now);
 
-        let balance = req.balance.as_ref();
-        let balance_measured = balance.is_some_and(|b| b.measured);
-        let remaining_pct = balance
-            .map(|b| b.remaining_pct.clamp(0.0, 100.0))
-            .unwrap_or(100.0);
+        let mut report = req.balance;
+        if let Some(rep) = &mut report {
+            rep.normalize();
+        }
+        let balance = report.as_ref();
+        let remaining_pct = balance.and_then(|b| b.remaining_pct).unwrap_or_default();
         let reset_at = balance.and_then(|b| b.reset_at.clone());
+        let groups_json = to_json(&balance.map_or(&[][..], |b| b.quota_groups.as_slice()))?;
         let quota_hint = balance.and_then(|b| b.quota_hint.clone());
-        let health = balance
-            .map(|b| b.health.trim())
+        let health = balance.map(|b| b.health.as_str())
             .filter(|h| is_valid_slot_health(h) && *h != "logged_out")
-            .unwrap_or("ready")
-            .to_owned();
+            .unwrap_or("unavailable");
+        let probe_at = balance.and_then(|b| b.probe_started_at).map(dt_to_iso);
 
         let final_label = snapshot
             .explicit_label
@@ -3244,67 +3320,31 @@ impl FederationEngine {
         }
 
         if snapshot.is_relogin {
-            if !balance_measured && matches!(health.as_str(), "loading" | "unavailable") {
-                sqlx::query(
-                    "UPDATE worker_accounts
-                     SET label = $3,
-                         account_fingerprint = CASE WHEN $4 <> '' THEN $4 ELSE account_fingerprint END,
-                         health = $5,
-                         quota_hint = COALESCE($6, quota_hint),
-                         updated_at = $7
-                     WHERE site_id = $1 AND id = $2",
-                )
-                .bind(self.site_id())
-                .bind(&snapshot.target_slot_id)
-                .bind(&final_label)
-                .bind(&fingerprint)
-                .bind(&health)
-                .bind(&quota_hint)
-                .bind(&now_str)
-                .execute(&mut *tx)
-                .await?;
-            } else if balance_measured || health != "ready" {
-                sqlx::query(
-                    "UPDATE worker_accounts
-                     SET label = $3,
-                         account_fingerprint = CASE WHEN $4 <> '' THEN $4 ELSE account_fingerprint END,
-                         health = $5,
-                         remaining_pct = $6,
-                         reset_at = $7,
-                         quota_hint = $8,
-                         updated_at = $9
-                     WHERE site_id = $1 AND id = $2",
-                )
-                .bind(self.site_id())
-                .bind(&snapshot.target_slot_id)
-                .bind(&final_label)
-                .bind(&fingerprint)
-                .bind(&health)
-                .bind(remaining_pct)
-                .bind(&reset_at)
-                .bind(&quota_hint)
-                .bind(&now_str)
-                .execute(&mut *tx)
-                .await?;
-            } else {
-                // Unmeasured relogin: recover from non-ready states without wiping an active measured balance.
-                sqlx::query(
-                    "UPDATE worker_accounts
-                     SET label = $3,
-                         account_fingerprint = CASE WHEN $4 <> '' THEN $4 ELSE account_fingerprint END,
-                         health = CASE WHEN health IN ('auth_expired', 'logged_out', 'loading', 'unavailable') THEN 'ready' ELSE health END,
-                         remaining_pct = CASE WHEN health IN ('auth_expired', 'logged_out', 'loading', 'unavailable') AND remaining_pct <= 0.0 THEN 100.0 ELSE remaining_pct END,
-                         updated_at = $5
-                     WHERE site_id = $1 AND id = $2",
-                )
-                .bind(self.site_id())
-                .bind(&snapshot.target_slot_id)
-                .bind(&final_label)
-                .bind(&fingerprint)
-                .bind(&now_str)
-                .execute(&mut *tx)
-                .await?;
-            }
+            sqlx::query(
+                "UPDATE worker_accounts
+                 SET label = $3,
+                     account_fingerprint = CASE WHEN $4 <> '' THEN $4 ELSE account_fingerprint END,
+                     health = $5,
+                     remaining_pct = $6,
+                     reset_at = $7,
+                     quota_hint = $8,
+                     updated_at = $9,
+                     quota_groups_json = $10, probe_started_at = $11
+                 WHERE site_id = $1 AND id = $2",
+            )
+            .bind(self.site_id())
+            .bind(&snapshot.target_slot_id)
+            .bind(&final_label)
+            .bind(&fingerprint)
+            .bind(health)
+            .bind(remaining_pct)
+            .bind(&reset_at)
+            .bind(&quota_hint)
+            .bind(&now_str)
+            .bind(&groups_json)
+            .bind(&probe_at)
+            .execute(&mut *tx)
+            .await?;
         } else {
             let init_policy = snapshot
                 .initial_local_policy
@@ -3320,8 +3360,8 @@ impl FederationEngine {
                     (id, site_id, origin_site, worker_address, harness, owner_address,
                      custodian_address, label, account_fingerprint, health, remaining_pct,
                      reset_at, quota_hint, local_policy, team_ids_json, external_policy,
-                     created_at, updated_at)
-                 VALUES ($1, $2, $2, $3, $4, $5, NULL, $6, $7, $8, $9, $10, $11, $12, $13, 'local_only', $14, $14)",
+                     created_at, updated_at, quota_groups_json, probe_started_at)
+                 VALUES ($1, $2, $2, $3, $4, $5, NULL, $6, $7, $8, $9, $10, $11, $12, $13, 'local_only', $14, $14, $15, $16)",
             )
             .bind(&snapshot.target_slot_id)
             .bind(self.site_id())
@@ -3330,13 +3370,15 @@ impl FederationEngine {
             .bind(snapshot.creator_address.as_canonical())
             .bind(&final_label)
             .bind(&fingerprint)
-            .bind(&health)
+            .bind(health)
             .bind(remaining_pct)
             .bind(&reset_at)
             .bind(&quota_hint)
             .bind(init_policy)
             .bind(&init_teams_json)
             .bind(&now_str)
+            .bind(&groups_json)
+            .bind(&probe_at)
             .execute(&mut *tx)
             .await?;
         }
@@ -3456,138 +3498,33 @@ impl FederationEngine {
         let mut sync_targets: Vec<(WorkerAccountRow, Vec<SlotPeerDelegationDto>)> = Vec::new();
 
         let mut tx = self.db.begin_write().await?;
-        for rep in &req.reports {
-            let health = rep.health.trim();
-            if !is_valid_slot_health(health) || health == "logged_out" {
+        for mut rep in req.reports {
+            if !is_valid_slot_health(&rep.health) || rep.health == "logged_out" {
                 continue;
             }
+            // A quota read cannot prove that the credentials work for turns.
+            // Only the login completion transaction may clear auth_expired.
+            rep.normalize();
             let slot_id = rep.slot_id.trim();
-            if !rep.measured && matches!(health, "loading" | "unavailable") {
-                // Unmeasured loading/unavailable report: preserve existing remaining_pct/reset_at
-                // while updating health and diagnostic hint so admins can fix without losing quota history.
-                let res = sqlx::query(
-                    "UPDATE worker_accounts
-                     SET health = $3,
-                         quota_hint = COALESCE($4, quota_hint),
-                         updated_at = $5
-                     WHERE site_id = $1
-                       AND origin_site = $1
-                       AND id = $2
-                       AND LOWER(harness) = LOWER($6)
-                       AND health <> 'logged_out'",
-                )
-                .bind(self.site_id())
-                .bind(slot_id)
-                .bind(health)
-                .bind(&rep.quota_hint)
-                .bind(&now_str)
-                .bind(harness)
-                .execute(&mut *tx)
-                .await?;
-                if res.rows_affected() > 0 {
-                    updated += 1;
-                    if let Some(slot) = self.load_worker_account_row_tx(&mut tx, slot_id).await?
-                        && slot.external_policy == "share_control"
-                    {
-                        let delegs = self.load_slot_delegations_tx(&mut tx, &slot.id).await?;
-                        if !delegs.is_empty() {
-                            sync_targets.push((slot, delegs));
-                        }
-                    }
-                }
-                continue;
-            }
-            if !rep.measured && health == "ready" {
-                // Local credential-only probe (`measured = false`): never clobber a known
-                // measured percentage or an active `exhausted` cooldown whose `reset_at` has not passed.
-                let Some(existing) = self.load_worker_account_row_tx(&mut tx, slot_id).await? else {
-                    continue;
-                };
-                if existing.origin_site != self.site_id()
-                    || !existing.harness.eq_ignore_ascii_case(harness)
-                    || existing.health == "logged_out"
-                {
-                    continue;
-                }
-                let cooldown_expired = existing.health == "exhausted"
-                    && existing
-                        .reset_at
-                        .as_deref()
-                        .and_then(|r| DateTime::parse_from_rfc3339(r).ok())
-                        .is_some_and(|dt| dt.with_timezone(&Utc) <= now_dt);
-                let recovering_from_non_ready = matches!(
-                    existing.health.as_str(),
-                    "loading" | "unavailable" | "auth_expired"
-                );
-                if !recovering_from_non_ready && !cooldown_expired {
-                    continue;
-                }
-                let restored_pct = if cooldown_expired || existing.remaining_pct <= 0.0 {
-                    100.0
-                } else {
-                    existing.remaining_pct.clamp(0.0, 100.0)
-                };
-                let restored_reset = if cooldown_expired {
-                    None
-                } else {
-                    existing.reset_at.clone()
-                };
-                let res = sqlx::query(
-                    "UPDATE worker_accounts
-                     SET remaining_pct = $3,
-                         reset_at = $4,
-                         health = 'ready',
-                         quota_hint = $6,
-                         updated_at = $5
-                     WHERE site_id = $1 AND origin_site = $1 AND id = $2 AND health <> 'logged_out'",
-                )
-                .bind(self.site_id())
-                .bind(slot_id)
-                .bind(restored_pct)
-                .bind(&restored_reset)
-                .bind(&now_str)
-                .bind(&rep.quota_hint)
-                .execute(&mut *tx)
-                .await?;
-                if res.rows_affected() > 0 {
-                    updated += 1;
-                    if let Some(slot) = self.load_worker_account_row_tx(&mut tx, slot_id).await?
-                        && slot.external_policy == "share_control"
-                    {
-                        let delegs = self.load_slot_delegations_tx(&mut tx, &slot.id).await?;
-                        if !delegs.is_empty() {
-                            sync_targets.push((slot, delegs));
-                        }
-                    }
-                }
-                continue;
-            }
-
-            let pct = rep.remaining_pct.clamp(0.0, 100.0);
             let res = sqlx::query(
                 "UPDATE worker_accounts
-                 SET remaining_pct = $3,
-                     reset_at = $4,
-                     quota_hint = CASE
-                         WHEN $5 = 'ready' AND health IN ('loading', 'unavailable', 'auth_expired') THEN $6
-                         ELSE COALESCE($6, quota_hint)
-                     END,
-                     health = $5,
-                     updated_at = $7
-                 WHERE site_id = $1
-                   AND origin_site = $1
-                   AND id = $2
-                   AND LOWER(harness) = LOWER($8)
-                   AND health <> 'logged_out'",
+                 SET remaining_pct = COALESCE($3, remaining_pct),
+                     reset_at = $4, health = $5, quota_hint = $6, updated_at = $7,
+                     quota_groups_json = $9, probe_started_at = $10
+                 WHERE site_id = $1 AND origin_site = $1 AND id = $2
+                   AND LOWER(harness) = LOWER($8) AND health NOT IN ('logged_out', 'auth_expired')
+                   AND (probe_started_at IS NULL OR probe_started_at < $10)",
             )
             .bind(self.site_id())
             .bind(slot_id)
-            .bind(pct)
+            .bind(rep.remaining_pct)
             .bind(&rep.reset_at)
-            .bind(health)
+            .bind(&rep.health)
             .bind(&rep.quota_hint)
             .bind(&now_str)
             .bind(harness)
+            .bind(to_json(&rep.quota_groups)?)
+            .bind(rep.probe_started_at.map(dt_to_iso))
             .execute(&mut *tx)
             .await?;
 
@@ -3859,6 +3796,7 @@ impl FederationEngine {
             remaining_pct: slot.remaining_pct.clamp(0.0, 100.0),
             reset_at: slot.reset_at.clone(),
             quota_hint: slot.quota_hint.clone(),
+            quota_groups: slot.quota_groups.clone(),
             default_model: cached_default_model,
             models: cached_models,
             issued_at: Utc::now(),
@@ -4032,8 +3970,8 @@ impl FederationEngine {
                         (id, site_id, origin_site, worker_address, harness, owner_address,
                          custodian_address, label, account_fingerprint, health, remaining_pct,
                          reset_at, quota_hint, local_policy, team_ids_json, external_policy,
-                         created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '', $9, $10, $11, $12, $13, $14, 'local_only', $15, $15)
+                         created_at, updated_at, quota_groups_json)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '', $9, $10, $11, $12, $13, $14, 'local_only', $15, $15, $16)
                      ON CONFLICT (site_id, id) DO UPDATE SET
                         origin_site = excluded.origin_site,
                         worker_address = excluded.worker_address,
@@ -4045,6 +3983,7 @@ impl FederationEngine {
                         remaining_pct = excluded.remaining_pct,
                         reset_at = excluded.reset_at,
                         quota_hint = excluded.quota_hint,
+                        quota_groups_json = excluded.quota_groups_json,
                         local_policy = excluded.local_policy,
                         team_ids_json = excluded.team_ids_json,
                         external_policy = 'local_only',
@@ -4065,6 +4004,7 @@ impl FederationEngine {
                 .bind(&local_policy)
                 .bind(&team_ids_json)
                 .bind(&now_str)
+                .bind(to_json(&payload.quota_groups)?)
                 .execute(&mut *tx)
                 .await?;
 

@@ -1,3 +1,4 @@
+import { accountQuota } from '../../lib/accountQuota';
 import { memo, useId, useMemo } from 'react';
 import { InlineLoading, InlineNotification, TextInput } from '@carbon/react';
 import { DropdownField, SuggestionField } from '../../components/DropdownField';
@@ -31,7 +32,11 @@ export function getMatchingWorkerAccountSlots(
 }
 
 export function isSlotSelectableForSpawn(slot: WorkerAccountSlot): boolean {
-  return slot.health === 'ready' && slot.remainingPct > 0 && slot.viewerAccess === 'allow';
+  return slot.health === 'ready' && slot.remainingPct != null && slot.remainingPct > 0 && slot.viewerAccess === 'allow';
+}
+
+function hasModelQuota(slot: WorkerAccountSlot, model?: string | null) {
+  return !model || !slot.availableModels || slot.availableModels.includes(model);
 }
 
 export interface SpawnAgentFieldsProps {
@@ -81,9 +86,10 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
     () => getMatchingWorkerAccountSlots(workerAccounts, workerAddress, workerResources),
     [workerAccounts, workerAddress, workerResources],
   );
+  const requestedModel = model.trim() || selectedWorker?.defaultModel;
   const readyAllowedCount = useMemo(
-    () => matchingSlots.filter(isSlotSelectableForSpawn).length,
-    [matchingSlots],
+    () => matchingSlots.filter((slot) => isSlotSelectableForSpawn(slot) && hasModelQuota(slot, requestedModel)).length,
+    [matchingSlots, requestedModel],
   );
   const supportedModels = useMemo(
     () => getSupportedModelsForHarness(selectedWorker?.harness ?? 'codex', selectedWorker?.defaultModel, [], selectedWorker?.models),
@@ -138,7 +144,7 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
           options={[
             ['', t('spawnAgentAccountSlotAuto', { count: readyAllowedCount })],
             ...matchingSlots.map((slot): [string, string, boolean] => {
-              const selectable = isSlotSelectableForSpawn(slot);
+              const selectable = isSlotSelectableForSpawn(slot) && hasModelQuota(slot, requestedModel);
               const reason = selectable
                 ? null
                 : slot.health === 'logged_out'
@@ -149,18 +155,20 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
                       ? t('spawnAgentSlotReasonUnavailable')
                       : slot.health === 'auth_expired'
                         ? t('spawnAgentSlotReasonAuthExpired')
-                        : slot.health === 'exhausted' || slot.remainingPct <= 0
+                        : slot.health === 'exhausted' || !slot.remainingPct || !hasModelQuota(slot, requestedModel)
                           ? t('spawnAgentSlotReasonExhausted')
                           : slot.viewerAccess === 'borrowable'
                             ? t('spawnAgentSlotReasonBorrow')
                             : slot.viewerAccess === 'denied'
                               ? t('spawnAgentSlotReasonOwnerOnly')
                               : null;
-              const base = t('spawnAgentAccountSlotOption', {
-                label: slot.label,
-                pct: Math.max(0, Math.min(100, Math.round(slot.remainingPct))),
-                owner: parseIdentityAddress(slot.ownerAddress).name || slot.ownerAddress,
-              });
+              const owner = parseIdentityAddress(slot.ownerAddress).name || slot.ownerAddress;
+              const quota = accountQuota(slot);
+              const base = !quota
+                ? t('spawnAgentUnknownQuotaOption', { label: slot.label, owner })
+                : quota.summary
+                  ? t('spawnAgentGroupedQuotaOption', { label: slot.label, groups: quota.summary, owner })
+                  : t('spawnAgentAccountSlotOption', { label: slot.label, owner, pct: quota.pct });
               return [slot.id, reason ? `${base} ${reason}` : base, !selectable];
             }),
           ]}
@@ -185,7 +193,12 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
           label={t('spawnAgentModelLabel')}
           value={model}
           disabled={supportedModels.length === 0}
-          onChange={(value) => { onModelChange(value); onReasoningEffortChange(''); }}
+          onChange={(value) => {
+            onModelChange(value);
+            onReasoningEffortChange('');
+            const slot = matchingSlots.find((s) => s.id === accountSlotId);
+            if (slot && !hasModelQuota(slot, value)) onAccountSlotIdChange?.('');
+          }}
           placeholder={supportedModels[0]?.id ?? t('spawnAgentModelPlaceholder')}
           options={supportedModels.map((opt) => [opt.id, opt.displayName ?? opt.id])}
         />

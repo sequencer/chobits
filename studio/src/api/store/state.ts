@@ -1,4 +1,4 @@
-import { createApprovalWrites } from '../approvalWrites';
+import { createSnapshotWrites } from '../snapshotWrites';
 import { useBrowserTheme } from '../../lib/browserPreferences';
 import { useMemo, useReducer, useState } from 'react';
 import type {
@@ -152,7 +152,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
   // React keeps setters and reducer dispatchers stable for the lifetime of this provider.
   const updates = useMemo(() => ({
     setStreamReconnecting, setPeeringEnabled, setAigisOrigin, setBabylonOrigin, setServiceReadiness, setIsSiteAdmin, setActionErrors, setWorkspaceFileErrorByThread, setResourceShares,
-    setApprovalHistory, setWorkerResources, setWorkerAccounts, setTeams, setCronjobs, setCronjobModalState,
+    setApprovalHistory, setWorkerResources, setTeams, setCronjobs, setCronjobModalState,
     setSecrets, setGitCloneHistory, setThreadRepositoriesByThread, setThemeState, setViewerState, setSites, setIdentities, setProjects, setThreads,
     dispatchNavigation, setDashboardExpandedPane, setSettingsSection, setActiveThreadId, setScrollTargetSeq, setThreadFocusSeqState,
     setTimelineFilterState, setRightPanelOpen, setRightPanelMode, setFileBrowserOpenState,
@@ -161,7 +161,7 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     setEditorWordWrapState, setCompareSideBySideState, setComposerAttachmentsByThread, setReplyTargetByThread,
     setComposerQuotesByThread, setComposerQuoteModeByThread, setComposerFocusRequestByThread, setSkippedWakeByThread, setWikiByProject,
     setActiveWikiSlugByProject, setWikiDraftMode, setWikiDraftGroup, setWikiDraftTitle, setWikiDraftBody,
-    setUserPinnedByViewer, setCollapsedProjectsByViewer, setUserThreadDraftsByViewer, ...createApprovalWrites(setExecutionHolds, setInvitations),
+    setUserPinnedByViewer, setCollapsedProjectsByViewer, setUserThreadDraftsByViewer, ...createSnapshotWrites(setExecutionHolds, setInvitations, setWorkerAccounts),
     setCompletionModel, setExecutionGatePolicy, setIdentityPopoverState, setSiteConsoleOpenState,
     setNewThreadModalOpen, setNewThreadDefaultProjectId, setSpawnAgentModalOpen, setSpawnAgentOriginThreadId,
     setLastAgentRename, setNewProjectModalOpenState,

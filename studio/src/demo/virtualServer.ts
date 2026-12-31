@@ -1748,7 +1748,7 @@ export class DemoVirtualServer {
     }
     if (method === 'POST' && sub[1] === 'probe') {
       if (slot.health === 'logged_out') return err(409, 'Logged-out account slots cannot be probed');
-      Object.assign(slot, { health: 'ready', remainingPct: slot.remainingPct > 0 ? slot.remainingPct : 100, updatedAt: nowIso() });
+      Object.assign(slot, { health: 'ready', remainingPct: slot.remainingPct != null && slot.remainingPct > 0 ? slot.remainingPct : 100, updatedAt: nowIso() });
       this.emitAccounts(); return ok({ ok: true, slotId: slot.id });
     }
     if (method === 'POST' && sub[1] === 'borrow') {

@@ -1268,6 +1268,17 @@ pub struct WorkerCatalogEntry {
     pub models: Vec<HarnessModelSpec>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaGroup {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_prefixes: Vec<String>,
+    pub name: String,
+    pub window: String,
+    pub remaining_pct: f64,
+    #[serde(default)]
+    pub reset_at: Option<String>,
+}
+
 /// Unsigned peer worker account slot sync payload signed under `"chobits/slot-sync/v3"`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerSlotSyncPayload {
@@ -1288,6 +1299,8 @@ pub struct PeerSlotSyncPayload {
     pub reset_at: Option<String>,
     #[serde(default)]
     pub quota_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_groups: Vec<QuotaGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

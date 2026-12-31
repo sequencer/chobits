@@ -1,3 +1,4 @@
+import { showRunInConversation } from './runStatus';
 import { threadActivity } from './threadActivity';
 import { buildReplyTree, countReplyChains, postIndex, treeChildren, type ReplyTree } from './replyTree';
 import { matchesThreadIdentity, type ExecutionGateHold, type Thread, type ThreadEventItem, type ThreadPostItem, type ThreadRunItem } from '../types/models';
@@ -402,7 +403,7 @@ export function buildThreadStreamData(
     for (const [seq, runs] of runsBySeq) {
       const index = postIndex(posts, seq);
       if (index < 0) orphanRuns.push(...runs);
-      else if (runs.some((r) => r.status === 'running')) attention.add(index);
+      else if (runs.some(showRunInConversation)) attention.add(index);
     }
     for (const hold of holds) {
       if (!matchesThreadIdentity(thread, hold)) continue;
@@ -464,7 +465,7 @@ export function buildThreadStreamData(
   for (const [seq, runs] of runsBySeq) {
     if (activeSeqSet.has(seq)) continue;
     if (foldedSeqSet.has(seq)) {
-      for (const r of runs) if (r.status === 'running') orphanRuns.push(r);
+      for (const r of runs) if (showRunInConversation(r)) orphanRuns.push(r);
     } else {
       orphanRuns.push(...runs);
     }
@@ -513,7 +514,7 @@ export function buildThreadStreamData(
       causalParentSeqs: Array.from(parentSet), causalChildSeqs: [], nonAdjacentChildSeqs: [], foldedPosts,
       ...(foldedParentLinkSeq != null ? { foldedParentLinkSeq } : {}),
     };
-    if (post.unhandledMentionFor?.length || entry.runs.some((r) => r.status === 'running') ||
+    if (post.unhandledMentionFor?.length || entry.runs.some(showRunInConversation) ||
         entry.holds.some((h) => h.status === 'pending')) attention.push(index);
     entries.push(entry);
     entryBySeq.set(post.seq, entry);
@@ -660,7 +661,7 @@ export function buildStreamUnits(data: ThreadStreamData, options: BuildStreamUni
     const index = data.attention[i]!;
     if (index >= start) continue;
     const { post, runs, holds } = data.entryAt(index);
-    if (runs.some((r) => r.status === 'running') || holds.some((h) => h.status === 'pending') ||
+    if (runs.some(showRunInConversation) || holds.some((h) => h.status === 'pending') ||
         (viewer && post.unhandledMentionFor?.includes(viewer))) indexes.add(index);
   }
 
@@ -716,7 +717,7 @@ export function buildStreamUnits(data: ThreadStreamData, options: BuildStreamUni
     const prevHadSub = Boolean(
       prevEntry && (prevEntry.holds.length > 0 || (includeAllActivity
         ? prevEntry.runs.length > 0 || prevEntry.events.length > 0
-        : prevEntry.runs.some((r) => r.status === 'running'))),
+        : prevEntry.runs.some(showRunInConversation))),
     );
     const isRef = referenceRows.length > 0;
     const isAdj = prevEntry !== null && !isRef && post.inReplyTo === prevEntry.post.seq;

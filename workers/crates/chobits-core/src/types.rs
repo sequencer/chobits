@@ -85,6 +85,8 @@ pub fn serialized_utf8_json_bytes<T: Serialize>(obj: &T) -> usize {
     encode_checkpoint_json(obj).len()
 }
 
+pub fn probe_start() -> chrono::DateTime<Utc> { Utc::now() }
+
 pub fn utc_now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
@@ -848,14 +850,29 @@ fn default_true_bool() -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SlotBalanceReport {
-    pub slot_id: String,
+pub struct QuotaGroup {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_prefixes: Vec<String>,
+    pub name: String,
+    pub window: String,
     pub remaining_pct: f64,
+    #[serde(default)]
+    pub reset_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlotBalanceReport {
+    pub probe_started_at: chrono::DateTime<Utc>,
+    pub slot_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_pct: Option<f64>,
     #[serde(default)]
     pub reset_at: Option<String>,
     pub health: SlotHealth,
     #[serde(default)]
     pub quota_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_groups: Vec<QuotaGroup>,
     /// `true` when `remaining_pct` comes from a live upstream quota/error observation;
     /// `false` when only local credential presence was verified (must not clobber measured quota).
     #[serde(default = "default_true_bool")]
@@ -863,15 +880,8 @@ pub struct SlotBalanceReport {
 }
 
 impl SlotBalanceReport {
-    pub fn unmeasured_ready(slot_id: impl Into<String>) -> Self {
-        Self {
-            slot_id: slot_id.into(),
-            remaining_pct: 100.0,
-            reset_at: None,
-            health: SlotHealth::Ready,
-            quota_hint: None,
-            measured: false,
-        }
+    pub fn quota_unknown(slot_id: impl Into<String>) -> Self {
+        crate::build_unavailable_balance_report(&slot_id.into(), "No quota measurement available")
     }
 }
 

@@ -309,6 +309,42 @@ async function openDropdown(content: ReactNode, testId: string) {
 }
 
 describe('WorkerAccountsSection & TeamsSection', () => {
+  it('requires re-login after authentication fails even with an old balance', () => {
+    const slot = { ...TEST_SLOTS[0]!, health: 'auth_expired' as const, remainingPct: 95 };
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <StudioProvider initialBootstrap={{ ...BASE_BOOTSTRAP, workerAccounts: [slot] }}>
+          <WorkerAccountsSection query="" onOpenLogin={vi.fn()} />
+        </StudioProvider>
+      </I18nProvider>,
+    );
+    expect(html).toContain('认证失败，已停止分配任务');
+    expect(html).not.toContain('95%');
+    expect(html).not.toContain('recheck-slot-btn-');
+    expect(isSlotSelectableForSpawn(slot)).toBe(false);
+  });
+
+  it('shows each agy model group with its own meter and optional reset', () => {
+    const slot = {
+      ...TEST_SLOTS[0]!, harness: 'agy', remainingPct: 90,
+      quotaHint: 'diagnostic only',
+      quotaGroups: [
+        { name: 'Gemini', window: 'weekly (rolling)', remainingPct: 0, resetAt: '2027-01-10T12:15:00Z' },
+        { name: 'Claude and GPT', window: '5h', remainingPct: 90 },
+      ],
+    };
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <StudioProvider initialBootstrap={{ ...BASE_BOOTSTRAP, workerAccounts: [slot] }}>
+          <WorkerAccountsSection query="" onOpenLogin={vi.fn()} />
+        </StudioProvider>
+      </I18nProvider>,
+    );
+    expect(html.match(/cb-wa-quota-pct/g)).toHaveLength(2);
+    expect(html).toMatch(/Gemini \(weekly \(rolling\)\).*?剩余 0%.*?2027-01-.*?Claude and GPT \(5h\).*?剩余 90%/);
+    expect(html).not.toContain('diagnostic only');
+  });
+
   it('renders account slots with remainingPct meters, owner/custodian badges, 4-tier policy selector, and strict borrow button visibility', async () => {
     const { container, options } = await openDropdown(
       <I18nProvider>
@@ -607,6 +643,7 @@ describe('Loading/Unavailable slots and unready agent mention gating', () => {
       label: 'alice-timeout',
       health: 'unavailable',
       remainingPct: 75,
+      quotaGroups: [{ name: "Other", window: "5h", remainingPct: 75 }],
       quotaHint: 'Timed out waiting for agy interactive prompt',
     };
     const bootstrap = {
@@ -624,6 +661,7 @@ describe('Loading/Unavailable slots and unready agent mention gating', () => {
 
     expect(acctHtml).toContain('data-testid="worker-account-loading-slot-loading"');
     expect(acctHtml).toContain('Fetching models, efforts, and quota...');
+    expect(acctHtml).not.toContain('75%');
     expect(acctHtml).toContain('Timed out waiting for agy interactive prompt');
     expect(acctHtml).toContain('data-testid="recheck-slot-btn-slot-unavailable"');
 
@@ -647,6 +685,7 @@ describe('Loading/Unavailable slots and unready agent mention gating', () => {
       'agent-account-slot-select',
     );
     const disabled = options.filter((item) => item.getAttribute('aria-disabled') === 'true');
+    expect(disabled.map((item) => item.textContent).join('')).not.toContain('%');
     expect(disabled.map((item) => item.textContent)).toEqual([
       expect.stringContaining('[正在加载模型与额度]'),
       expect.stringContaining('[不可用]'),

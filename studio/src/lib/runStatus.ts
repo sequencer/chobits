@@ -24,6 +24,14 @@ export const RUN_STATUS_INDICATOR: Record<string, RunIndicatorKind> = {
   uncertain: 'caution-major',
 };
 
+export function isRunFailure(run: ThreadRunItem): boolean {
+  return RUN_STATUS_INDICATOR[run.status] === 'failed';
+}
+
+export function showRunInConversation(run: ThreadRunItem): boolean {
+  return run.status === 'running' || isRunFailure(run);
+}
+
 export const ACTIVITY_STATUS_INDICATOR: Record<string, RunIndicatorKind> = {
   running: 'in-progress',
   error: 'failed',

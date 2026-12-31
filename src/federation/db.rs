@@ -555,6 +555,24 @@ impl FedDb {
             }
         }
 
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('worker_accounts') WHERE name = 'probe_started_at')",
+        ).fetch_one(&mut *tx).await? {
+            sqlx::query("ALTER TABLE worker_accounts ADD COLUMN probe_started_at TEXT")
+                .execute(&mut *tx).await?;
+        }
+
+        let has_quota_groups: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('worker_accounts') WHERE name = 'quota_groups_json')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if !has_quota_groups {
+            sqlx::query("ALTER TABLE worker_accounts ADD COLUMN quota_groups_json TEXT NOT NULL DEFAULT '[]'")
+                .execute(&mut *tx)
+                .await?;
+        }
+
         // Append-only post edits (`sql/010_post_edits.sql`) and edit-aware wake/run/hold columns.
         sqlx::raw_sql(include_str!("../../sql/010_post_edits.sql"))
             .execute(&mut *tx)

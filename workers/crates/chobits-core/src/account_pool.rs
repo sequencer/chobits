@@ -505,6 +505,21 @@ pub struct ParsedRateLimit {
     pub quota_hint: Option<String>,
 }
 
+impl ParsedRateLimit {
+    pub fn into_report(self, slot_id: &str) -> SlotBalanceReport {
+        SlotBalanceReport {
+            probe_started_at: chrono::Utc::now(),
+            slot_id: slot_id.to_owned(),
+            remaining_pct: Some(self.remaining_pct),
+            reset_at: self.reset_at,
+            health: self.health,
+            quota_groups: Vec::new(),
+            quota_hint: self.quota_hint,
+            measured: true,
+        }
+    }
+}
+
 fn format_window_label(window_minutes: Option<u64>, fallback_name: &str) -> String {
     if let Some(mins) = window_minutes {
         if mins == 0 {
@@ -521,7 +536,7 @@ fn format_window_label(window_minutes: Option<u64>, fallback_name: &str) -> Stri
     fallback_name.to_owned()
 }
 
-fn parse_reset_timestamp(val: Option<&Value>) -> Option<String> {
+pub fn parse_reset_timestamp(val: Option<&Value>) -> Option<String> {
     let v = val?;
     if let Some(s) = v.as_str() {
         let trimmed = s.trim();
@@ -806,118 +821,6 @@ pub fn parse_codex_rate_limits(val: &Value) -> Option<ParsedRateLimit> {
     })
 }
 
-/// Parse `agy usage --json` output into a normalized `ParsedRateLimit`.
-pub fn parse_agy_usage_json(val: &Value) -> Option<ParsedRateLimit> {
-    let groups = val
-        .get("command")
-        .and_then(|c| c.get("data"))
-        .and_then(|d| d.get("groups"))
-        .or_else(|| val.get("groups"))
-        .and_then(Value::as_array)?;
-
-    struct GroupQuota {
-        name: String,
-        window: String,
-        remaining_pct: f64,
-        reset_at: Option<String>,
-    }
-
-    let mut parsed_groups: Vec<GroupQuota> = Vec::new();
-    for g in groups {
-        let Some(g_obj) = g.as_object() else {
-            continue;
-        };
-        let g_name = g_obj
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Quota");
-        let Some(buckets) = g_obj.get("buckets").and_then(Value::as_array) else {
-            continue;
-        };
-        let mut group_min: Option<GroupQuota> = None;
-        for b in buckets {
-            let Some(b_obj) = b.as_object() else {
-                continue;
-            };
-            let Some(frac) = b_obj.get("remaining_fraction").and_then(Value::as_f64) else {
-                continue;
-            };
-            let pct = (frac * 100.0).clamp(0.0, 100.0);
-            let win = b_obj
-                .get("window")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("quota")
-                .to_owned();
-            let reset_at = parse_reset_timestamp(b_obj.get("reset_time"));
-            let candidate = GroupQuota {
-                name: g_name.to_owned(),
-                window: win,
-                remaining_pct: pct,
-                reset_at,
-            };
-            if group_min
-                .as_ref()
-                .is_none_or(|cur| candidate.remaining_pct < cur.remaining_pct)
-            {
-                group_min = Some(candidate);
-            }
-        }
-        if let Some(gm) = group_min {
-            parsed_groups.push(gm);
-        }
-    }
-
-    if parsed_groups.is_empty() {
-        return None;
-    }
-
-    let all_exhausted = parsed_groups.iter().all(|g| g.remaining_pct <= 0.0);
-    let bottleneck_idx = parsed_groups
-        .iter()
-        .enumerate()
-        .filter(|(_, g)| all_exhausted || g.remaining_pct > 0.0)
-        .min_by(|(_, a), (_, b)| {
-            a.remaining_pct
-                .partial_cmp(&b.remaining_pct)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-
-    let remaining_pct = (parsed_groups[bottleneck_idx].remaining_pct * 10.0).round() / 10.0;
-    let reset_at = parsed_groups[bottleneck_idx]
-        .reset_at
-        .clone()
-        .or_else(|| parsed_groups.iter().find_map(|g| g.reset_at.clone()));
-
-    let hint_parts: Vec<String> = parsed_groups
-        .iter()
-        .map(|g| {
-            let pct = (g.remaining_pct * 10.0).round() / 10.0;
-            if (pct - pct.trunc()).abs() < 0.05 {
-                format!("{} ({}): {:.0}% left", g.name, g.window, pct)
-            } else {
-                format!("{} ({}): {:.1}% left", g.name, g.window, pct)
-            }
-        })
-        .collect();
-
-    Some(ParsedRateLimit {
-        remaining_pct: if all_exhausted { 0.0 } else { remaining_pct },
-        reset_at,
-        health: if all_exhausted {
-            SlotHealth::Exhausted
-        } else {
-            SlotHealth::Ready
-        },
-        quota_hint: Some(hint_parts.join(" · ")),
-    })
-}
-
 /// Parse Anthropic's `/api/oauth/usage` JSON payload into a normalized [`ParsedRateLimit`].
 pub fn parse_anthropic_oauth_usage_json(val: &Value) -> Option<ParsedRateLimit> {
     let obj = val.as_object()?;
@@ -1070,14 +973,7 @@ pub fn probe_anthropic_oauth_usage_at(
     let body = resp.text().ok()?;
     let val: Value = serde_json::from_str(&body).ok()?;
     let parsed = parse_anthropic_oauth_usage_json(&val)?;
-    Some(SlotBalanceReport {
-        slot_id: slot_id.to_owned(),
-        remaining_pct: parsed.remaining_pct,
-        reset_at: parsed.reset_at,
-        health: parsed.health,
-        quota_hint: parsed.quota_hint,
-        measured: true,
-    })
+    Some(parsed.into_report(slot_id))
 }
 
 /// Parse an Anthropic `GET /v1/models` JSON response into [`HarnessModelSpec`] items.
@@ -1224,11 +1120,16 @@ pub fn probe_anthropic_models_at(
 }
 
 const RATE_LIMIT_MARKERS: &[&str] = &[
-    "429",
     "usage_limit_reached",
-    "rate_limit_exceeded",
     "usage limit",
     "quota exceeded",
+    "quota exhausted",
+    "quota_exhausted",
+    "quota limit",
+    "rate_limit_exceeded",
+    "rate_limit_reached",
+    "rate_limited",
+    "quota_exceeded",
     "too many requests",
     "rate limit",
     "resource_exhausted",
@@ -1237,7 +1138,7 @@ const RATE_LIMIT_MARKERS: &[&str] = &[
 ];
 
 const AUTH_EXPIRED_MARKERS: &[&str] = &[
-    "401",
+    "missing bearer or basic authentication",
     "unauthorized",
     "token expired",
     "token_expired",
@@ -1254,13 +1155,17 @@ const AUTH_EXPIRED_MARKERS: &[&str] = &[
 /// Return `true` when an error/stderr string indicates an upstream rate-limit or quota exhaustion.
 pub fn is_rate_limit_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
-    RATE_LIMIT_MARKERS.iter().any(|m| lower.contains(m))
+    static LIMIT_CODE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(?:429|rate_limit)\b").unwrap());
+    LIMIT_CODE.is_match(&lower) || RATE_LIMIT_MARKERS.iter().any(|m| lower.contains(m))
 }
 
 /// Return `true` when an error/stderr string indicates expired or invalid authentication credentials.
 pub fn is_auth_expired_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
-    AUTH_EXPIRED_MARKERS.iter().any(|m| lower.contains(m))
+    static UNAUTHORIZED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b401\b").unwrap());
+    UNAUTHORIZED.is_match(&lower) || AUTH_EXPIRED_MARKERS.iter().any(|m| lower.contains(m))
 }
 
 static ISO_TS_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1320,10 +1225,12 @@ pub fn is_timeout_or_unavailable_error(msg: &str) -> bool {
 pub fn build_loading_balance_report(slot_id: &str, detail: &str) -> SlotBalanceReport {
     let trimmed = detail.trim();
     SlotBalanceReport {
+        probe_started_at: chrono::Utc::now(),
         slot_id: slot_id.to_owned(),
-        remaining_pct: 0.0,
+        remaining_pct: None,
         reset_at: None,
         health: SlotHealth::Loading,
+        quota_groups: Vec::new(),
         quota_hint: (!trimmed.is_empty()).then(|| truncate_valid_utf8(trimmed, 240)),
         measured: false,
     }
@@ -1332,10 +1239,12 @@ pub fn build_loading_balance_report(slot_id: &str, detail: &str) -> SlotBalanceR
 pub fn build_unavailable_balance_report(slot_id: &str, err_msg: &str) -> SlotBalanceReport {
     let trimmed = err_msg.trim();
     SlotBalanceReport {
+        probe_started_at: chrono::Utc::now(),
         slot_id: slot_id.to_owned(),
-        remaining_pct: 0.0,
+        remaining_pct: None,
         reset_at: None,
         health: SlotHealth::Unavailable,
+        quota_groups: Vec::new(),
         quota_hint: (!trimmed.is_empty()).then(|| truncate_valid_utf8(trimmed, 240)),
         measured: false,
     }
@@ -1344,10 +1253,12 @@ pub fn build_unavailable_balance_report(slot_id: &str, err_msg: &str) -> SlotBal
 pub fn build_exhausted_balance_report(slot_id: &str, err_msg: &str) -> SlotBalanceReport {
     let trimmed = err_msg.trim();
     SlotBalanceReport {
+        probe_started_at: chrono::Utc::now(),
         slot_id: slot_id.to_owned(),
-        remaining_pct: 0.0,
+        remaining_pct: Some(0.0),
         reset_at: extract_retry_reset_at(trimmed),
         health: SlotHealth::Exhausted,
+        quota_groups: Vec::new(),
         quota_hint: (!trimmed.is_empty()).then(|| truncate_valid_utf8(trimmed, 160)),
         measured: true,
     }
@@ -1356,10 +1267,12 @@ pub fn build_exhausted_balance_report(slot_id: &str, err_msg: &str) -> SlotBalan
 pub fn build_auth_expired_balance_report(slot_id: &str, err_msg: &str) -> SlotBalanceReport {
     let trimmed = err_msg.trim();
     SlotBalanceReport {
+        probe_started_at: chrono::Utc::now(),
         slot_id: slot_id.to_owned(),
-        remaining_pct: 0.0,
+        remaining_pct: None,
         reset_at: None,
         health: SlotHealth::AuthExpired,
+        quota_groups: Vec::new(),
         quota_hint: (!trimmed.is_empty()).then(|| truncate_valid_utf8(trimmed, 160)),
         measured: true,
     }
@@ -1368,10 +1281,12 @@ pub fn build_auth_expired_balance_report(slot_id: &str, err_msg: &str) -> SlotBa
 pub fn build_logged_out_balance_report(slot_id: &str, detail: &str) -> SlotBalanceReport {
     let trimmed = detail.trim();
     SlotBalanceReport {
+        probe_started_at: chrono::Utc::now(),
         slot_id: slot_id.to_owned(),
-        remaining_pct: 0.0,
+        remaining_pct: None,
         reset_at: None,
         health: SlotHealth::LoggedOut,
+        quota_groups: Vec::new(),
         quota_hint: (!trimmed.is_empty()).then(|| truncate_valid_utf8(trimmed, 160)),
         measured: true,
     }
@@ -2255,43 +2170,7 @@ where
             return;
         }
 
-        // Pre-fetch real models + efforts and quota for the promoted slot.
-        let models_ok = self.sync_harness_models_force(Some(&target_home));
-        let final_report = if !models_ok {
-            self.has_unhealthy_slot.store(true, Ordering::Release);
-            build_unavailable_balance_report(
-                target_slot_id,
-                "Pre-fetch failed: worker could not fetch model list; periodic check will retry",
-            )
-        } else if inspected.balance.measured {
-            inspected.balance
-        } else {
-            match self
-                .adapter
-                .verify_and_inspect_slot(&target_home, target_slot_id)
-            {
-                Ok(info) => info.balance,
-                Err(err) => {
-                    let msg = err.to_string();
-                    self.has_unhealthy_slot.store(true, Ordering::Release);
-                    if is_auth_expired_error(&msg) {
-                        build_auth_expired_balance_report(target_slot_id, &msg)
-                    } else {
-                        build_unavailable_balance_report(target_slot_id, &msg)
-                    }
-                }
-            }
-        };
-        if matches!(
-            final_report.health,
-            SlotHealth::Loading | SlotHealth::Unavailable | SlotHealth::AuthExpired
-        ) {
-            self.has_unhealthy_slot.store(true, Ordering::Release);
-        }
-        let _ = self.client.report_slot_balances(&BatchBalanceReportRequest {
-            harness: self.config.harness_name.clone(),
-            reports: vec![final_report],
-        });
+        self.handle_probe_slot(target_slot_id);
     }
 
     fn handle_submit_login_code(&self, login_id: &str, code: Option<&str>, confirm: bool) {
@@ -2362,17 +2241,20 @@ where
         );
     }
 
-    fn handle_probe_slot(&self, slot_id: &str) {
-        let Ok(valid_slot) = validate_slot_id(slot_id) else {
-            return;
-        };
-        let report = match resolve_slot_home(&self.config, &self.config.harness_name, valid_slot) {
+    fn inspect_balance(&self, valid_slot: &str, refresh_models: bool) -> SlotBalanceReport {
+        let started = chrono::Utc::now();
+        let mut report = match resolve_slot_home(&self.config, &self.config.harness_name, valid_slot) {
             Ok(home) if !slot_home_has_credentials(&home) => {
-                build_logged_out_balance_report(valid_slot, "Slot credentials missing")
+                build_unavailable_balance_report(valid_slot, "Slot credentials missing")
             }
             Ok(home) => match self.adapter.verify_and_inspect_slot(&home, valid_slot) {
+                Ok(info) if info.balance.health == SlotHealth::AuthExpired => info.balance,
                 Ok(info) => {
-                    let models_ok = self.sync_harness_models_force(Some(&home));
+                    let models_ok = if refresh_models {
+                        self.sync_harness_models_force(Some(&home))
+                    } else {
+                        self.has_reported_models() || self.sync_harness_models(Some(&home))
+                    };
                     if !models_ok {
                         build_unavailable_balance_report(
                             valid_slot,
@@ -2391,8 +2273,17 @@ where
                     }
                 }
             },
-            Err(err) => build_logged_out_balance_report(valid_slot, &err.to_string()),
+            Err(err) => build_unavailable_balance_report(valid_slot, &err.to_string()),
         };
+        report.probe_started_at = started;
+        report
+    }
+
+    fn handle_probe_slot(&self, slot_id: &str) {
+        let Ok(valid_slot) = validate_slot_id(slot_id) else {
+            return;
+        };
+        let report = self.inspect_balance(valid_slot, true);
         if matches!(
             report.health,
             SlotHealth::Loading | SlotHealth::Unavailable | SlotHealth::AuthExpired
@@ -2435,47 +2326,12 @@ where
             let Ok(valid_slot) = validate_slot_id(&name) else {
                 continue;
             };
-            let home = entry.path().join("home");
-            if !slot_home_has_credentials(&home) {
-                reports.push(build_logged_out_balance_report(
-                    valid_slot,
-                    "Slot credentials missing",
-                ));
-                continue;
-            }
-            match self.adapter.verify_and_inspect_slot(&home, valid_slot) {
-                Ok(info) => {
-                    let models_ok = if !self.has_reported_models() {
-                        self.sync_harness_models(Some(&home))
-                    } else {
-                        true
-                    };
-                    if !models_ok {
-                        any_unhealthy = true;
-                        reports.push(build_unavailable_balance_report(
-                            valid_slot,
-                            "Model catalog unavailable; retrying periodically",
-                        ));
-                    } else {
-                        if matches!(
-                            info.balance.health,
-                            SlotHealth::Loading | SlotHealth::Unavailable | SlotHealth::AuthExpired
-                        ) {
-                            any_unhealthy = true;
-                        }
-                        reports.push(info.balance);
-                    }
-                }
-                Err(err) => {
-                    any_unhealthy = true;
-                    let msg = err.to_string();
-                    if is_auth_expired_error(&msg) {
-                        reports.push(build_auth_expired_balance_report(valid_slot, &msg));
-                    } else {
-                        reports.push(build_unavailable_balance_report(valid_slot, &msg));
-                    }
-                }
-            }
+            let report = self.inspect_balance(valid_slot, false);
+            any_unhealthy |= matches!(
+                report.health,
+                SlotHealth::Loading | SlotHealth::Unavailable | SlotHealth::AuthExpired
+            );
+            reports.push(report);
         }
         self.has_unhealthy_slot
             .store(any_unhealthy, Ordering::Release);
@@ -2925,7 +2781,12 @@ mod tests {
         assert!(is_rate_limit_error("HTTP 429 usage_limit_reached: try again in 15 minutes"));
         assert!(is_rate_limit_error("Rate limit exceeded"));
         assert!(!is_rate_limit_error("Thread not found"));
+        assert!(!is_rate_limit_error("failed at 12:04:10.429123Z"));
+        assert!(is_rate_limit_error("HTTP 429"));
         assert!(is_auth_expired_error("401 Unauthorized: token expired"));
+        assert!(is_auth_expired_error("unexpected status 401"));
+        assert!(!is_auth_expired_error("request id: req_401af70"));
+        assert!(!is_auth_expired_error("failed at 12:04:10.401123Z"));
         assert!(extract_retry_reset_at("Rate limit hit; try again in 10 minutes").is_some());
         assert_eq!(
             extract_retry_reset_at("Resets at 2026-12-23T20:00:00Z").as_deref(),
@@ -3113,12 +2974,14 @@ mod tests {
                     account_fingerprint: fp,
                     suggested_label: label,
                     balance: SlotBalanceReport {
+                        probe_started_at: chrono::Utc::now(),
                         slot_id: slot_id.to_owned(),
-                        remaining_pct: 100.0,
+                        remaining_pct: Some(100.0),
                         reset_at: None,
                         health: SlotHealth::Ready,
+                        quota_groups: Vec::new(),
                         quota_hint: None,
-                        measured: false,
+                        measured: true,
                     },
                 })
             }
@@ -3465,10 +3328,12 @@ exit 1
                     account_fingerprint: "fp-1".to_owned(),
                     suggested_label: Some("alice".to_owned()),
                     balance: SlotBalanceReport {
+                        probe_started_at: chrono::Utc::now(),
                         slot_id: slot_id.to_owned(),
-                        remaining_pct: 82.0,
+                        remaining_pct: Some(82.0),
                         reset_at: None,
                         health: SlotHealth::Ready,
+                        quota_groups: Vec::new(),
                         quota_hint: Some("82% left".to_owned()),
                         measured: true,
                     },
@@ -3600,7 +3465,7 @@ exit 1
         let bals = api.balances.lock().unwrap();
         let last_bal = &bals.last().unwrap().reports[0];
         assert_eq!(last_bal.health, SlotHealth::Ready);
-        assert_eq!(last_bal.remaining_pct, 82.0);
+        assert_eq!(last_bal.remaining_pct, Some(82.0));
         assert!(!mgr.has_unhealthy_slot());
     }
 

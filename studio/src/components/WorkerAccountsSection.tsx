@@ -10,6 +10,7 @@ import { Login, Logout, Renew, Send, Share } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
 import { parseIdentityAddress } from '../api/wakePlan';
 import { formatVisibleAddress } from '../lib/identityPrettifier';
+import { accountQuota } from '../lib/accountQuota';
 import { formatLocalDateTime } from '../lib/localTime';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
 import { useI18n, useSliceT } from '../i18n/index';
@@ -55,8 +56,6 @@ const healthToIndicatorKind = (health: SlotHealth): 'succeeded' | 'failed' | 'ca
 
 const quotaMeterStatus = (pct: number, health: SlotHealth): 'success' | 'warning' | 'danger' =>
   health === 'logged_out' || health === 'exhausted' || health === 'unavailable' || pct < 15 ? 'danger' : health === 'auth_expired' || health === 'loading' || pct < 40 ? 'warning' : 'success';
-
-const clampPct = (pct: number): number => (Number.isFinite(pct) ? Math.max(0, Math.min(100, Math.round(pct))) : 0);
 
 export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query, onOpenLogin }: WorkerAccountsSectionProps): JSX.Element {
   const { viewer, peeringEnabled, sites, identities, workerResources, workerAccounts, teams } = useStudioSelector(
@@ -181,7 +180,8 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
       {filteredSlots.length > 0 ? (
         <ul className="cb-site-grid">
           {filteredSlots.map((slot) => {
-            const pct = clampPct(slot.remainingPct);
+            const quota = accountQuota(slot);
+            const groups = quota?.groups ?? [];
             const isDelegated = Boolean(localSite && slot.originSite !== localSite);
             const isHomeSite = !localSite || slot.originSite === localSite;
             const borrowState = borrowStateBySlot[slot.id];
@@ -203,7 +203,7 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
                     <IconIndicator kind={healthToIndicatorKind(slot.health)} label={t(HEALTH_KEY[slot.health])} />
                   </div>
 
-                  {slot.health === 'exhausted' && slot.resetAt && (
+                  {!groups.length && slot.health === 'exhausted' && slot.resetAt && (
                     <div className="cb-wa-reset-note">{t('workerAccountsResetAt', { time: formatLocalDateTime(slot.resetAt) })}</div>
                   )}
 
@@ -211,14 +211,36 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
                     <div className="cb-wa-quota-block" data-testid={`worker-account-loading-${slot.id}`}>
                       <InlineLoading description={slot.quotaHint || t('workerAccountsLoadingQuota')} />
                     </div>
+                  ) : groups.length > 0 ? (
+                    <div className="cb-modal-stack-sm">
+                      {groups.map((group, index) => (
+                        <div className="cb-wa-quota-block" key={index}>
+                          <div className="cb-wa-quota-head">
+                            <strong>{group.name} ({group.window})</strong>
+                            <span className="cb-wa-quota-pct">{t('workerAccountsRemainingPct', { pct: group.remainingPct })}</span>
+                          </div>
+                          <CarbonQuotaMeter label={group.name} percent={group.remainingPct} status={quotaMeterStatus(group.remainingPct, 'ready')} height="28px" />
+                          {group.resetAt && (
+                            <div className="cb-wa-quota-usage">{t('workerAccountsResetAt', { time: formatLocalDateTime(group.resetAt) })}</div>
+                          )}
+                        </div>
+                      ))}
+                      <span className="cb-wa-quota-usage">{t('workerAccountsUsageMeta', { turns: slot.activeTurnCount ?? 0, agents: slot.boundAgentCount ?? 0 })}</span>
+                    </div>
                   ) : (
                     <div className="cb-wa-quota-block">
-                      <div className="cb-wa-quota-head">
-                        <span className="cb-wa-quota-pct">{t('workerAccountsRemainingPct', { pct })}</span>
-                        <span className="cb-wa-quota-usage">{t('workerAccountsUsageMeta', { turns: slot.activeTurnCount ?? 0, agents: slot.boundAgentCount ?? 0 })}</span>
-                      </div>
-                      <CarbonQuotaMeter label={slot.label} percent={pct} status={quotaMeterStatus(pct, slot.health)} height="28px" />
-                      {slot.health === 'unavailable' ? (
+                      {quota && (
+                        <>
+                          <div className="cb-wa-quota-head">
+                            <span className="cb-wa-quota-pct">{t('workerAccountsRemainingPct', { pct: quota.pct })}</span>
+                            <span className="cb-wa-quota-usage">{t('workerAccountsUsageMeta', { turns: slot.activeTurnCount ?? 0, agents: slot.boundAgentCount ?? 0 })}</span>
+                          </div>
+                          <CarbonQuotaMeter label={slot.label} percent={quota.pct} status={quotaMeterStatus(quota.pct, slot.health)} height="28px" />
+                        </>
+                      )}
+                      {slot.health === 'auth_expired' ? (
+                        <InlineNotification kind="error" lowContrast hideCloseButton title={t('workerAccountsReauthHint')} />
+                      ) : slot.health === 'unavailable' ? (
                         <InlineNotification
                           kind="error"
                           lowContrast
@@ -227,7 +249,7 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
                           subtitle={t('workerAccountsUnavailableAdminHint')}
                         />
                       ) : (
-                        slot.quotaHint && <div className="cb-modal-mono cb-modal-helper">{slot.quotaHint}</div>
+                        quota && slot.quotaHint && <div className="cb-modal-mono cb-modal-helper">{slot.quotaHint}</div>
                       )}
                     </div>
                   )}
@@ -412,7 +434,7 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
 
                   {slot.canLogout && isHomeSite && (
                     <div className="cb-site-card-footer-end">
-                      {slot.health !== 'logged_out' && (
+                      {slot.health !== 'logged_out' && slot.health !== 'auth_expired' && (
                         <Button
                           kind="tertiary"
                           size="sm"

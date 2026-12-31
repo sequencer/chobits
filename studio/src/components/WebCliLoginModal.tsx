@@ -1,3 +1,4 @@
+import { accountQuota } from '../lib/accountQuota';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type JSX, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -293,6 +294,7 @@ export const WebCliLoginModal = memo(function WebCliLoginModal({
     () => (committedSlot ? (workerAccounts.find((s) => s.id === committedSlot.id) ?? committedSlot) : null),
     [committedSlot, workerAccounts],
   );
+  const quota = liveCommittedSlot && accountQuota(liveCommittedSlot);
   const challenge = session?.challenge ?? null;
   const safeAuthUrl = useMemo(() => sanitizeExternalAuthUrl(challenge?.authUrl), [challenge?.authUrl]);
   const deviceCode = challenge?.deviceCode?.trim() || null;
@@ -414,6 +416,8 @@ export const WebCliLoginModal = memo(function WebCliLoginModal({
         <div className="cb-connect-verified-card" data-testid="web-login-verified-slot">
           {liveCommittedSlot.health === 'loading' ? (
             <InlineLoading description={t('webLoginPrefetchLoadingHint')} />
+          ) : liveCommittedSlot.health === 'auth_expired' ? (
+            <InlineNotification kind="error" lowContrast hideCloseButton title={t('workerAccountsReauthHint')} />
           ) : liveCommittedSlot.health === 'unavailable' ? (
             <InlineNotification
               kind="warning"
@@ -430,8 +434,8 @@ export const WebCliLoginModal = memo(function WebCliLoginModal({
           )}
           <span className="cb-connect-verified-meta">
             {liveCommittedSlot.resourceAddress}
-            {liveCommittedSlot.health === 'ready'
-              ? ` · ${t('workerAccountsRemainingPct', { pct: Math.max(0, Math.min(100, Math.round(liveCommittedSlot.remainingPct))) })}`
+            {quota
+              ? ` · ${quota.summary || t('workerAccountsRemainingPct', { pct: quota.pct })}`
               : ''}
           </span>
         </div>

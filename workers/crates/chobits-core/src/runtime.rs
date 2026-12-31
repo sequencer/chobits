@@ -91,7 +91,7 @@ pub trait HarnessAdapter: Send + Sync {
         Ok(InspectedSlotAuth {
             account_fingerprint: sha256_hex(&format!("{}:{slot_id}", self.harness_name())),
             suggested_label: None,
-            balance: SlotBalanceReport::unmeasured_ready(slot_id),
+            balance: SlotBalanceReport::quota_unknown(slot_id),
         })
     }
 

@@ -1188,6 +1188,29 @@ fields are truncated. Set `CHOBITS_AGY_TRANSPORT=pipe` or
 Antigravity pipe mode resume with `--conversation <session_id>` and omit bare
 `--print`.
 
+#### Account balance reports
+
+Send the UTC RFC 3339 `probe_started_at` of each slot observation, including
+failures. A shared quota uses `remaining_pct` in [0, 100]. Independent quotas
+use `quota_groups` instead. Each group carries `name`, `window`,
+`remaining_pct`, optional `reset_at` and the applicable `model_prefixes`.
+An empty prefix list applies to every model. Only the server ranks slots.
+A credential check without a measurement reports `unavailable` with a
+diagnostic in `quota_hint`. No client parses that text as a balance.
+Report a provider authentication failure (HTTP 401) as `auth_expired` for
+the bound slot and omit the balance. Preserve the turn failure for the user.
+
+For example, Antigravity reports the limiting window of each group.
+A rate-limited turn fails and triggers a fresh usage probe.
+
+```json
+{"slot_id":"slot-example","health":"ready","measured":true,
+ "probe_started_at":"2026-12-31T09:00:00Z","quota_groups":[
+   {"name":"Gemini Models","model_prefixes":["gemini-"],"window":"weekly","remaining_pct":0},
+   {"name":"Claude and GPT models","model_prefixes":["claude-","gpt-"],"window":"5h","remaining_pct":90}
+ ]}
+```
+
 ### 5.4 Ephemeral side queries
 
 Use the server-issued `metadata.wake_mode`. Ordinary turns use `thread_wake`.

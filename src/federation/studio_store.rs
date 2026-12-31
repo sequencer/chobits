@@ -7148,6 +7148,12 @@ impl FederationEngine {
         .fetch_optional(&mut *wtx)
         .await?;
 
+        let selected = self.select_or_validate_slot_for_spawn_tx(
+            &mut wtx, &requester.address, None, &Address::from_str(&chosen.address)?,
+            &chosen.harness, model_id, req.account_slot_id.as_deref(),
+            chosen.site != self.site_id(), Utc::now(),
+        ).await?;
+
         sqlx::query(
             "INSERT INTO thread_agent_reservations (
                 id, site_id, home_site, thread_id, agent_id, address, name, display_name,
@@ -7171,7 +7177,7 @@ impl FederationEngine {
         .bind(model_id)
         .bind(effort.as_deref())
         .bind(sandbox_mode)
-        .bind(req.account_slot_id.as_deref().unwrap_or(""))
+        .bind(selected.map(|slot| slot.slot_id).unwrap_or_default())
         .bind(req.reason.as_deref().unwrap_or(""))
         .bind(requester.address.as_canonical())
         .bind(req_membership_id.as_deref())
@@ -7300,6 +7306,7 @@ impl FederationEngine {
                 None,
                 &parsed_worker_addr,
                 &prepared.harness,
+                &prepared.model,
                 prepared.account_slot_id.as_deref(),
                 false,
                 Utc::now(),

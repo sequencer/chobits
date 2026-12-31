@@ -44,8 +44,8 @@ export interface UseStudioEventStreamInput {
   session: AuthenticatedSession | undefined;
   shouldLoadInitialWorkspace: boolean;
   initialThreadId: string;
-  beginApprovalRead: StudioUpdates['beginApprovalRead'];
-  applyBootstrap: (data: StudioBootstrapResponse, approvals: ReturnType<StudioUpdates['beginApprovalRead']>) => void;
+  beginSnapshotRead: StudioUpdates['beginSnapshotRead'];
+  applyBootstrap: (data: StudioBootstrapResponse, snapshotWrites: ReturnType<StudioUpdates['beginSnapshotRead']>) => void;
   onSessionSwitch?: (nextBootstrap: StudioBootstrapResponse) => void;
   loadThreadWorkspace: (threadId: string, force?: boolean) => Promise<void>;
   loadThreadRepositories: (threadId: string, force?: boolean) => Promise<void>;
@@ -73,7 +73,7 @@ export function useStudioEventStream({
   session,
   shouldLoadInitialWorkspace,
   initialThreadId,
-  beginApprovalRead,
+  beginSnapshotRead,
   applyBootstrap,
   onSessionSwitch,
   loadThreadWorkspace,
@@ -109,26 +109,26 @@ export function useStudioEventStream({
       });
     };
 
-    const handleBootstrapSnapshot = (data: StudioBootstrapResponse, approvals = beginApprovalRead()) => {
+    const handleBootstrapSnapshot = (data: StudioBootstrapResponse, snapshotWrites = beginSnapshotRead()) => {
       if (cancelled) return;
       if (data.viewer && !sameIdentity(data.viewer, session.viewer) && onSessionSwitch) {
         onSessionSwitch(data);
         return;
       }
-      applyBootstrap(data, approvals);
+      applyBootstrap(data, snapshotWrites);
     };
 
     const recovery = createStreamRecovery({
       onRestoring: setStreamReconnecting,
       refreshHolds: async () => {
-        const approvals = beginApprovalRead();
+        const snapshotWrites = beginSnapshotRead();
         const holds = await api.apiListGateHolds('pending');
-        if (!cancelled) approvals.setExecutionHolds(holds);
+        if (!cancelled) snapshotWrites.setExecutionHolds(holds);
       },
       refreshAll: async () => {
-        const approvals = beginApprovalRead();
+        const snapshotWrites = beginSnapshotRead();
         const data = await api.fetchStudioBootstrap();
-        handleBootstrapSnapshot(data, approvals);
+        handleBootstrapSnapshot(data, snapshotWrites);
       },
       refreshThread: async (threadId) => {
         if (!cancelled) await refreshThreadDetail(threadId);
@@ -345,10 +345,11 @@ export function useStudioEventStream({
         if (list) {
           setWorkerAccounts(list);
         } else {
+          const write = beginSnapshotRead();
           void api
             .fetchWorkerAccounts()
             .then((a) => {
-              if (!cancelled && Array.isArray(a)) setWorkerAccounts(a);
+              if (!cancelled && Array.isArray(a)) write.setWorkerAccounts(a);
             })
             .catch((err) => {
               console.warn('Failed to refresh worker accounts:', err);
@@ -569,7 +570,9 @@ export function useStudioEventStream({
           );
         }
         if (Array.isArray(p.workerResources)) setWorkerResources(p.workerResources);
-        if (Array.isArray(p.workerAccounts)) setWorkerAccounts(p.workerAccounts);
+        if (Array.isArray(p.workerAccounts)) {
+          setWorkerAccounts(p.workerAccounts);
+        }
         if (Array.isArray(p.teams)) setTeams(p.teams);
         if (p.approvalRecord?.id) setApprovalHistory((prev) => upsertById(prev, p.approvalRecord!, true));
         if (p.thread) applyThreadSnapshot(p.thread);
@@ -607,7 +610,7 @@ export function useStudioEventStream({
       closeSse();
     };
   }, [
-    beginApprovalRead,
+    beginSnapshotRead,
     applyBootstrap,
     initialThreadId,
     refreshThreadDetail,

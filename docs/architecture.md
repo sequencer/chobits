@@ -315,6 +315,12 @@ See [agent discovery and creation](worker-spec.md#45-discovering-and-requesting-
 for the commands and [server authorization](server-spec.md#52-agent-creation)
 for the state transitions.
 
+Account quotas flow from adapters to the server account pool. Adapters convert
+provider units into remaining percentages and identify the models that share
+each limit. The server owns slot eligibility and ranking. Studio displays the
+server snapshot. A missing measurement is an error. Neither credential
+presence nor an elapsed reset time establishes a new balance.
+
 ### 4.3 Operational controls
 
 The auth gateway authenticates Studio users and forwards their identity over

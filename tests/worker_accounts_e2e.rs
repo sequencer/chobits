@@ -800,6 +800,52 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
 }
 
 #[tokio::test]
+async fn unauthorized_slot_stays_out_of_rotation_until_relogin() {
+    let (_dir, engine, url) = spawn_test_site("site-auth", &["codex"]).await;
+    let worker = publish_codex_worker(&engine).await.as_canonical();
+    engine.ensure_human_user("idp", "sub-alice", "alice", "Alice").await.unwrap();
+    let http = reqwest::Client::new();
+    let thread = create_thread_id(&http, &url, "sub-alice", "Authentication").await;
+    let fingerprint = "a".repeat(64);
+    let (_, login) = complete_web_login(&http, &url, "sub-alice", &worker,
+        "expired", &fingerprint, 95.0).await;
+    let slot = login["committed_slot_id"].as_str().unwrap();
+    let post = |path: &str| http.post(format!("{url}/api/v1/studio/{path}"))
+        .header("x-auth-issuer", "idp").header("x-auth-subject", "sub-alice");
+    let spawn = |id: Option<&str>| post("agents").json(&json!({
+        "threadId": thread, "workerAddress": worker, "name": "auth-test", "accountSlotId": id
+    }));
+
+    for (health, pct, time, changed) in [
+        ("auth_expired", None, "2026-12-31T00:00:01Z", 1),
+        ("unavailable", None, "2026-12-31T00:00:02Z", 0),
+        ("ready", Some(100.0), "2026-12-31T00:00:03Z", 0),
+    ] {
+        let result: Value = http.post(format!("{url}/worker/v1/accounts/balance"))
+            .bearer_auth(WORKER_TOKEN)
+            .json(&json!({"harness":"codex","reports":[{
+                "slot_id":slot,"health":health,"remaining_pct":pct,"probe_started_at":time
+            }]})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(result["updated"], changed);
+    }
+    for id in [None, Some(slot)] {
+        assert_eq!(spawn(id).send().await.unwrap().status(), StatusCode::CONFLICT);
+    }
+    let session: Value = post("worker-accounts/login-sessions")
+        .json(&json!({"workerAddress":worker,"reloginSlotId":slot}))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(session["targetSlotId"], slot);
+    let login_id = session["id"].as_str().unwrap();
+    http.post(format!("{url}/worker/v1/accounts/login/{login_id}/complete"))
+        .bearer_auth(WORKER_TOKEN)
+        .json(&json!({"outcome":"completed","target_slot_id":slot,
+            "account_fingerprint":fingerprint,
+            "balance":{"slot_id":slot,"health":"ready","remaining_pct":55.0}
+        })).send().await.unwrap().error_for_status().unwrap();
+    spawn(None).send().await.unwrap().error_for_status().unwrap();
+}
+
+#[tokio::test]
 async fn auto_balance_scoring_explicit_slot_claimed_turn_and_balance_updates() {
     let (_dir, engine, url) = spawn_test_site("site-bal", &["codex"]).await;
     let worker_addr = publish_codex_worker(&engine).await;
@@ -844,7 +890,6 @@ async fn auto_balance_scoring_explicit_slot_claimed_turn_and_balance_updates() {
             "threadId": th_id,
             "name": "auto-1",
             "workerAddress": worker_addr.as_canonical(),
-            "accountSlotId": slot_b,
         }))
         .send()
         .await
@@ -1049,7 +1094,7 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
             "harness": "codex",
-            "reports": [{ "slot_id": slot_id, "remaining_pct": 66.5, "health": "ready", "quota_hint": "5h: 66.5%" }]
+            "reports": [{ "slot_id": slot_id, "remaining_pct": 66.5, "health": "ready", "quota_groups": [{"name": "Other", "window": "weekly (rolling)", "remaining_pct": 66.5}] }]
         }))
         .send()
         .await
@@ -1066,6 +1111,7 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
         .await
         .unwrap();
     assert_eq!(b_slots_after[0]["remainingPct"], json!(66.5));
+    assert_eq!(b_slots_after[0]["quotaGroups"][0]["window"], "weekly (rolling)");
 
     // 4. Bob cannot logout or re-delegate on site-b (403), but CAN set site-b's localPolicy.
     let bob_bad_logout = http
@@ -1210,7 +1256,7 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
 }
 
 #[tokio::test]
-async fn unmeasured_balance_probe_preserves_measured_quota_and_worker_models_federate() {
+async fn unmeasured_balance_probe_hides_historical_quota_and_worker_models_federate() {
     let (_dir_a, engine_a, url_a) = spawn_test_site("site-a", &["codex"]).await;
     let (_dir_b, engine_b, url_b) = spawn_test_site("site-b", &["codex"]).await;
 
@@ -1299,7 +1345,8 @@ async fn unmeasured_balance_probe_preserves_measured_quota_and_worker_models_fed
         .json()
         .await
         .unwrap();
-    assert_eq!(a_slots[0]["remainingPct"], json!(14.0));
+    assert!(a_slots[0]["remainingPct"].is_null());
+    assert_eq!(a_slots[0]["health"], "unavailable");
 
     // 2. Delegate slot to Bob on site-b, then report real Codex models + efforts from worker on site-a.
     let patch_a = http
@@ -1649,7 +1696,7 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
                 "isDefault": true,
                 "reasoningEfforts": ["low", "medium", "high"],
                 "defaultReasoningEffort": "high",
-            }]
+            }, {"id":"claude-test","reasoningEfforts":["high"]}]
         }))
         .send()
         .await
@@ -1662,9 +1709,12 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
             "harness": "agy",
             "reports": [{
                 "slot_id": slot_id,
-                "remaining_pct": 75.0,
+                "probe_started_at": "2026-12-31T00:00:02Z",
                 "health": "ready",
-                "quota_hint": "75% remaining",
+                "quota_groups": [
+                    {"name":"Other", "model_prefixes":["claude-"], "window":"weekly (rolling)", "remaining_pct":0.0, "reset_at":"2020-01-01T00:00:00Z"},
+                    {"name":"Gemini", "model_prefixes":["gemini-"], "window":"5h", "remaining_pct":75.0}
+                ],
                 "measured": true,
             }]
         }))
@@ -1673,6 +1723,37 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
         .unwrap()
         .error_for_status()
         .unwrap();
+
+    // An older periodic batch must not overwrite the fresh probe.
+    http.post(format!("{url}/worker/v1/accounts/balance"))
+        .bearer_auth(WORKER_TOKEN)
+        .json(&json!({"harness":"agy", "reports":[{
+            "slot_id":slot_id, "probe_started_at":"2026-12-31T00:00:01Z",
+            "health":"exhausted", "remaining_pct":0
+        }]}))
+        .send().await.unwrap().error_for_status().unwrap();
+
+    let slots: Value = http.get(format!("{url}/api/v1/studio/worker-accounts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(slots[0]["quotaGroups"][0]["window"], "weekly (rolling)");
+    assert_eq!(slots[0]["quotaGroups"][1]["remainingPct"], 75.0);
+
+    assert_eq!(slots[0]["availableModels"], json!(["gemini-4-neon-high"]));
+    // The elapsed reset time alone cannot restore a depleted model.
+    for explicit in [None, Some(slot_id.as_str())] {
+        let blocked = http.post(format!("{url}/api/v1/studio/agents"))
+            .header("x-auth-issuer", "idp")
+            .header("x-auth-subject", "sub-alice")
+            .json(&json!({
+                "threadId": th_id, "workerAddress": worker_addr.as_canonical(),
+                "accountSlotId": explicit, "name": "blocked-model",
+                "model": "claude-test", "reasoningEffort": "high"
+            }))
+            .send().await.unwrap();
+        assert_eq!(blocked.status(), StatusCode::CONFLICT, "{}", blocked.text().await.unwrap());
+    }
 
     // 5. Spawn agent on ready slot.
     let agent: Value = http
@@ -1704,6 +1785,7 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
             "harness": "agy",
             "reports": [{
                 "slot_id": slot_id,
+                "probe_started_at":"2026-12-31T00:00:03Z",
                 "remaining_pct": 0.0,
                 "health": "unavailable",
                 "quota_hint": "Timed out waiting for agy interactive prompt",
@@ -1726,8 +1808,9 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
         .json()
         .await
         .unwrap();
+    assert_eq!(slots_unavail[0]["quotaGroups"], json!([]));
     assert_eq!(slots_unavail[0]["health"], "unavailable");
-    assert_eq!(slots_unavail[0]["remainingPct"], json!(75.0));
+    assert!(slots_unavail[0]["remainingPct"].is_null());
     assert!(
         slots_unavail[0]["quotaHint"]
             .as_str()
@@ -1778,6 +1861,7 @@ async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
             "harness": "agy",
             "reports": [{
                 "slot_id": slot_id,
+                "probe_started_at":"2026-12-31T00:00:04Z",
                 "remaining_pct": 72.0,
                 "health": "ready",
                 "quota_hint": null,

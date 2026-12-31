@@ -31,6 +31,23 @@ const TEST_BOOTSTRAP = {
 };
 
 describe('ThreadTimeline & Composer Carbon UX', () => {
+  it('keeps harness errors visible in conversation after a run stops', () => {
+    const base = INITIAL_THREADS.find((t) => t.id === 'th-42')!;
+    const thread = { ...base, items: [...base.items, {
+      type: 'run' as const, id: 'failed-run', runId: 'failed-run', agent: 'agy@laptop',
+      triggeredBySeq: 1, status: 'failed' as const, startedAt: '', duration: '1s',
+      summary: 'RESOURCE_EXHAUSTED: quota exceeded', events: [],
+    }] };
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <StudioProvider initialBootstrap={TEST_BOOTSTRAP}>
+          <ThreadTimeline thread={thread} />
+        </StudioProvider>
+      </I18nProvider>,
+    );
+    expect(html).toContain('RESOURCE_EXHAUSTED: quota exceeded');
+  });
+
   it('renders Thread #42 with continuous Carbon stream, reference elbow, adjacent reply spine, and docked composer', () => {
     const thread42 = INITIAL_THREADS.find((t) => t.id === 'th-42')!;
     const html = renderToStaticMarkup(

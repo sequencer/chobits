@@ -13,11 +13,11 @@ use chobits_core::{
     JsonStreamConfig, JsonStreamLine, MAX_FRAME_LINE_BYTES, PtyConfig, PtySession,
     SlotBalanceReport, TerminalKey, TranscriptTailer, TurnContext, TurnResult, TurnState,
     WarmChild, WarmSessionPool, WorkerConfig, WorkerError, WorkerRunUsage, WorkerStatusEvent,
-    build_auth_expired_balance_report, build_exhausted_balance_report,
+    build_auth_expired_balance_report,
     build_logged_out_balance_report, build_unavailable_balance_report, ensure_slot_home_dir,
     hash_slot_home_contents, is_auth_expired_error, is_rate_limit_error,
     is_timeout_or_unavailable_error, make_status_event, mask_email_or_label,
-    parse_agy_usage_json, read_json_stream_lines, realpath_best_effort,
+    read_json_stream_lines, realpath_best_effort,
     resolve_hook_relay_command, resolve_slot_home, sanitize_pty_prompt, sha256_hex,
     slot_home_has_credentials, truncate_valid_utf8, validate_slot_id, which,
     wipe_dir_contents_safe,
@@ -1001,6 +1001,100 @@ fn validate_effort_hint(ctx: &TurnContext) -> Result<Option<String>, String> {
     } else {
         Err(format!("Unsupported agy reasoning effort hint: {raw:?}"))
     }
+}
+
+fn parse_agy_usage_json(value: &Value) -> Option<Vec<chobits_core::QuotaGroup>> {
+    let groups = value.pointer("/command/data/groups").or_else(|| value.get("groups"))?.as_array()?;
+    if groups.is_empty() {
+        return None;
+    }
+    groups.iter().map(|group| {
+        let name = group.get("name")?.as_str()?.trim();
+        let model_prefixes = match name.to_ascii_lowercase().as_str() {
+            "gemini" | "gemini models" => vec!["gemini-".into()],
+            "other" | "claude and gpt models" => vec!["claude-".into(), "gpt-".into()],
+            _ => return None,
+        };
+        let mut limiting: Option<chobits_core::QuotaGroup> = None;
+        for bucket in group.get("buckets")?.as_array()? {
+            let fraction = bucket.get("remaining_fraction")?.as_f64()?;
+            if !(0.0..=1.0).contains(&fraction) {
+                return None;
+            }
+            let remaining_pct = (fraction * 10000.0).round() / 100.0;
+            let reset_at = chobits_core::parse_reset_timestamp(bucket.get("reset_time"));
+            if limiting.as_ref().is_none_or(|g| remaining_pct < g.remaining_pct ||
+                (remaining_pct == g.remaining_pct && reset_at > g.reset_at)) {
+                limiting = Some(chobits_core::QuotaGroup {
+                    name: name.to_owned(),
+                    model_prefixes: model_prefixes.clone(),
+                    window: bucket.get("window").and_then(Value::as_str).unwrap_or("quota").to_owned(),
+                    remaining_pct,
+                    reset_at,
+                });
+            }
+        }
+        limiting
+    }).collect()
+}
+
+fn agy_usage_balance(slot_id: &str, out: &[u8]) -> SlotBalanceReport {
+    let parse = |bytes: &[u8]| {
+        serde_json::from_slice::<Value>(bytes)
+            .ok()
+            .and_then(|val| parse_agy_usage_json(&val))
+    };
+    // Accept a pretty-printed document or a JSON event amid CLI diagnostics.
+    let parsed = parse(out).or_else(|| out.rsplit(|b| *b == b'\n').find_map(parse));
+    match parsed {
+        Some(quota_groups) => SlotBalanceReport {
+            probe_started_at: chobits_core::probe_start(),
+            slot_id: slot_id.to_owned(),
+            remaining_pct: None,
+            reset_at: None,
+            health: chobits_core::SlotHealth::Ready,
+            quota_groups,
+            quota_hint: None,
+            measured: true,
+        },
+        None => build_unavailable_balance_report(slot_id, "No valid quota data from agy usage"),
+    }
+}
+
+fn agy_failure_reason(reason: &str) -> bool {
+    matches!(reason, "ERROR" | "FAILED" | "NOT_FOUND") || is_rate_limit_error(reason)
+}
+
+fn agy_failure_summary(
+    status: &str,
+    reason: &str,
+    error: &str,
+    stderr: &str,
+    rc: i32,
+) -> Option<String> {
+    let reason = reason.to_ascii_uppercase();
+    if rc == 0 && error.is_empty() && !agy_failure_reason(status) && !agy_failure_reason(&reason) {
+        return None;
+    }
+    let detail = if error.is_empty() { stderr } else { error };
+    // Preserve the structured limit code even when the CLI only prints a generic detail.
+    if is_rate_limit_error(status) || is_rate_limit_error(&reason) {
+        let code = if is_rate_limit_error(status) {
+            status
+        } else {
+            &reason
+        };
+        return Some(if detail.is_empty() {
+            format!("agy stopped with {code}")
+        } else {
+            format!("{code}: {detail}")
+        });
+    }
+    Some(if detail.is_empty() {
+        format!("agy failed (status {status}, reason {reason}, exit {rc})")
+    } else {
+        detail.to_owned()
+    })
 }
 
 fn format_auth_failure_summary(auth_detail: &str, env: &HashMap<String, String>) -> String {
@@ -2022,14 +2116,48 @@ impl AgyWorkerAdapter {
         Ok(Some(home))
     }
 
-    fn report_slot_error_if_needed(ctx: &TurnContext, err_msg: &str) {
+    fn probe_usage(&self, slot_home: &Path, slot_id: &str) -> SlotBalanceReport {
+        let Some(bin) = which(&self.agy_bin) else {
+            return build_unavailable_balance_report(slot_id, "agy binary not found");
+        };
+        let mut env = self.scrubbed_env_for_child(None);
+        env.insert("HOME".into(), slot_home.to_string_lossy().into_owned());
+        let args = vec![
+            bin.to_string_lossy().into_owned(),
+            "usage".into(),
+            "--json".into(),
+        ];
+        let Ok(cmd) = self.cfg.harness_utility_command(&args, Some(slot_home)) else {
+            return build_unavailable_balance_report(slot_id, "Could not prepare agy usage");
+        };
+        match run_with_timeout(&cmd, &env, AGY_USAGE_PROBE_TIMEOUT, true) {
+            Ok(Some((status, out, _))) if status.success() => agy_usage_balance(slot_id, &out),
+            Ok(Some((_, _, err))) if is_auth_expired_error(&String::from_utf8_lossy(&err)) => {
+                build_auth_expired_balance_report(slot_id, "agy usage authentication failed")
+            }
+            Ok(Some((status, _, _))) => {
+                build_unavailable_balance_report(slot_id, &format!("agy usage failed ({status})"))
+            }
+            Ok(None) => build_unavailable_balance_report(slot_id, "agy usage timed out"),
+            Err(_) => build_unavailable_balance_report(slot_id, "Could not run agy usage"),
+        }
+    }
+
+    fn report_slot_error_if_needed(&self, ctx: &TurnContext, err_msg: &str) {
         let Some(slot_id) = ctx.account_slot_id.as_deref() else {
             return;
         };
-        if is_rate_limit_error(err_msg) {
-            ctx.report_slot_balance(build_exhausted_balance_report(slot_id, err_msg));
-        } else if is_auth_expired_error(err_msg) || is_auth_required_message(err_msg) {
+        if is_auth_expired_error(err_msg) || is_auth_required_message(err_msg) {
             ctx.report_slot_balance(build_auth_expired_balance_report(slot_id, err_msg));
+        } else if is_rate_limit_error(err_msg) {
+            // A turn error does not identify the affected model groups.
+            // Only the provider's usage snapshot can establish slot exhaustion.
+            if let Ok(home) = resolve_slot_home(&ctx.config, &self.harness_name, slot_id) {
+                let started = chobits_core::probe_start();
+                let mut report = self.probe_usage(&home, slot_id);
+                report.probe_started_at = started;
+                ctx.report_slot_balance(report);
+            }
         } else if is_timeout_or_unavailable_error(err_msg) {
             ctx.report_slot_balance(build_unavailable_balance_report(slot_id, err_msg));
         }
@@ -2235,36 +2363,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
             )
         };
 
-        let usage_cmd = vec![
-            resolved_bin.to_string_lossy().into_owned(),
-            "usage".to_owned(),
-            "--json".to_owned(),
-        ];
-        let usage_cmd = self.cfg.harness_utility_command(&usage_cmd, Some(slot_home))?;
-        let balance = run_with_timeout(&usage_cmd, &env, AGY_USAGE_PROBE_TIMEOUT, true)
-            .ok()
-            .flatten()
-            .and_then(|(st, out, _)| {
-                if !st.success() {
-                    return None;
-                }
-                let txt = String::from_utf8_lossy(&out);
-                txt.lines()
-                    .rev()
-                    .map(str::trim)
-                    .filter(|l| l.starts_with('{'))
-                    .find_map(|l| serde_json::from_str::<Value>(l).ok())
-            })
-            .and_then(|val| parse_agy_usage_json(&val))
-            .map(|parsed| SlotBalanceReport {
-                slot_id: slot_id.to_owned(),
-                remaining_pct: parsed.remaining_pct,
-                reset_at: parsed.reset_at,
-                health: parsed.health,
-                quota_hint: parsed.quota_hint,
-                measured: true,
-            })
-            .unwrap_or_else(|| SlotBalanceReport::unmeasured_ready(slot_id));
+        let balance = self.probe_usage(slot_home, slot_id);
 
         Ok(InspectedSlotAuth {
             account_fingerprint: fp,
@@ -2747,15 +2846,8 @@ impl HarnessAdapter for AgyWorkerAdapter {
             return TurnResult::cancelled(summary, ctx.make_binding(""));
         }
 
-        if matches!(res_status.as_str(), "ERROR" | "FAILED" | "NOT_FOUND") || rc != 0 {
-            let summary = if !res_err.is_empty() {
-                res_err
-            } else if !err_tail.is_empty() {
-                err_tail
-            } else {
-                format!("agy exited with code {rc}")
-            };
-            Self::report_slot_error_if_needed(ctx, &summary);
+        if let Some(summary) = agy_failure_summary(&res_status, &fin_reason, &res_err, &err_tail, rc) {
+            self.report_slot_error_if_needed(ctx, &summary);
             return TurnResult::failed(summary, ctx.make_binding(""));
         }
 
@@ -3180,7 +3272,7 @@ impl AgyWorkerAdapter {
                     } else {
                         tail
                     };
-                    Self::report_slot_error_if_needed(ctx, &summary);
+                    self.report_slot_error_if_needed(ctx, &summary);
                     cleanup.finish(make_release_key(&bound_sid), TurnState::Failed, true);
                     return TurnResult::failed(summary, ctx.make_binding(&bound_sid));
                 }
@@ -3192,7 +3284,7 @@ impl AgyWorkerAdapter {
                     } else {
                         format!("Timed out waiting for agy interactive prompt (screen: {tail})")
                     };
-                    Self::report_slot_error_if_needed(ctx, &summary);
+                    self.report_slot_error_if_needed(ctx, &summary);
                     cleanup.finish(make_release_key(&bound_sid), TurnState::Failed, true);
                     return TurnResult::failed(summary, ctx.make_binding(&bound_sid));
                 }
@@ -3560,12 +3652,8 @@ impl AgyWorkerAdapter {
                                 } else {
                                     err
                                 })
-                            } else if reason == "ERROR" || !err.is_empty() {
-                                StopOutcome::Failed(if err.is_empty() {
-                                    "agy stopped with ERROR".to_owned()
-                                } else {
-                                    err
-                                })
+                            } else if let Some(summary) = agy_failure_summary(&reason, "", &err, "", 0) {
+                                StopOutcome::Failed(summary)
                             } else {
                                 StopOutcome::Completed
                             });
@@ -3612,7 +3700,7 @@ impl AgyWorkerAdapter {
                         return TurnResult::cancelled(msg, ctx.make_binding(&final_sid));
                     }
                     StopOutcome::Failed(msg) => {
-                        Self::report_slot_error_if_needed(ctx, &msg);
+                        self.report_slot_error_if_needed(ctx, &msg);
                         cleanup.finish(make_release_key(&final_sid), TurnState::Failed, true);
                         return TurnResult::failed(msg, ctx.make_binding(&final_sid));
                     }
@@ -3687,7 +3775,7 @@ impl AgyWorkerAdapter {
                             "Timed out waiting for agy to start turn after submitting prompt (screen: {tail})"
                         )
                     };
-                    Self::report_slot_error_if_needed(ctx, &summary);
+                    self.report_slot_error_if_needed(ctx, &summary);
                     cleanup.finish(
                         make_release_key(&parse_state.observed_sid),
                         TurnState::Failed,
@@ -3748,7 +3836,7 @@ impl AgyWorkerAdapter {
                 } else {
                     format!("agy exited unexpectedly (code {rc_opt:?})")
                 };
-                Self::report_slot_error_if_needed(ctx, &summary);
+                self.report_slot_error_if_needed(ctx, &summary);
                 let final_sid = parse_state.observed_sid.clone();
                 cleanup.finish(make_release_key(&final_sid), TurnState::Failed, true);
                 return TurnResult::failed(summary, ctx.make_binding(&final_sid));
@@ -4094,10 +4182,9 @@ impl AgyWorkerAdapter {
                                         st.finished_reason = fin_raw;
                                     }
 
-                                    let is_err = matches!(
-                                        status_raw.as_str(),
-                                        "ERROR" | "FAILED" | "NOT_FOUND"
-                                    ) || !err_raw.is_empty();
+                                    let is_err = agy_failure_reason(&status_raw)
+                                        || agy_failure_reason(&st.finished_reason.to_ascii_uppercase())
+                                        || !err_raw.is_empty();
                                     let u = st.usage_acc.observe_agy_event_with_meta(
                                         &ev_name,
                                         &map,
@@ -4437,15 +4524,8 @@ impl AgyWorkerAdapter {
             return TurnResult::cancelled(summary, ctx.make_binding(&sid_final));
         }
 
-        if matches!(res_status.as_str(), "ERROR" | "FAILED" | "NOT_FOUND") || rc != 0 {
-            let summary = if !res_err.is_empty() {
-                res_err
-            } else if !err_tail.is_empty() {
-                err_tail
-            } else {
-                format!("agy exited with code {rc}")
-            };
-            Self::report_slot_error_if_needed(ctx, &summary);
+        if let Some(summary) = agy_failure_summary(&res_status, &fin_reason, &res_err, &err_tail, rc) {
+            self.report_slot_error_if_needed(ctx, &summary);
             return TurnResult::failed(summary, ctx.make_binding(&sid_final));
         }
 
@@ -4561,6 +4641,7 @@ mod tests {
 
     #[derive(Default)]
     struct MockServerState {
+        balances: Vec<SlotBalanceReport>,
         checkpoints: Vec<Value>,
         events: Vec<(String, f64)>,
         cancel_on_seq: Option<u64>,
@@ -4593,6 +4674,16 @@ mod tests {
     }
 
     impl WorkerApi for MockWorkerApi {
+        fn report_slot_balances(
+            &self,
+            req: &chobits_core::BatchBalanceReportRequest,
+        ) -> Result<chobits_core::BatchBalanceReportResponse, WorkerError> {
+            lock_unpoisoned(&self.state)
+                .balances
+                .extend_from_slice(&req.reports);
+            Ok(Default::default())
+        }
+
         fn claim(&self, _req: &ClaimTurnRequest) -> Result<Option<ClaimedTurn>, WorkerError> {
             Ok(None)
         }
@@ -6079,10 +6170,104 @@ print(json.dumps({{
                 {"id":"3p-weekly","window":"weekly","remaining_fraction":0.42,"reset_time":"2026-12-27T15:18:07Z"}
             ]}
         ]}}}"#).unwrap();
-        let parsed = chobits_core::parse_agy_usage_json(&raw_usage).unwrap();
-        assert!((parsed.remaining_pct - 5.0).abs() < 0.1);
-        assert_eq!(parsed.reset_at.as_deref(), Some("2026-12-27T20:21:26Z"));
-        assert!(parsed.quota_hint.unwrap().contains("Gemini Models (weekly): 5% left"));
+        let parsed = parse_agy_usage_json(&raw_usage).unwrap();
+        assert!((parsed[0].remaining_pct - 5.0).abs() < 0.1);
+        assert_eq!(parsed[0].reset_at.as_deref(), Some("2026-12-27T20:21:26Z"));
+        assert_eq!(parsed[0].model_prefixes, ["gemini-"]);
+    }
+
+    #[test]
+    fn limited_turn_reprobes_slot_before_reporting_exhaustion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = make_pipe_cfg(tmp.path(), None);
+        let home = resolve_slot_home(&cfg, "agy", "slot-test").unwrap();
+        ensure_slot_home_dir(&home).unwrap();
+        fs::write(home.join("account"), "fixture").unwrap();
+        let fake = write_fake_agy(
+            &tmp.path().join("agy"),
+            r#"
+import json, sys
+if "usage" in sys.argv:
+    print(json.dumps({"groups": [
+        {"name":"Gemini", "buckets":[{"remaining_fraction":0}]},
+        {"name":"Other", "buckets":[{"remaining_fraction":0.9}]}
+    ]}))
+else:
+    sys.stdin.read()
+    print(json.dumps({"event":"result","result":{"status":"RESOURCE_EXHAUSTED"}}))
+"#,
+        );
+        let api = MockWorkerApi::new();
+        let mut turn = default_turn("limited", "", json!({"permission":"full-access"}));
+        turn.account_slot_id = Some("slot-test".into());
+        let result = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            turn,
+            Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy())),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.state, "failed");
+        let state = lock_unpoisoned(&api.state);
+        let balance = state.balances.last().expect("usage probe");
+        assert_eq!(balance.health, chobits_core::SlotHealth::Ready);
+        assert_eq!(balance.quota_groups[0].remaining_pct, 0.0);
+        assert_eq!(balance.quota_groups[1].remaining_pct, 90.0);
+    }
+
+    #[test]
+    fn usage_keeps_independent_groups_and_rejects_invalid_probes() {
+        use chobits_core::SlotHealth;
+        let usage = json!({"groups": [
+            {"name":"Gemini", "buckets":[{"window":"weekly (rolling)", "remaining_fraction":0.0}]},
+            {"name":"Other", "buckets":[{"remaining_fraction":0.9, "reset_time":"2026-12-27T20:21:26Z"}]}
+        ]});
+        for out in [
+            serde_json::to_string_pretty(&usage).unwrap(),
+            format!("loading\n{usage}\n{{}}"),
+        ] {
+            let balance = agy_usage_balance("slot", out.as_bytes());
+            assert_eq!(balance.health, SlotHealth::Ready);
+            assert_eq!(balance.remaining_pct, None);
+            assert_eq!(balance.quota_groups[1].reset_at.as_deref(), Some("2026-12-27T20:21:26Z"));
+            assert_eq!(balance.quota_groups.len(), 2);
+            assert_eq!(balance.quota_groups[0].window, "weekly (rolling)");
+            assert_eq!(balance.quota_groups[0].remaining_pct, 0.0);
+            assert_eq!(balance.quota_groups[1].remaining_pct, 90.0);
+        }
+        let mut exhausted = usage;
+        exhausted["groups"][1]["buckets"][0]["remaining_fraction"] = json!(0);
+        let balance = agy_usage_balance("slot", exhausted.to_string().as_bytes());
+        assert!(balance.quota_groups.iter().all(|g| g.remaining_pct == 0.0));
+        for invalid in [
+            json!({"groups":[{"name":"Gemini","buckets":[{"remaining_fraction":1.1}]}]}),
+            json!({"groups":[{"name":"Gemini","buckets":[{"remaining_fraction":0.9},{}]}]}),
+            json!({"groups":[{"name":"Unknown","buckets":[{"remaining_fraction":0.9}]}]}),
+        ] {
+            assert_eq!(agy_usage_balance("slot", invalid.to_string().as_bytes()).health, SlotHealth::Unavailable);
+        }
+        let invalid = agy_usage_balance("slot", b"{}");
+        assert_eq!(invalid.health, SlotHealth::Unavailable);
+        assert!(!invalid.measured);
+    }
+
+    #[test]
+    fn structured_failures_survive_a_successful_exit_and_generic_diagnostics() {
+        for (status, reason) in [("RESOURCE_EXHAUSTED", ""), ("ERROR", "rate_limit")] {
+            let summary = agy_failure_summary(status, reason, "", "retry later", 0).unwrap();
+            assert!(is_rate_limit_error(&summary));
+            assert!(summary.contains("retry later"));
+        }
+        assert_eq!(
+            agy_failure_summary("SUCCESS", "", "error", "", 0).as_deref(),
+            Some("error")
+        );
+        assert!(agy_failure_summary("NO_TOOL_CALL", "", "", "warning", 0).is_none());
     }
 
     const PY_HOOK_HELPER: &str = r#"

@@ -416,6 +416,20 @@ pub struct CodexRpcError {
     pub rpc_message: String,
 }
 
+// Keep the provider status when the RPC message only contains a generic detail.
+fn codex_error_message(error: &Value, fallback: &str) -> String {
+    let message = error.get("message").and_then(Value::as_str)
+        .or_else(|| error.as_str()).filter(|s| !s.is_empty()).unwrap_or(fallback);
+    let unauthorized = error.get("code").and_then(Value::as_i64) == Some(401)
+        || error.get("codexErrorInfo").and_then(Value::as_str) == Some("unauthorized")
+        || error.get("httpStatusCode").and_then(Value::as_i64) == Some(401);
+    if unauthorized && !is_auth_expired_error(message) {
+        format!("HTTP 401 Unauthorized: {message}")
+    } else {
+        message.to_owned()
+    }
+}
+
 impl CodexRpcError {
     pub fn new(method: impl Into<String>, rpc_message: impl Into<String>, code: Option<i64>) -> Self {
         Self {
@@ -1217,10 +1231,10 @@ impl CodexWorkerAdapter {
         let Some(slot_id) = ctx.account_slot_id.as_deref() else {
             return;
         };
-        if is_rate_limit_error(err_msg) {
-            ctx.report_slot_balance(build_exhausted_balance_report(slot_id, err_msg));
-        } else if is_auth_expired_error(err_msg) {
+        if is_auth_expired_error(err_msg) {
             ctx.report_slot_balance(build_auth_expired_balance_report(slot_id, err_msg));
+        } else if is_rate_limit_error(err_msg) {
+            ctx.report_slot_balance(build_exhausted_balance_report(slot_id, err_msg));
         } else if is_timeout_or_unavailable_error(err_msg) {
             ctx.report_slot_balance(build_unavailable_balance_report(slot_id, err_msg));
         }
@@ -1237,14 +1251,7 @@ impl CodexWorkerAdapter {
             entry.clone()
         };
         let parsed = parse_codex_rate_limits(&merged).or_else(|| parse_codex_rate_limits(msg))?;
-        Some(SlotBalanceReport {
-            slot_id: slot_id.to_owned(),
-            remaining_pct: parsed.remaining_pct,
-            reset_at: parsed.reset_at,
-            health: parsed.health,
-            quota_hint: parsed.quota_hint,
-            measured: true,
-        })
+        Some(parsed.into_report(slot_id))
     }
 
     fn maybe_report_rate_limits(&self, ctx: &TurnContext, msg: &Value) {
@@ -1328,14 +1335,7 @@ impl CodexWorkerAdapter {
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty())
         {
-            return Some(SlotBalanceReport {
-                slot_id: slot_id.to_owned(),
-                remaining_pct: 100.0,
-                reset_at: None,
-                health: chobits_core::SlotHealth::Ready,
-                quota_hint: Some("API key (pay-as-you-go)".to_owned()),
-                measured: false,
-            });
+            return Some(chobits_core::build_unavailable_balance_report(slot_id, "API key (pay-as-you-go): quota unavailable"));
         }
         let proc = self.spawn_probe_app_server(Some(slot_home)).ok()?;
         let res = proc.rpc(
@@ -1344,8 +1344,13 @@ impl CodexWorkerAdapter {
             Duration::from_millis(5000),
         );
         proc.close();
-        let val = res.ok()?;
-        self.merge_and_parse_slot_rate_limits(slot_id, &val)
+        match res {
+            Ok(val) => self.merge_and_parse_slot_rate_limits(slot_id, &val),
+            Err(err) if is_auth_expired_error(&err.to_string()) => Some(
+                build_auth_expired_balance_report(slot_id, "Codex authentication failed during quota probe"),
+            ),
+            Err(_) => None,
+        }
     }
 
     fn resolve_binary(&self) -> Option<String> {
@@ -1850,8 +1855,10 @@ impl HarnessAdapter for CodexWorkerAdapter {
                         Err(CodexRpcCallError::Rpc(err)) => {
                             cancelled_or_aborted = true;
                             let err_str = err.to_string();
-                            Self::report_slot_error_if_needed(ctx, &err_str);
-                            if !is_rate_limit_error(&err_str) && is_missing_session_error(&err_str) {
+                            if !is_auth_expired_error(&err_str)
+                                && !is_rate_limit_error(&err_str)
+                                && is_missing_session_error(&err_str)
+                            {
                                 return TurnResult::session_lost(
                                     err_str,
                                     ctx.make_binding(&bound_sid),
@@ -1865,7 +1872,6 @@ impl HarnessAdapter for CodexWorkerAdapter {
                         Err(err) => {
                             cancelled_or_aborted = true;
                             let err_str = err.to_string();
-                            Self::report_slot_error_if_needed(ctx, &err_str);
                             return TurnResult::failed(
                                 format!("Codex thread/resume error: {err_str}"),
                                 ctx.make_binding(&bound_sid),
@@ -1885,7 +1891,6 @@ impl HarnessAdapter for CodexWorkerAdapter {
                     Err(err) => {
                         cancelled_or_aborted = true;
                         let err_str = err.to_string();
-                        Self::report_slot_error_if_needed(ctx, &err_str);
                         return TurnResult::failed(
                             format!("Codex adapter error: {err_str}"),
                             ctx.make_binding(&thread_id),
@@ -2086,7 +2091,6 @@ impl HarnessAdapter for CodexWorkerAdapter {
                             outcome = TurnState::Cancelled;
                             summary = cancel_reason.clone();
                         } else {
-                            Self::report_slot_error_if_needed(ctx, &err);
                             outcome = TurnState::Failed;
                             summary = err;
                         }
@@ -2169,15 +2173,10 @@ impl HarnessAdapter for CodexWorkerAdapter {
                                 .unwrap_or("completed");
                             if status == "failed" {
                                 outcome = TurnState::Failed;
-                                summary = turn_obj
-                                    .get("error")
-                                    .and_then(Value::as_object)
-                                    .and_then(|e| e.get("message"))
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or("Codex turn failed")
-                                    .to_owned();
-                                Self::report_slot_error_if_needed(ctx, &summary);
+                                summary = codex_error_message(
+                                    &turn_obj["error"],
+                                    "Codex turn failed",
+                                );
                                 cancelled_or_aborted = true;
                             } else if matches!(status, "interrupted" | "cancelled")
                                 || cancel_requested
@@ -2204,20 +2203,10 @@ impl HarnessAdapter for CodexWorkerAdapter {
                 } else if msg.get("id") == Some(&turn_rpc_id_json)
                     && let Some(err) = msg.get("error").filter(|e| !e.is_null())
                 {
-                    let err_msg = err
-                        .as_object()
-                        .and_then(|o| o.get("message"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| match err {
-                            Value::String(s) if !s.is_empty() => s.clone(),
-                            _ => "Codex rejected turn/start".to_owned(),
-                        });
+                    let err_msg = codex_error_message(err, "Codex rejected turn/start");
                     outcome = if cancel_requested {
                         TurnState::Cancelled
                     } else {
-                        Self::report_slot_error_if_needed(ctx, &err_msg);
                         TurnState::Failed
                     };
                     summary = err_msg;
@@ -2243,7 +2232,9 @@ impl HarnessAdapter for CodexWorkerAdapter {
             && !aborted.load(Ordering::Acquire);
         guard.release_state = Some((result.state, clean_completed, thread_id));
         drop(guard);
-
+        if result.state == TurnState::Failed {
+            Self::report_slot_error_if_needed(ctx, &result.summary);
+        }
         result
     }
 
@@ -2569,15 +2560,10 @@ impl HarnessAdapter for CodexWorkerAdapter {
                                 .unwrap_or("completed");
                             if status == "failed" {
                                 outcome = TurnState::Failed;
-                                summary = turn_obj
-                                    .get("error")
-                                    .and_then(Value::as_object)
-                                    .and_then(|e| e.get("message"))
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or("Codex BTW turn failed")
-                                    .to_owned();
-                                Self::report_slot_error_if_needed(ctx, &summary);
+                                summary = codex_error_message(
+                                    &turn_obj["error"],
+                                    "Codex BTW turn failed",
+                                );
                             } else if matches!(status, "interrupted" | "cancelled")
                                 || cancel_requested
                             {
@@ -2602,20 +2588,10 @@ impl HarnessAdapter for CodexWorkerAdapter {
                 } else if msg.get("id") == Some(&turn_rpc_id_json)
                     && let Some(err) = msg.get("error").filter(|e| !e.is_null())
                 {
-                    let err_msg = err
-                        .as_object()
-                        .and_then(|o| o.get("message"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| match err {
-                            Value::String(s) if !s.is_empty() => s.clone(),
-                            _ => "Codex rejected BTW turn/start".to_owned(),
-                        });
+                    let err_msg = codex_error_message(err, "Codex rejected BTW turn/start");
                     outcome = if cancel_requested {
                         TurnState::Cancelled
                     } else {
-                        Self::report_slot_error_if_needed(ctx, &err_msg);
                         TurnState::Failed
                     };
                     summary = err_msg;
@@ -2636,7 +2612,9 @@ impl HarnessAdapter for CodexWorkerAdapter {
         })();
 
         drop(guard);
-
+        if result.state == TurnState::Failed {
+            Self::report_slot_error_if_needed(ctx, &result.summary);
+        }
         result
     }
 
@@ -2782,7 +2760,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
         if let Some((fp, suggested_label)) = inspect_codex_auth_json(&auth_path) {
             let balance = self
                 .probe_slot_live_rate_limits(slot_home, slot_id)
-                .unwrap_or_else(|| SlotBalanceReport::unmeasured_ready(slot_id));
+                .unwrap_or_else(|| SlotBalanceReport::quota_unknown(slot_id));
             return Ok(InspectedSlotAuth {
                 account_fingerprint: fp,
                 suggested_label,
@@ -2802,7 +2780,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
             .unwrap_or_else(|| sha256_hex(&format!("codex:slot:{slot_id}")));
         let balance = self
             .probe_slot_live_rate_limits(slot_home, slot_id)
-            .unwrap_or_else(|| SlotBalanceReport::unmeasured_ready(slot_id));
+            .unwrap_or_else(|| SlotBalanceReport::quota_unknown(slot_id));
         Ok(InspectedSlotAuth {
             account_fingerprint: fp,
             suggested_label: None,
@@ -3192,6 +3170,17 @@ for line in sys.stdin:
 
     fn default_cp_opts() -> CheckpointerOptions {
         CheckpointerOptions::default()
+    }
+
+    #[test]
+    fn structured_unauthorized_error_preserves_the_status() {
+        for err in [
+            json!({"code":401,"message":"request failed"}),
+            json!({"codexErrorInfo":"unauthorized"}),
+            json!({"httpStatusCode":401}),
+        ] {
+            assert!(is_auth_expired_error(&codex_error_message(&err, "failed")));
+        }
     }
 
     #[test]
@@ -4608,7 +4597,7 @@ for line in sys.stdin:
         assert!(!bals.is_empty());
         let rep = &bals[0].reports[0];
         assert_eq!(rep.slot_id, slot_id);
-        assert!((rep.remaining_pct - 72.0).abs() < 0.1);
+        assert!((rep.remaining_pct.unwrap() - 72.0).abs() < 0.1);
         assert_eq!(rep.health, SlotHealth::Ready);
         assert_eq!(
             rep.quota_hint.as_deref(),
@@ -4620,12 +4609,16 @@ for line in sys.stdin:
         adapter.on_slot_logged_out(slot_id);
         assert_eq!(adapter.warm_pool().unwrap().len(), 0);
 
-        // Now test fail-fast rate limit (429 / usage_limit_reached) -> Failed (NEVER session_lost!) + exhausted report
-        let fake_429 = root.join("fake_codex_429.py");
-        fs::write(
-            &fake_429,
-            format!(
-                r#"#!{py}
+        // Failed turns must report the bound slot, even when the process exits cleanly.
+        for (message, expected) in [
+            ("HTTP 429 usage_limit_reached: try again in 30 minutes", SlotHealth::Exhausted),
+            ("unexpected status 401 Unauthorized: Missing bearer or basic authentication in header", SlotHealth::AuthExpired),
+        ] {
+            let fake_failure = root.join("fake_codex_failure.py");
+            fs::write(
+                &fake_failure,
+                format!(
+                    r#"#!{py}
 import json, sys
 def send(o):
     sys.stdout.write(json.dumps(o) + "\n")
@@ -4642,58 +4635,65 @@ for line in sys.stdin:
         send({{"id": rid, "result": {{"thread": {{"id": m["params"]["threadId"]}}}}}})
     elif meth == "turn/start":
         tid = m["params"]["threadId"]
-        send({{"method": "turn/started", "params": {{"threadId": tid, "turn": {{"id": "turn-429"}}}}}})
-        send({{"method": "turn/completed", "params": {{"threadId": tid, "turn": {{"id": "turn-429", "status": "failed", "error": {{"message": "HTTP 429 usage_limit_reached: try again in 30 minutes"}}}}}}}})
+        send({{"method": "turn/started", "params": {{"threadId": tid, "turn": {{"id": "turn-failure"}}}}}})
+        send({{"method": "turn/completed", "params": {{"threadId": tid, "turn": {{"id": "turn-failure", "status": "failed", "error": {{"message": "{message}"}}}}}}}})
 "#
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&fake_429, fs::Permissions::from_mode(0o755)).unwrap();
-
-        api.clear();
-        let adapter_429 = Arc::new(
-            CodexWorkerAdapter::new_with_mcp_env(
-                cfg.clone(),
-                fake_429.to_string_lossy().into_owned(),
-                "never",
-                None,
-                None,
+                ),
             )
-            .unwrap(),
-        );
-        let mut turn_429 = sample_claimed_turn(
-            "t-slot-429",
-            "att-slot-429",
-            "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
-            "thr-slot-1",
-            "",
-            "workspace-write",
-            json!({}),
-            None,
-            "hello again",
-        );
-        turn_429.account_slot_id = Some(slot_id.to_owned());
+            .unwrap();
+            fs::set_permissions(&fake_failure, fs::Permissions::from_mode(0o755)).unwrap();
 
-        execute_claimed_attempt(
-            &cfg,
-            Arc::clone(&api),
-            turn_429,
-            adapter_429,
-            None,
-            None,
-            Duration::from_millis(20),
-            default_cp_opts(),
-        )
-        .unwrap();
+            api.clear();
+            let adapter_failure = Arc::new(
+                CodexWorkerAdapter::new_with_mcp_env(
+                    cfg.clone(),
+                    fake_failure.to_string_lossy().into_owned(),
+                    "never",
+                    None,
+                    None,
+                )
+                .unwrap(),
+            );
+            let mut turn_failure = sample_claimed_turn(
+                "t-slot-failure",
+                "att-slot-failure",
+                "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+                "thr-slot-1",
+                "",
+                "workspace-write",
+                json!({}),
+                None,
+                "hello again",
+            );
+            turn_failure.account_slot_id = Some(slot_id.to_owned());
 
-        let term_429 = api.cps().last().unwrap().clone();
-        assert_eq!(term_429["state"], "failed");
-        assert!(term_429["summary"].as_str().unwrap().contains("usage_limit_reached"));
-        let bals_429 = api.balances();
-        assert_eq!(bals_429.len(), 1);
-        assert_eq!(bals_429[0].reports[0].remaining_pct, 0.0);
-        assert_eq!(bals_429[0].reports[0].health, SlotHealth::Exhausted);
-        assert!(bals_429[0].reports[0].reset_at.is_some());
+            execute_claimed_attempt(
+                &cfg,
+                Arc::clone(&api),
+                turn_failure,
+                adapter_failure,
+                None,
+                None,
+                Duration::from_millis(20),
+                default_cp_opts(),
+            )
+            .unwrap();
+
+            let term_failure = api.cps().last().unwrap().clone();
+            assert_eq!(term_failure["state"], "failed");
+            assert_eq!(term_failure["summary"], message);
+            let bals_failure = api.balances();
+            assert_eq!(bals_failure.len(), 1);
+            let report = &bals_failure[0].reports[0];
+            assert_eq!(report.slot_id, slot_id);
+            assert_eq!(report.health, expected);
+            if expected == SlotHealth::Exhausted {
+                assert_eq!(report.remaining_pct, Some(0.0));
+                assert!(report.reset_at.is_some());
+            } else {
+                assert_eq!(report.remaining_pct, None);
+            }
+        }
 
         // Wipe credentials and verify immediate logged-out failure
         api.clear();
@@ -4873,7 +4873,7 @@ for line in sys.stdin:
         // 1. verify_and_inspect_slot actively reads 14% left via account/rateLimits/read (measured = true)
         let inspected = adapter.verify_and_inspect_slot(&slot_home, slot_id).unwrap();
         assert!(inspected.balance.measured);
-        assert!((inspected.balance.remaining_pct - 14.0).abs() < 0.1);
+        assert!((inspected.balance.remaining_pct.unwrap() - 14.0).abs() < 0.1);
         assert_eq!(inspected.balance.health, SlotHealth::Ready);
         assert_eq!(
             inspected.balance.quota_hint.as_deref(),
@@ -4926,7 +4926,7 @@ for line in sys.stdin:
         assert!(!bals.is_empty());
         let last_rep = &bals.last().unwrap().reports[0];
         assert!(last_rep.measured);
-        assert!((last_rep.remaining_pct - 14.0).abs() < 0.1);
+        assert!((last_rep.remaining_pct.unwrap() - 14.0).abs() < 0.1);
         assert_eq!(
             last_rep.quota_hint.as_deref(),
             Some("5h: 70% left · 7d: 14% left")

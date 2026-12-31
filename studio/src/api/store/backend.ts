@@ -169,12 +169,12 @@ export function useStudioBackend(
     }
   }, [connected, observeServiceError, updates]);
 
-  const applyBootstrap = useCallback((data: StudioBootstrapResponse, approvals = updates.beginApprovalRead()) => {
-    const { setExecutionHolds, setInvitations } = approvals;
+  const applyBootstrap = useCallback((data: StudioBootstrapResponse, snapshotWrites = updates.beginSnapshotRead()) => {
+    const { setExecutionHolds, setInvitations, setWorkerAccounts } = snapshotWrites;
     const {
       setPeeringEnabled, setAigisOrigin, setBabylonOrigin, setServiceReadiness, setIsSiteAdmin,
       setResourceShares, setApprovalHistory, setWorkerResources,
-      setWorkerAccounts, setTeams, setCronjobs, setSecrets, setGitCloneHistory, setThreadRepositoriesByThread, setThemeState, setViewerState, setSites,
+      setTeams, setCronjobs, setSecrets, setGitCloneHistory, setThreadRepositoriesByThread, setThemeState, setViewerState, setSites,
       setIdentities, setProjects, setThreads, dispatchNavigation, setActiveThreadId, setFilesByThread,
       setFoldersByThread, setGitByThread, setEditorWordWrapState, setCompareSideBySideState, setWikiByProject,
       setUserPinnedByViewer, setUserThreadDraftsByViewer,
@@ -273,8 +273,8 @@ export function useStudioBackend(
 
   const refreshBootstrapFromBackend = useCallback(async () => {
     try {
-      const approvals = updates.beginApprovalRead();
-      applyBootstrap(await api.fetchStudioBootstrap(), approvals);
+      const snapshotWrites = updates.beginSnapshotRead();
+      applyBootstrap(await api.fetchStudioBootstrap(), snapshotWrites);
     } catch (err) {
       if (!api.parseAuthErrorFromApiError(err)) {
         console.warn('Failed to refresh studio bootstrap:', err);

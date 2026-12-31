@@ -742,14 +742,7 @@ fn probe_claude_slot_balance_with_usage_url(
         })
         .unwrap_or(false);
     if auth_method == "api_key" || has_settings_api_key {
-        return SlotBalanceReport {
-            slot_id: slot_id.to_owned(),
-            remaining_pct: 100.0,
-            reset_at: None,
-            health: SlotHealth::Ready,
-            quota_hint: Some("API key (pay-as-you-go)".to_owned()),
-            measured: false,
-        };
+        return chobits_core::build_unavailable_balance_report(slot_id, "API key (pay-as-you-go): quota unavailable");
     }
 
     let tier = status_json
@@ -766,17 +759,10 @@ fn probe_claude_slot_balance_with_usage_url(
                 .filter(|s| !s.is_empty())
         });
     if let Some(tier_label) = tier {
-        return SlotBalanceReport {
-            slot_id: slot_id.to_owned(),
-            remaining_pct: 100.0,
-            reset_at: None,
-            health: SlotHealth::Ready,
-            quota_hint: Some(format!("Claude ({tier_label})")),
-            measured: false,
-        };
+        return chobits_core::build_unavailable_balance_report(slot_id, &format!("Claude ({tier_label}): quota unavailable"));
     }
 
-    SlotBalanceReport::unmeasured_ready(slot_id)
+    SlotBalanceReport::quota_unknown(slot_id)
 }
 
 /// Inspect `claude auth status --json` output and isolated `slot_home` files to compute
@@ -1787,13 +1773,13 @@ impl ClaudeWorkerAdapter {
         let Some(slot_id) = ctx.account_slot_id.as_deref() else {
             return;
         };
-        if api_error_status == Some(429) || is_rate_limit_error(err_msg) {
-            ctx.report_slot_balance(build_exhausted_balance_report(slot_id, err_msg));
-        } else if api_error_status == Some(401)
+        if api_error_status == Some(401)
             || is_auth_expired_error(err_msg)
             || is_auth_required_message(err_msg)
         {
             ctx.report_slot_balance(build_auth_expired_balance_report(slot_id, err_msg));
+        } else if api_error_status == Some(429) || is_rate_limit_error(err_msg) {
+            ctx.report_slot_balance(build_exhausted_balance_report(slot_id, err_msg));
         } else if is_timeout_or_unavailable_error(err_msg) {
             ctx.report_slot_balance(build_unavailable_balance_report(slot_id, err_msg));
         }
@@ -2216,14 +2202,7 @@ impl ClaudeWorkerAdapter {
                                             && let Some(parsed) =
                                                 parse_claude_rate_limit_event(&map)
                                         {
-                                            rate_limit_report = Some(SlotBalanceReport {
-                                                slot_id: slot_id.to_owned(),
-                                                remaining_pct: parsed.remaining_pct,
-                                                reset_at: parsed.reset_at,
-                                                health: parsed.health,
-                                                quota_hint: parsed.quota_hint,
-                                                measured: true,
-                                            });
+                                            rate_limit_report = Some(parsed.into_report(slot_id));
                                         }
                                         st.emit_or_hold(line, &mut to_emit);
                                     }
@@ -2694,14 +2673,7 @@ impl ClaudeWorkerAdapter {
                     if let Some(slot_id) = ctx.account_slot_id.as_deref()
                         && let Some(parsed) = parse_claude_rate_limit_event(map)
                     {
-                        balance_reports.push(SlotBalanceReport {
-                            slot_id: slot_id.to_owned(),
-                            remaining_pct: parsed.remaining_pct,
-                            reset_at: parsed.reset_at,
-                            health: parsed.health,
-                            quota_hint: parsed.quota_hint,
-                            measured: true,
-                        });
+                        balance_reports.push(parsed.into_report(slot_id));
                     }
                     st.emit_or_hold(raw_line, &mut to_emit);
                 }
@@ -4787,7 +4759,7 @@ print(json.dumps({
         );
         let balances = api.balances.lock().unwrap().clone();
         assert_eq!(balances.len(), 1);
-        assert!((balances[0].reports[0].remaining_pct - 78.0).abs() < 0.1);
+        assert!((balances[0].reports[0].remaining_pct.unwrap() - 78.0).abs() < 0.1);
 
         // 2. Missing native session on resume commits `session_lost` at checkpoint_seq == 1 without prior frame flush
         let api_lost = RecordingApi::new();
@@ -5416,7 +5388,7 @@ finally:
 
         let balances = api.balances.lock().unwrap().clone();
         assert_eq!(balances.len(), 1, "{balances:?}");
-        assert!((balances[0].reports[0].remaining_pct - 70.0).abs() < 0.1);
+        assert!((balances[0].reports[0].remaining_pct.unwrap() - 70.0).abs() < 0.1);
         adapter.shutdown();
     }
 
@@ -5691,11 +5663,11 @@ time.sleep(10)
             "slot-api",
             Some("disabled"),
         );
-        assert_eq!(api_rep.health, SlotHealth::Ready);
+        assert_eq!(api_rep.health, SlotHealth::Unavailable);
         assert!(!api_rep.measured);
         assert_eq!(
             api_rep.quota_hint.as_deref(),
-            Some("API key (pay-as-you-go)")
+            Some("API key (pay-as-you-go): quota unavailable")
         );
 
         let oauth_home = dir.path().join("oauth");
@@ -5711,8 +5683,8 @@ time.sleep(10)
             "slot-oauth",
             Some("disabled"),
         );
-        assert_eq!(tier_rep.health, SlotHealth::Ready);
-        assert_eq!(tier_rep.quota_hint.as_deref(), Some("Claude (max_5x)"));
+        assert_eq!(tier_rep.health, SlotHealth::Unavailable);
+        assert_eq!(tier_rep.quota_hint.as_deref(), Some("Claude (max_5x): quota unavailable"));
     }
 
     #[test]
@@ -5753,7 +5725,7 @@ time.sleep(10)
 
         assert!(rep.measured);
         assert_eq!(rep.health, SlotHealth::Ready);
-        assert!((rep.remaining_pct - 70.0).abs() < 0.1);
+        assert!((rep.remaining_pct.unwrap() - 70.0).abs() < 0.1);
         assert!(rep.quota_hint.as_deref().unwrap_or("").contains("5h: 70% left"));
     }
 }

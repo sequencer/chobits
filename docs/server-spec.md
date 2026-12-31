@@ -872,6 +872,26 @@ The agent response uses the following camelCase fields. See the
 | `models[].id`, `displayName`, `isDefault` | Unique ID within this resource, optional display label, and whether the ID equals `defaultModel`. |
 | `models[].reasoningEfforts`, `defaultReasoningEffort` | Allowed strings for this model and its default or null. A non-null default must be listed. An empty array means the caller cannot set effort. |
 
+#### Account selection
+
+The account pool accepts newer probe start times per slot, independently of
+batch arrival order. Untimestamped reports are accepted until the first
+timestamped report. A failed measurement makes the slot unavailable and
+Studio receives a null balance. Only a fresh measurement restores eligibility.
+Reset times are informational.
+
+Authentication failure (`auth_expired`) excludes the slot from automatic and
+explicit selection. Ignore balance reports for this slot until a successful
+re-login. Even a successful quota read cannot establish permission to execute
+a turn. A re-login that enters `loading` still needs a valid measurement.
+
+For a requested model, use the minimum of all matching group percentages,
+or the shared percentage for an ungrouped slot. No match or zero remaining
+excludes the slot. Rank eligible authorized slots by remaining percentage
+divided by one plus active turns. An explicit selection must pass the same
+eligibility checks. Studio receives individual group measurements and the
+available model IDs when the local catalog is known.
+
 #### Reservation and lazy materialization
 
 1. Accept exactly one of `workerAddress` or `harness`. Resolve a bare harness
@@ -2214,6 +2234,17 @@ closed. A blocked revision stops that thread's cursor, subject to the
 [final revocation exception](#43-synchronization-records).
 
 ## 9. Conformance scenarios
+
+Report a 401 for a slot with 95% remaining, followed by a 100% quota report.
+Both explicit and automatic selection must reject that slot until re-login
+and a successful measurement.
+
+With one model group depleted and another at 90%, reject automatic and
+explicit selection for the depleted model while accepting the other.
+Deliver an older batch after this measurement and check that neither
+balance changes. A subsequent probe error hides both balances until a
+successful probe. Updating a different account must not lose that recovery.
+
 
 Use at least two independently stored sites. Run the ordinary collaboration
 cases both locally and across a peer link.

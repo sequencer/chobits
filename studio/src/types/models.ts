@@ -470,10 +470,16 @@ export interface UserPreferences {
 
 export interface SlotPeerDelegation { peerSiteId: string; custodianAddress: string; }
 
+export interface QuotaGroup {
+  name: string; window: string; remainingPct: number; resetAt?: string | null;
+}
+
 export interface WorkerAccountSlot {
+  quotaGroups?: QuotaGroup[];
   id: string; resourceAddress: string; originSite: string; workerAddress: string; harness: string;
   ownerAddress: string; custodianAddress?: string | null; label: string; health: SlotHealth;
-  remainingPct: number; resetAt?: string | null; quotaHint?: string | null;
+  availableModels?: string[];
+  remainingPct: number | null; resetAt?: string | null; quotaHint?: string | null;
   localPolicy: SlotLocalPolicy; teamIds: string[]; externalPolicy: SlotExternalPolicy;
   delegations: SlotPeerDelegation[]; activeTurnCount: number; boundAgentCount: number;
   viewerAccess: 'allow' | 'borrowable' | 'denied'; canManagePolicy: boolean; canLogout: boolean;
