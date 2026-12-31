@@ -1977,7 +1977,9 @@ impl HarnessAdapter for CodexWorkerAdapter {
 
             let turn_rpc_id_json = json!(turn_rpc_id);
             let mut native_turn_id: Option<String> = None;
-            let mut pending_steers: Vec<chobits_core::ControlEvent> = Vec::new();
+            let mut pending_steers: VecDeque<chobits_core::ControlEvent> = VecDeque::new();
+            let mut inflight_steer: Option<(u64, u64, String)> = None;
+            let mut steer_rejected = false;
             let mut cancel_requested = false;
             let mut cancel_reason = String::new();
             let mut cancel_deadline: Option<Instant> = None;
@@ -1989,49 +1991,15 @@ impl HarnessAdapter for CodexWorkerAdapter {
             let mut exited_at: Option<Instant> = None;
             let empty_obj = Value::Object(Map::new());
 
-            let flush_pending_steers =
-                |native_tid: &Option<String>,
-                 steers: &mut Vec<chobits_core::ControlEvent>|
-                 -> Result<(), String> {
-                    let Some(tid) = native_tid.as_deref() else {
-                        return Ok(());
-                    };
-                    if steers.is_empty() {
-                        return Ok(());
-                    }
-                    steers.sort_by_key(|ev| ev.steer_seq);
-                    for ev in steers.drain(..) {
-                        let steer_rpc_id = child.next_rpc_id();
-                        child.send(&json!({
-                            "id": steer_rpc_id,
-                            "method": "turn/steer",
-                            "params": {
-                                "threadId": thread_id,
-                                "turnId": tid,
-                                "input": [{ "type": "text", "text": ev.instruction }],
-                            }
-                        }))?;
-                        if ev.steer_seq > 0 {
-                            ctx.ack_steer(ev.steer_seq);
-                        }
-                    }
-                    Ok(())
-                };
-
             loop {
                 while let Some(ctrl) = ctx.poll_control(None) {
                     match ctrl.kind {
                         ControlKind::Steer => {
-                            pending_steers.push(ctrl);
-                            if let Err(err) =
-                                flush_pending_steers(&native_turn_id, &mut pending_steers)
-                            {
-                                cancelled_or_aborted = true;
-                                return TurnResult::failed(
-                                    format!("Codex adapter error: {err}"),
-                                    ctx.make_binding(&thread_id),
-                                );
-                            }
+                            let pos = pending_steers
+                                .iter()
+                                .position(|ev| ev.steer_seq > ctrl.steer_seq)
+                                .unwrap_or(pending_steers.len());
+                            pending_steers.insert(pos, ctrl);
                         }
                         ControlKind::Cancel if !cancel_requested => {
                             cancel_requested = true;
@@ -2080,6 +2048,32 @@ impl HarnessAdapter for CodexWorkerAdapter {
                     outcome = TurnState::Cancelled;
                     summary = cancel_reason.clone();
                     break;
+                }
+
+                // Checkpoint ACKs are cumulative. Send in sequence and stop at the
+                // first rejection so a later success cannot acknowledge a gap.
+                if !cancel_requested
+                    && !steer_rejected
+                    && inflight_steer.is_none()
+                    && let Some(tid) = native_turn_id.as_deref()
+                    && let Some(ev) = pending_steers.pop_front()
+                {
+                    let id = child.next_rpc_id();
+                    if let Err(err) = child.send(&json!({
+                        "id": id,
+                        "method": "turn/steer",
+                        "params": {
+                            "threadId": thread_id,
+                            "expectedTurnId": tid,
+                            "input": [{ "type": "text", "text": ev.instruction }],
+                        }
+                    })) {
+                        cancelled_or_aborted = true;
+                        outcome = TurnState::Failed;
+                        summary = format!("Codex adapter error: {err}");
+                        break;
+                    }
+                    inflight_steer = Some((id, ev.steer_seq, tid.to_owned()));
                 }
 
                 let inbound = match self.read_next_or_exit(&child, &mut exited_at) {
@@ -2135,14 +2129,6 @@ impl HarnessAdapter for CodexWorkerAdapter {
                         "turn/started" => {
                             if let Some(tid) = extract_turn_id(params) {
                                 native_turn_id = Some(tid);
-                                if let Err(err) =
-                                    flush_pending_steers(&native_turn_id, &mut pending_steers)
-                                {
-                                    cancelled_or_aborted = true;
-                                    outcome = TurnState::Failed;
-                                    summary = format!("Codex adapter error: {err}");
-                                    break;
-                                }
                             }
                         }
                         "item/agentMessage/delta" => {
@@ -2195,6 +2181,30 @@ impl HarnessAdapter for CodexWorkerAdapter {
                         }
                         _ => {}
                     }
+                } else if let Some((id, seq, expected_turn)) = &inflight_steer
+                    && msg.get("id").and_then(Value::as_u64) == Some(*id)
+                {
+                    if msg.get("error").is_none_or(Value::is_null)
+                        && native_turn_id.as_ref() == Some(expected_turn)
+                        && msg.pointer("/result/turnId").and_then(Value::as_str)
+                            == Some(expected_turn.as_str())
+                    {
+                        if *seq > 0 {
+                            ctx.ack_steer(*seq);
+                        }
+                    } else {
+                        steer_rejected = true;
+                        ctx.emit_status_event(make_status_event(
+                            None,
+                            "tool",
+                            "error",
+                            "turn/steer",
+                            "Codex did not confirm this steer. Further steers are paused for this turn.",
+                            None,
+                            None,
+                        ));
+                    }
+                    inflight_steer = None;
                 } else if rate_limit_rpc_id_json.as_ref().is_some_and(|id| msg.get("id") == Some(id))
                 {
                     if let Some(res) = msg.get("result") {
@@ -3060,7 +3070,7 @@ for line in sys.stdin:
     elif method == "turn/start":
         tid = params.get("threadId", "")
         turn_id = f"turn-{pid}-{int(time.time() * 1000)}"
-        if mode == "wait_for_steer":
+        if mode == "wait_for_steer" or mode.startswith("steer_"):
             send({"method": "turn/started", "params": {"threadId": tid, "turn": {"id": turn_id}}})
             steers = []
             for sline in sys.stdin:
@@ -3070,13 +3080,32 @@ for line in sys.stdin:
                 smsg = json.loads(sline)
                 record({"method": smsg.get("method"), "params": smsg.get("params") or {}})
                 if smsg.get("method") == "turn/steer":
-                    send({"id": smsg["id"], "result": {"ok": True}})
+                    request = smsg["params"]
+                    if request.get("expectedTurnId") != turn_id or request.get("threadId") != tid:
+                        send({"id": smsg["id"], "error": {"code": -32600, "message": "Invalid turn/steer params"}})
+                        break
+                    if mode == "steer_rejected" or (mode == "steer_second_rejected" and steers):
+                        send({"id": smsg["id"], "error": {"code": -32600, "message": "Turn no longer active"}})
+                        break
+                    if mode == "steer_wrong_turn":
+                        send({"id": smsg["id"], "result": {"turnId": "other-turn"}})
+                        break
+                    if mode == "steer_missing_turn":
+                        send({"id": smsg["id"], "result": {"ok": True}})
+                        break
+                    if mode in ("steer_late", "steer_unrelated_response"):
+                        send({"id": smsg["id"] + 1000, "result": {"turnId": turn_id}})
+                        if mode == "steer_late":
+                            break
+                    send({"id": smsg["id"], "result": {"turnId": turn_id}})
                     text = ((smsg.get("params") or {}).get("input") or [{}])[0].get("text", "")
                     steers.append(text)
                     if len(steers) >= 2:
                         break
             send({"method": "item/completed", "params": {"threadId": tid, "item": {"type": "agentMessage", "text": "steered:" + "|".join(steers)}}})
             send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}}})
+            if mode == "steer_late":
+                send({"id": smsg["id"], "result": {"turnId": turn_id}})
         elif mode == "wait_for_cancel":
             send({"method": "turn/started", "params": {"threadId": tid, "turn": {"id": turn_id}}})
             for sline in sys.stdin:
@@ -3711,11 +3740,10 @@ for line in sys.stdin:
         pool.close();
     }
 
-    #[test]
-    fn test_codex_steer_ordering_and_ack() {
+    fn run_steer_case(mode: &str) -> (Value, Vec<String>) {
         let tmp = tempfile::tempdir().unwrap();
         let log_path = tmp.path().join("codex-events.jsonl");
-        let fake_bin = make_fake_codex(tmp.path(), "steer", "wait_for_steer", &log_path);
+        let fake_bin = make_fake_codex(tmp.path(), "steer", mode, &log_path);
         let api = RecordingApi::new();
         *api.next_steers.lock().unwrap() = vec![
             chobits_core::TurnSteerDirective {
@@ -3778,10 +3806,8 @@ for line in sys.stdin:
         .unwrap();
 
         let cps = api.cps();
-        let terminal = cps.last().unwrap();
+        let terminal = cps.last().unwrap().clone();
         assert_eq!(terminal["state"], "completed");
-        assert_eq!(terminal["final_text"], "steered:first|second");
-        assert_eq!(terminal["acked_steer_seq"], 2);
         let steer_msgs: Vec<String> = read_log(&log_path)
             .into_iter()
             .filter(|e| e["method"] == "turn/steer")
@@ -3792,8 +3818,34 @@ for line in sys.stdin:
                     .to_owned()
             })
             .collect();
-        assert_eq!(steer_msgs, vec!["first", "second"]);
         pool.close();
+        (terminal, steer_msgs)
+    }
+
+    #[test]
+    fn test_codex_steer_ordering_and_ack() {
+        let (terminal, sent) = run_steer_case("wait_for_steer");
+        assert_eq!(sent, vec!["first", "second"]);
+        assert_eq!(terminal["final_text"], "steered:first|second");
+        assert_eq!(terminal["acked_steer_seq"], 2);
+    }
+
+    #[test]
+    fn test_codex_steer_requires_matching_native_confirmation() {
+        let (terminal, _) = run_steer_case("steer_unrelated_response");
+        assert_eq!(terminal["acked_steer_seq"], 2);
+        for mode in [
+            "steer_rejected",
+            "steer_wrong_turn",
+            "steer_missing_turn",
+            "steer_late",
+        ] {
+            let (terminal, sent) = run_steer_case(mode);
+            assert_eq!(terminal["acked_steer_seq"], 0, "{mode}");
+            assert_eq!(sent, vec!["first"], "{mode}");
+        }
+        let (terminal, _) = run_steer_case("steer_second_rejected");
+        assert_eq!(terminal["acked_steer_seq"], 1);
     }
 
     #[test]
