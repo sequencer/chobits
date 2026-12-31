@@ -1187,3 +1187,51 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
             for p in th["posts"]
         ),
     )
+
+
+def test_worker_claude_dismisses_onboarding_and_trust_modals_before_session_start(
+    tmp_path: Path,
+    start_live_site: Callable[[str, str], LiveSite],
+) -> None:
+    site = start_live_site(
+        "claude-onboarding-site",
+        "claude-onboarding-secret",
+        max_permission="full-access",
+    )
+    created = site.create_thread("claude onboarding startup modals E2E")
+    thread_id = created["id"]
+
+    fake_claude = make_fake_cli(
+        tmp_path,
+        "fake_claude",
+        extra_env={"FAKE_CLAUDE_STARTUP_MODALS": "1"},
+    )
+    site.spawn_worker(
+        "claude-chan",
+        worker_id="w-claude-onboarding-e2e",
+        harness_name="claude",
+        extra_env={"CHOBITS_CLAUDE_BIN": str(fake_claude)},
+    )
+
+    agent_addr = _publish_worker_and_spawn_agent(
+        site,
+        thread_id=thread_id,
+        worker_short_name="claude",
+        worker_description="Claude CLI worker with onboarding modals",
+        harness="claude",
+        permission="full-access",
+        agent_name="clauder-onboarding",
+        model="claude-opus-4-6",
+        reasoning_effort="medium",
+    )
+
+    site.create_post(thread_id, f"@{agent_addr} please clear onboarding modals")
+    _wait_thread(
+        site,
+        thread_id,
+        "fake-claude reply after dismissing onboarding + trust + bypass modals",
+        lambda th: any(
+            "Fake claude reply on claude-sid-001" in p.get("body", "")
+            for p in th["posts"]
+        ),
+    )

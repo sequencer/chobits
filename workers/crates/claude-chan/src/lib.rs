@@ -1521,7 +1521,7 @@ fn build_claude_pty_raw_cmd(
 }
 
 /// Dismiss known Claude Code interactive startup modals using `VirtualTerminal` `visible_text`.
-/// Each modal type is answered at most once per session via `Down` + 150ms + `Enter`.
+/// Each modal type is answered at most once per session.
 pub fn handle_claude_startup_modals(
     snap: &ScreenSnapshot,
     pty: &PtySession,
@@ -1534,7 +1534,18 @@ pub fn handle_claude_startup_modals(
     if lower.trim().is_empty() {
         return None;
     }
-    let candidates: [(&str, bool); 3] = [
+    let candidates: [(&str, bool); 5] = [
+        (
+            "onboarding_theme",
+            lower.contains("choose the text style")
+                || lower.contains("to change this later, run /theme"),
+        ),
+        (
+            "onboarding_security_notes",
+            lower.contains("security notes:")
+                && (lower.contains("claude can make mistakes")
+                    || lower.contains("prompt injection")),
+        ),
         (
             "workspace_trust",
             lower.contains("quick safety check")
@@ -1557,6 +1568,11 @@ pub fn handle_claude_startup_modals(
             .into_iter()
             .find_map(|(tag, matched)| (matched && seen.insert(tag.to_owned())).then_some(tag))
     }?;
+    if matches!(modal, "onboarding_theme" | "onboarding_security_notes") {
+        thread::sleep(PTY_MODAL_ENTER_DELAY);
+        let _ = pty.send_key(TerminalKey::Enter);
+        return Some(modal);
+    }
     if modal == "workspace_trust" {
         let yes_already_selected = lower.lines().any(|line| {
             let trimmed = line.trim();
@@ -1572,6 +1588,69 @@ pub fn handle_claude_startup_modals(
     thread::sleep(PTY_MODAL_ENTER_DELAY);
     let _ = pty.send_key(TerminalKey::Enter);
     Some(modal)
+}
+
+/// Mark Claude Code's first-run onboarding complete in a slot's `.claude/.claude.json`
+/// when that file already exists without `hasCompletedOnboarding: true`.
+///
+/// `claude auth login` creates `.claude.json` without `hasCompletedOnboarding`, which
+/// otherwise causes interactive PTY runs to stop at the theme/security-notes wizard
+/// before firing `SessionStart`. Best-effort: never fails a turn if the file is absent
+/// or cannot be rewritten.
+fn ensure_claude_onboarding_completed(slot_home: &Path) {
+    let claude_dir = slot_home.join(".claude");
+    let config_path = claude_dir.join(".claude.json");
+    let Ok(meta) = fs::symlink_metadata(&config_path) else {
+        return;
+    };
+    if !meta.is_file() {
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(&config_path) else {
+        return;
+    };
+    let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    if obj.get("hasCompletedOnboarding").and_then(Value::as_bool) == Some(true) {
+        return;
+    }
+    obj.insert("hasCompletedOnboarding".to_owned(), Value::Bool(true));
+    let Ok(mut serialized) = serde_json::to_string_pretty(&val) else {
+        return;
+    };
+    serialized.push('\n');
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = claude_dir.join(format!(
+        ".claude.json.tmp.{}.{nonce}",
+        std::process::id()
+    ));
+    #[cfg(unix)]
+    let write_res = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .and_then(|mut f| f.write_all(serialized.as_bytes()))
+    };
+    #[cfg(not(unix))]
+    let write_res = fs::write(&tmp_path, serialized.as_bytes());
+    if write_res.is_ok() {
+        if fs::rename(&tmp_path, &config_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp_path);
+    }
 }
 
 struct WarmClaudePty {
@@ -2641,6 +2720,7 @@ impl ClaudeWorkerAdapter {
             )?;
         let mut child_env = self.scrubbed_env_for_child(Some(ctx));
         if let Some(home) = active_slot_home {
+            ensure_claude_onboarding_completed(home);
             Self::apply_slot_env(&mut child_env, home);
         }
         child_env.insert(HOOK_BRIDGE_URL_ENV.to_owned(), hook_url);
@@ -5601,6 +5681,94 @@ time.sleep(0.3)
             "must NOT press Down when Yes is already selected: {sent:?}"
         );
         pty.terminate(Duration::from_millis(200));
+    }
+
+    #[test]
+    fn handle_claude_onboarding_modals_dismisses_theme_and_security_notes_with_enter() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-claude-onboarding");
+        let keys_log = dir.path().join("onboarding-keys.log");
+        write_executable(
+            &script,
+            &format!(
+                r#"#!/usr/bin/env python3
+import os, sys, termios, tty, time
+if sys.stdin.isatty():
+    tty.setraw(sys.stdin.fileno())
+log = bytearray()
+sys.stdout.write("Welcome to Claude Code v2.1.358\r\nChoose the text style that looks best with your terminal\r\nTo change this later, run /theme\r\n❯ ✔ Auto (match terminal)\r\n  Dark mode\r\n")
+sys.stdout.flush()
+d1 = os.read(sys.stdin.fileno(), 64)
+log.extend(b"1:" + d1 + b"\n")
+sys.stdout.write("\x1b[2J\x1b[HSecurity notes:\r\n 1. Claude can make mistakes.\r\n 2. Due to prompt injection risks, only use it with code you trust.\r\nPress Enter to continue\r\n")
+sys.stdout.flush()
+d2 = os.read(sys.stdin.fileno(), 64)
+log.extend(b"2:" + d2 + b"\n")
+with open({keys_log:?}, "wb") as f:
+    f.write(log)
+time.sleep(0.3)
+"#,
+                keys_log = keys_log.to_string_lossy()
+            ),
+        );
+
+        let pty = PtySession::spawn(
+            script.to_str().unwrap(),
+            &[],
+            PtyConfig {
+                cols: 120,
+                rows: 32,
+                ..PtyConfig::default()
+            },
+        )
+        .unwrap();
+        let handled = Mutex::new(HashSet::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut dismissed = Vec::new();
+        while Instant::now() < deadline && dismissed.len() < 2 {
+            let snap = pty.snapshot();
+            if let Some(tag) = handle_claude_startup_modals(&snap, &pty, &handled) {
+                dismissed.push(tag);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            dismissed,
+            vec!["onboarding_theme", "onboarding_security_notes"]
+        );
+        let dl2 = Instant::now() + Duration::from_secs(2);
+        while !keys_log.exists() && Instant::now() < dl2 {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let sent = fs::read(&keys_log).unwrap();
+        assert!(
+            !sent.windows(3).any(|w| w == b"\x1b[B"),
+            "onboarding modals must press Enter without Down: {sent:?}"
+        );
+        assert!(sent.starts_with(b"1:\r\n") || sent.starts_with(b"1:\r"));
+        assert!(sent.windows(3).any(|w| w == b"2:\r"));
+        pty.terminate(Duration::from_millis(200));
+    }
+
+    #[test]
+    fn ensure_claude_onboarding_completed_sets_flag_preserving_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude_dir = dir.path().join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let cfg_path = claude_dir.join(".claude.json");
+        fs::write(&cfg_path, r#"{"firstStartVersion":"2.1.358","userID":"u1"}"#).unwrap();
+
+        ensure_claude_onboarding_completed(dir.path());
+
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(parsed["hasCompletedOnboarding"], Value::Bool(true));
+        assert_eq!(parsed["firstStartVersion"], Value::String("2.1.358".into()));
+        assert_eq!(parsed["userID"], Value::String("u1".into()));
+
+        // Missing file in a fresh slot home should remain untouched (no spurious file created).
+        let empty = tempfile::tempdir().unwrap();
+        ensure_claude_onboarding_completed(empty.path());
+        assert!(!empty.path().join(".claude/.claude.json").exists());
     }
 
     #[test]

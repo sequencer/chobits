@@ -308,6 +308,62 @@ def _run_interactive_pty(args: list[str]) -> int:
             old_termios = None
 
     try:
+        if not resume_sid and os.environ.get("FAKE_CLAUDE_STARTUP_MODALS") == "1":
+            fd = sys.stdin.fileno()
+
+            def _read_modal_keys(expect_down: bool) -> None:
+                buf = bytearray()
+                while b"\r" not in buf and b"\n" not in buf:
+                    chunk = os.read(fd, 64)
+                    if not chunk:
+                        raise RuntimeError("EOF during fake Claude startup modal")
+                    buf.extend(chunk)
+                has_down = b"\x1b[B" in buf
+                if expect_down and not has_down:
+                    raise RuntimeError(f"Expected Down+Enter for modal, got {bytes(buf)!r}")
+                if not expect_down and has_down:
+                    raise RuntimeError(f"Expected Enter without Down for modal, got {bytes(buf)!r}")
+
+            sys.stdout.write(
+                "Welcome to Claude Code v2.1.358\r\n"
+                "Choose the text style that looks best with your terminal\r\n"
+                "To change this later, run /theme\r\n"
+                "❯ ✔ Auto (match terminal)\r\n"
+                "  Dark mode\r\n"
+            )
+            sys.stdout.flush()
+            _read_modal_keys(expect_down=False)
+
+            sys.stdout.write(
+                "\x1b[2J\x1b[H"
+                "Security notes:\r\n"
+                " 1. Claude can make mistakes.\r\n"
+                " 2. Due to prompt injection risks, only use it with code you trust.\r\n"
+                "Press Enter to continue\r\n"
+            )
+            sys.stdout.flush()
+            _read_modal_keys(expect_down=False)
+
+            sys.stdout.write(
+                "\x1b[2J\x1b[H"
+                "Trust this folder?\r\n"
+                "❯ No, exit\r\n"
+                "  Yes, I trust this folder\r\n"
+            )
+            sys.stdout.flush()
+            _read_modal_keys(expect_down=True)
+
+            sys.stdout.write(
+                "\x1b[2J\x1b[H"
+                "Bypass Permissions mode\r\n"
+                "❯ No, exit\r\n"
+                "  Yes, I accept\r\n"
+            )
+            sys.stdout.flush()
+            _read_modal_keys(expect_down=True)
+            sys.stdout.write("\x1b[2J\x1b[H")
+            sys.stdout.flush()
+
         _fire_hook(
             "SessionStart",
             {
