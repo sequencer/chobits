@@ -10,12 +10,12 @@ import type { ReadState, ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
   | 'connected' | 'loc' | 'formatActionError' | 'refreshBootstrapFromBackend' | 'frameRequests'
-  | 'mapThread' | 'syncThread' | 'withCanTalk'
+  | 'mapThread' | 'refreshThreadDetail' | 'withCanTalk'
 > & ReadState<'getThreadAccess' | 'threadsById' | 'viewer'>;
 
 export function createRunActions({
   read, connected, loc, formatActionError, refreshBootstrapFromBackend, frameRequests, mapThread,
-  syncThread, withCanTalk,
+  refreshThreadDetail, withCanTalk,
 }: Dependencies) {
   return {
     async steerAgentRun(threadId, runId, instruction, options) {
@@ -74,9 +74,8 @@ export function createRunActions({
           });
           pseq = created.postSeq ?? created.post?.seq;
           if (typeof pseq !== 'number') {
-            const detail = await api.apiGetThread(threadId);
-            syncThread(threadId, detail);
-            const ownPosts = detail.items.filter((i): i is ThreadPostItem => i.type === 'post' && sameIdentity(i.author, v));
+            const detail = await refreshThreadDetail(threadId);
+            const ownPosts = (detail?.items ?? []).filter((i): i is ThreadPostItem => i.type === 'post' && sameIdentity(i.author, v));
             pseq = ownPosts.reduce((m, p) => Math.max(m, p.seq), 0) || undefined;
           }
         }
@@ -88,7 +87,7 @@ export function createRunActions({
         return {};
       } catch (err) {
         revertOptimisticSteer();
-        void api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => {});
+        void refreshThreadDetail(threadId).catch(() => {});
         return { error: formatActionError(err) };
       }
     },
@@ -101,7 +100,7 @@ export function createRunActions({
         try {
           await api.apiCancelStudioRun(threadId, runId);
         } catch (err) {
-          void api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => {});
+          void refreshThreadDetail(threadId).catch(() => {});
           return { error: formatActionError(err) };
         }
       }
@@ -122,7 +121,7 @@ export function createRunActions({
       if (!connected) return {};
       try {
         await api.apiReconcileStudioRun(threadId, runId, outcome, summary);
-        void api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => refreshBootstrapFromBackend());
+        void refreshThreadDetail(threadId).catch(() => refreshBootstrapFromBackend());
         return {};
       } catch (err) {
         return { error: formatActionError(err) };

@@ -2,7 +2,7 @@ import type { ThreadInvitation } from '../../types/models';
 import { formatMentionHandle } from '../../lib/identityPrettifier';
 import { isRemoteThread } from '../../lib/studioRouter';
 import { canViewProjectHelper, sameIdentity } from '../studioPermissions';
-import { makeEventItem, mergeThreadPreservingLiveRuns, nowTime, shortHex, upsertById } from '../studioHelpers';
+import { makeEventItem, nowTime, shortHex, upsertById } from '../studioHelpers';
 import * as api from '../httpClient';
 import type { StudioApi } from '../studioContext';
 import { runCatch, type ReadState, type ActionServices } from './services';
@@ -110,11 +110,7 @@ export function createParticipantActions({
           const res = await api.apiDecideThreadInvitation(threadId, invitationId, decision);
           if (res.invitation?.id) setInvitations((prev) => upsertById(prev, res.invitation));
           if (res.thread?.id) {
-            setThreads((prev) =>
-              prev.some((t) => t.id === res.thread!.id)
-                ? prev.map((t) => (t.id === res.thread!.id ? mergeThreadPreservingLiveRuns(t, res.thread!) : t))
-                : [res.thread!, ...prev],
-            );
+            syncThread(res.thread.id, res.thread, { insertIfMissing: true });
           }
           return { invitation: res.invitation };
         });

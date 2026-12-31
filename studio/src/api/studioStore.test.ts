@@ -27,7 +27,7 @@ import {
   getThreadAccessHelper,
   getThreadWorkspaceSlugHelper,
   isThreadUserPinnedHelper,
-  mergeThreadPreservingLiveRuns,
+  mergeThreadDetail,
   resolveSelectedRunHelper,
   toggleProjectFolderCollapsedHelper,
   toggleUserPinnedListHelper,
@@ -834,7 +834,7 @@ describe('parseIdentityAddress, ~uuid mentions, and same-site sharing', () => {
       events: [],
     };
 
-    const merged = mergeThreadPreservingLiveRuns(
+    const merged = mergeThreadDetail(
       { ...baseThread, items: [liveRun] },
       { ...baseThread, items: [staleServerRun] },
     );
@@ -972,7 +972,7 @@ describe('parseIdentityAddress, ~uuid mentions, and same-site sharing', () => {
       events: [],
     };
 
-    const merged = mergeThreadPreservingLiveRuns(
+    const merged = mergeThreadDetail(
       { ...baseThread, items: [liveRun] },
       { ...baseThread, items: [staleServerRun] },
     );
@@ -1000,7 +1000,7 @@ describe('targeted SSE snapshot reconciliation', () => {
     };
     const updatedPost = { ...post, unreadFor: ['alice@laptop'], unhandledMentionFor: ['alice@laptop'] };
     const stale = { ...current, lastCheckpointSeq: 4, streamPreview: 'building', rawFrames: undefined };
-    const next = mergeThreadPreservingLiveRuns(
+    const next = mergeThreadDetail(
       { ...thread, items: [current] },
       { ...thread, items: [updatedPost, stale] },
     );

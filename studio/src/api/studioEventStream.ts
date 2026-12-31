@@ -1,3 +1,4 @@
+import type { RefreshThreadDetail } from './store/threadSync';
 import type { StudioUpdates } from './store/state';
 import { normalizeExecutionHold, normalizeRunState, normalizeUsage } from './wireAdapters';
 import { useCallback, useEffect, useRef, type Dispatch, type SetStateAction } from 'react';
@@ -26,18 +27,19 @@ import type { StudioBootstrapResponse } from './httpClient';
 import { appendRunActivity, isStaleRunUpdate, mergeRunFrames } from './runStream';
 import type { AuthenticatedSession } from './sessionStore';
 import { createStreamRecovery, needsSnapshot, type StudioHello } from './streamRecovery';
-import { mergeThreadPreservingLiveRuns, upsertById } from './studioHelpers';
+import { mergeThreadSnapshot, type ThreadSnapshotAccess, upsertById } from './studioHelpers';
 import { parseIdentityAddress } from './wakePlan';
 import { sameIdentity } from './studioPermissions';
-import { normalizeFuseDraft, normalizeInvitation, normalizeThread } from './wireAdapters';
+import { normalizeFuseDraft, normalizeInvitation, normalizeStudioBootstrap, normalizeThread } from './wireAdapters';
 
-export interface EventStreamLatest {
+export interface EventStreamLatest extends ThreadSnapshotAccess {
   activeThreadId: string;
   threads: readonly Thread[];
   threadsById: ReadonlyMap<string, Thread>;
 }
 
 export interface UseStudioEventStreamInput {
+  refreshThreadDetail: RefreshThreadDetail;
   isLiveSession: boolean;
   session: AuthenticatedSession | undefined;
   shouldLoadInitialWorkspace: boolean;
@@ -66,6 +68,7 @@ export interface UseStudioEventStreamInput {
 }
 
 export function useStudioEventStream({
+  refreshThreadDetail,
   isLiveSession,
   session,
   shouldLoadInitialWorkspace,
@@ -96,6 +99,16 @@ export function useStudioEventStream({
     if (!isLiveSession || !session) return undefined;
     let cancelled = false;
 
+    const applyThreadSnapshot = (raw: unknown) => {
+      const incoming = normalizeThread(raw);
+      if (!incoming.id) return;
+      const access = read();
+      setThreads((prev) => {
+        const previous = prev.find((thread) => thread.id === incoming.id);
+        return upsertById(prev, mergeThreadSnapshot(previous, incoming, session.viewer, access), true);
+      });
+    };
+
     const handleBootstrapSnapshot = (data: StudioBootstrapResponse, approvals = beginApprovalRead()) => {
       if (cancelled) return;
       if (data.viewer && !sameIdentity(data.viewer, session.viewer) && onSessionSwitch) {
@@ -118,10 +131,7 @@ export function useStudioEventStream({
         handleBootstrapSnapshot(data, approvals);
       },
       refreshThread: async (threadId) => {
-        const next = await api.apiGetThread(threadId);
-        if (!cancelled) {
-          setThreads((prev) => prev.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, next) : t)));
-        }
+        if (!cancelled) await refreshThreadDetail(threadId);
       },
     });
 
@@ -164,7 +174,7 @@ export function useStudioEventStream({
         return;
       }
       if (evt.type === 'bootstrap' && evt.payload && typeof evt.payload === 'object' && 'threads' in evt.payload) {
-        handleBootstrapSnapshot(evt.payload as StudioBootstrapResponse);
+        handleBootstrapSnapshot(normalizeStudioBootstrap(evt.payload));
         return;
       }
 
@@ -379,14 +389,7 @@ export function useStudioEventStream({
           setInvitations((prev) => upsertById(prev, inv, evt.type === 'invitation_created'));
         }
         if (inv.status === 'accepted' && !p.thread) recovery.refresh();
-        if (p.thread && typeof p.thread === 'object') {
-          const u = normalizeThread(p.thread);
-          if (u.id) {
-            setThreads((prev) =>
-              prev.some((t) => t.id === u.id) ? prev.map((t) => (t.id === u.id ? mergeThreadPreservingLiveRuns(t, u) : t)) : [u, ...prev],
-            );
-          }
-        }
+        if (p.thread) applyThreadSnapshot(p.thread);
         return;
       }
 
@@ -417,6 +420,7 @@ export function useStudioEventStream({
               matchedLocalId = t.id;
               return {
                 ...t,
+                ...(nextSync === 'revoked' ? { snapshotVersion: Symbol(t.id), items: [], postHistory: undefined } : {}),
                 ...(nextSync !== undefined ? { syncStatus: nextSync } : {}),
                 ...(typeof p.revision === 'number' ? { revision: p.revision } : {}),
                 ...(p.pendingSubmissions !== undefined ? { pendingSubmissions: p.pendingSubmissions } : {}),
@@ -568,12 +572,7 @@ export function useStudioEventStream({
         if (Array.isArray(p.workerAccounts)) setWorkerAccounts(p.workerAccounts);
         if (Array.isArray(p.teams)) setTeams(p.teams);
         if (p.approvalRecord?.id) setApprovalHistory((prev) => upsertById(prev, p.approvalRecord!, true));
-        if (p.thread?.id) {
-          const u = p.thread;
-          setThreads((prev) =>
-            prev.some((t) => t.id === u.id) ? prev.map((t) => (t.id === u.id ? mergeThreadPreservingLiveRuns(t, u) : t)) : [u, ...prev],
-          );
-        }
+        if (p.thread) applyThreadSnapshot(p.thread);
         if (p.hold?.id) {
           const hold = normalizeExecutionHold(p.hold);
           setExecutionHolds((prev) => upsertById(prev, hold));
@@ -611,6 +610,7 @@ export function useStudioEventStream({
     beginApprovalRead,
     applyBootstrap,
     initialThreadId,
+    refreshThreadDetail,
     isLiveSession,
     read,
     loadThreadWorkspace,

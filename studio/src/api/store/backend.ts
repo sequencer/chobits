@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
-import type { NewThreadDraft, UserPreferences, WorkspaceFile } from '../../types/models';
+import type { Thread, NewThreadDraft, UserPreferences, WorkspaceFile } from '../../types/models';
 import type { SiteReadinessResponse, StudioBootstrapResponse } from '../httpClient';
 import { useOptionalI18n } from '../../i18n';
 import type { Locale } from '../../i18n/common';
 import { tStore } from '../../i18n/storeMessages';
 import { getThreadAccessHelper } from '../studioPermissions';
-import { formatServiceErrorMessage, mergeThreadPreservingLiveRuns, normalizeThreadParticipants } from '../studioHelpers';
+import { formatServiceErrorMessage, mergeThreadSnapshot, normalizeThreadParticipants } from '../studioHelpers';
 import * as api from '../httpClient';
 import type { StudioUpdates } from './state';
 
@@ -221,18 +221,20 @@ export function useStudioBackend(
     }
     if (Array.isArray(data.threads)) {
       const normalized = normalizeThreadParticipants(data.threads);
-      setThreads((prev) => {
-        const prevMap = new Map(prev.map((pt) => [pt.id, pt]));
-        return normalized.map((nt) => mergeThreadPreservingLiveRuns(prevMap.get(nt.id), nt));
-      });
       const nextProjMap = new Map((Array.isArray(data.projects) ? data.projects : []).map((pr) => [pr.id, pr]));
       const nextViewer = data.viewer || '';
+      const getThreadAccess = (t: Thread) => getThreadAccessHelper(
+        t, t.projectId ? nextProjMap.get(t.projectId) ?? null : null, nextViewer, nextAdmin,
+      );
+      const access = { viewer: nextViewer, getThreadAccess };
+      setThreads((prev) => {
+        const prevMap = new Map(prev.map((pt) => [pt.id, pt]));
+        return normalized.map((nt) => mergeThreadSnapshot(prevMap.get(nt.id), nt, seedBootstrap.viewer, access));
+      });
       setActiveThreadId((prevId) => {
         if (prevId && normalized.some((t) => t.id === prevId)) return prevId;
         return (
-          normalized.find((t) =>
-            getThreadAccessHelper(t, t.projectId ? (nextProjMap.get(t.projectId) ?? null) : null, nextViewer, nextAdmin).canRead,
-          )?.id ??
+          normalized.find((t) => getThreadAccess(t).canRead)?.id ??
           normalized[0]?.id ??
           ''
         );
@@ -267,7 +269,7 @@ export function useStudioBackend(
     }
     if (typeof data.preferences?.editorWordWrap === 'boolean') setEditorWordWrapState(data.preferences.editorWordWrap);
     if (typeof data.preferences?.compareSideBySide === 'boolean') setCompareSideBySideState(data.preferences.compareSideBySide);
-  }, [updates, syncLocale]);
+  }, [updates, syncLocale, seedBootstrap.viewer]);
 
   const refreshBootstrapFromBackend = useCallback(async () => {
     try {

@@ -1,10 +1,11 @@
+import type { RefreshThreadDetail } from './threadSync';
 import type { Thread } from '../../types/models';
 import type { StudioApi } from '../studioContext';
 import type { useStudioDerived } from '../studioDerived';
 import type { useStudioHistorySync } from '../studioHistorySync';
 import type { createFrameRequests } from '../streamRecovery';
 import type { createStudioInputs } from '../studioSubscriptions';
-import { errMessage, mergeThreadPreservingLiveRuns } from '../studioHelpers';
+import { errMessage, mergeThreadSnapshot } from '../studioHelpers';
 import { canManageProjectHelper } from '../studioPermissions';
 import type { useStudioBackend } from './backend';
 import type { StudioData, StudioUpdates } from './state';
@@ -16,6 +17,8 @@ export type ReadState<Fields extends keyof ActionState> = {
 };
 
 interface ActionInputs {
+  refreshThreadDetail: RefreshThreadDetail;
+  sessionViewer: string | undefined;
   read: () => ActionState;
   updates: StudioUpdates;
   backend: ReturnType<typeof useStudioBackend>;
@@ -30,11 +33,16 @@ export const runCatch = async <T>(fn: () => Promise<T>, fallback?: string): Prom
 };
 
 export function createActionServices({
-  read, updates, backend, history, inputs, frameRequests, subscribeLogin,
+  refreshThreadDetail, sessionViewer, read, updates, backend, history, inputs, frameRequests, subscribeLogin,
 }: ActionInputs) {
   const { setThreads } = updates;
-  const syncThread = (threadId: string, srv: Thread | undefined) => {
-    if (srv?.id) setThreads((prev) => prev.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, srv) : t)));
+  const syncThread = (threadId: string, srv: Thread | undefined, options?: { insertIfMissing: boolean }) => {
+    if (!srv?.id) return;
+    const access = read();
+    setThreads((prev) => {
+      if (options?.insertIfMissing && !prev.some((t) => t.id === threadId)) return [srv, ...prev];
+      return prev.map((t) => t.id === threadId ? mergeThreadSnapshot(t, srv, sessionViewer, access) : t);
+    });
   };
   const mapThread = (threadId: string, fn: (t: Thread) => Thread) =>
     setThreads((prev) => prev.map((t) => (t.id === threadId ? fn(t) : t)));
@@ -66,6 +74,7 @@ export function createActionServices({
     readDraft: (threadId: string) => inputs.getSnapshot().composerDraftByThread[threadId],
     mapThread,
     syncThread,
+    refreshThreadDetail,
     withCanTalk,
     withCanAdmin,
     withCanManageProject,

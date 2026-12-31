@@ -17,7 +17,7 @@ function Count() {
 
 it('coalesces hold events and updates global approvals and invitations without reloading', async () => {
   const viewer = 'alice@laptop';
-  const thread = INITIAL_THREADS[0]!;
+  const thread = { ...INITIAL_THREADS[0]!, projectId: null };
   const bootstrap = {
     viewer, preferences: { locale: 'en' as const }, sites: [], projects: [],
     identities: INITIAL_IDENTITIES, threads: [thread], invitations: [],
@@ -134,3 +134,67 @@ it.each(['hold', 'invitation', 'run'])('preserves live %s state across delayed r
     vi.restoreAllMocks();
   }
 });
+
+it.each(['bootstrap', 'invitation_updated', 'thread_updated'])(
+  'keeps the reading page through a %s summary with runs and drops it on access loss',
+  async (type) => {
+    const viewer = 'alice@laptop';
+    const seed = INITIAL_THREADS[0]!;
+    const post = seed.items.find((item) => item.type === 'post')!;
+    const thread = {
+      ...seed, projectId: null, starter: viewer, detailLoaded: true, items: [post],
+      postHistory: { endSeq: post.seq, hasEarlier: true, includeFolded: false },
+    };
+    const bootstrap = { viewer, sites: [], projects: [], identities: INITIAL_IDENTITIES, threads: [thread] };
+    const stream = vi.spyOn(api, 'openStudioEventStream').mockReturnValue(() => {});
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json([]));
+    const originalUrl = window.location.href;
+    window.history.replaceState(null, '', `/threads/${thread.id}?panel=none`);
+    let finish!: () => void;
+    const detail = vi.spyOn(api, 'apiGetThread').mockReturnValue(new Promise((resolve) => {
+      finish = () => resolve(thread);
+    }));
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    function TimelineProbe() {
+      const current = useStudioSelector((s) => s.threads[0]!);
+      return <output>{current.items.map((item) => item.type).join(',')}/{current.postHistory?.endSeq}</output>;
+    }
+    vi.useFakeTimers();
+    try {
+      await act(async () => root.render(
+        <I18nProvider>
+          <StudioProvider session={{ viewer, sessionKey: 'summary', isSiteAdmin: false, bootstrap }}>
+            <TimelineProbe />
+          </StudioProvider>
+        </I18nProvider>,
+      ));
+      const emit = stream.mock.calls[0]![0];
+      const send = (snapshot: unknown) => act(async () => emit({
+        type, payload: type === 'bootstrap' ? { ...bootstrap, threads: [snapshot] } : { thread: snapshot },
+      }));
+      const summary = {
+        id: thread.id, threadId: thread.threadId, homeSite: thread.hostSite,
+        creator: viewer, runs: [{ runId: 'active', status: 'running' }],
+      };
+      await send(summary);
+      expect(container.textContent).toBe(`post,run/${post.seq}`);
+      expect(detail).toHaveBeenCalledWith(thread.id);
+      await send({ ...summary, creator: 'bob@desktop', runs: [] });
+      expect(container.textContent).toBe('/');
+      await act(async () => finish());
+      expect(container.textContent).toBe('/');
+      expect(detail).toHaveBeenCalledTimes(1);
+
+      detail.mockResolvedValue({ ...thread, postHistory: undefined });
+      await send(summary);
+      expect(detail).toHaveBeenCalledTimes(2);
+      expect(container.textContent).toBe('post/');
+    } finally {
+      await act(async () => root.unmount());
+      window.history.replaceState(null, '', originalUrl);
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  },
+);

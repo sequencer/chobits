@@ -8,7 +8,7 @@ import { computeWakePlan, extractMentions } from '../wakePlan';
 import { tStore } from '../../i18n/storeMessages';
 import { canViewProjectHelper, sameIdentity } from '../studioPermissions';
 import {
-  buildCreatePostWirePayloadHelper, getMaxSeq, makeEventItem, mergeThreadPreservingLiveRuns,
+  buildCreatePostWirePayloadHelper, getMaxSeq, makeEventItem,
   nowTime, shortHex,
 } from '../studioHelpers';
 import * as api from '../httpClient';
@@ -16,7 +16,7 @@ import type { StudioApi } from '../studioContext';
 import type { ReadState, ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
-  | 'connected' | 'loc' | 'formatActionError' | 'updateDrafts' | 'readDraft' | 'mapThread' | 'setThreads'
+  | 'connected' | 'loc' | 'formatActionError' | 'updateDrafts' | 'readDraft' | 'mapThread' | 'syncThread' | 'refreshThreadDetail'
   | 'setComposerAttachmentsByThread' | 'setReplyTargetByThread' | 'setComposerQuotesByThread'
   | 'setComposerQuoteModeByThread' | 'setComposerFocusRequestByThread' | 'setSkippedWakeByThread' | 'setExecutionHolds'
 > & ReadState<
@@ -26,7 +26,7 @@ type Dependencies = Pick<ActionServices,
 >;
 
 export function createComposerActions({
-  read, connected, loc, formatActionError, updateDrafts, readDraft, mapThread, setThreads,
+  read, connected, loc, formatActionError, updateDrafts, readDraft, mapThread, syncThread, refreshThreadDetail,
   setComposerAttachmentsByThread, setReplyTargetByThread, setComposerQuotesByThread,
   setComposerQuoteModeByThread, setComposerFocusRequestByThread, setSkippedWakeByThread, setExecutionHolds,
 }: Dependencies) {
@@ -229,7 +229,7 @@ export function createComposerActions({
           if (res?.status === 'rejected' && restoreGrants) throw new Error(res.error ?? tStore(currentLoc, 'actionErrorFallback'));
           const durableOpId = res?.operationId ?? pendingOp.operationId;
           if (res?.thread?.id) {
-            setThreads((p) => p.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, res.thread!) : t)));
+            syncThread(threadId, res.thread);
           } else if (res?.status === 'rejected') {
             mapThread(threadId, (t) => ({
               ...t,
@@ -254,13 +254,7 @@ export function createComposerActions({
               ...t,
               pendingSubmissions: (t.pendingSubmissions ?? []).filter((s) => s.id !== pendingOp.id && s.operationId !== durableOpId),
             }));
-            void api.apiGetThread(threadId)
-              .then((detail) => {
-                if (detail?.id) {
-                  setThreads((p) => p.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, detail) : t)));
-                }
-              })
-              .catch(() => {});
+            void refreshThreadDetail(threadId).catch(() => {});
           }
           if (res?.holds?.length) setExecutionHolds((p) => { const seen = new Set(p.map((h) => h.id)); const added = res.holds!.filter((h) => !seen.has(h.id)); return added.length ? [...p, ...added] : p; });
           return { ok: true };
@@ -328,7 +322,7 @@ export function createComposerActions({
         const res = await api.apiCreatePost(threadId, payload);
         if (res?.status === 'rejected') throw new Error(res.error ?? tStore(currentLoc, 'actionErrorFallback'));
         if (res?.thread?.id) {
-          setThreads((p) => p.map((t) => (t.id === threadId ? mergeThreadPreservingLiveRuns(t, res.thread!) : t)));
+          syncThread(threadId, res.thread);
         } else if (res?.status === 'pending' || res?.pending) {
           const opId = res.operationId ?? `op-${shortHex(12)}`;
           mapThread(threadId, (t) => ({

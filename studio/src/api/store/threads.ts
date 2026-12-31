@@ -14,7 +14,7 @@ import type { ReadState, ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
   | 'connected' | 'loc' | 'formatActionError' | 'handleMutationFailure' | 'loadThreadRepositories' | 'loadThreadWorkspace' | 'refreshBootstrapFromBackend' | 'showThread'
-  | 'mapThread' | 'syncThread' | 'withCanTalk' | 'withCanAdmin' | 'setThreads'
+  | 'mapThread' | 'syncThread' | 'refreshThreadDetail' | 'withCanTalk' | 'withCanAdmin' | 'setThreads'
   | 'setFilesByThread' | 'setGitByThread' | 'setGitCloneHistory' | 'setUserPinnedByViewer' | 'setUserThreadDraftsByViewer'
   | 'setNewThreadModalOpen'
 > & ReadState<
@@ -24,7 +24,7 @@ type Dependencies = Pick<ActionServices,
 
 export function createThreadActions({
   read, connected, loc, formatActionError, handleMutationFailure, loadThreadRepositories, loadThreadWorkspace, refreshBootstrapFromBackend, showThread,
-  mapThread, syncThread, withCanTalk, withCanAdmin, setThreads, setFilesByThread, setGitByThread, setGitCloneHistory,
+  mapThread, syncThread, refreshThreadDetail, withCanTalk, withCanAdmin, setThreads, setFilesByThread, setGitByThread, setGitCloneHistory,
   setUserPinnedByViewer, setUserThreadDraftsByViewer, setNewThreadModalOpen,
 }: Dependencies) {
   return {
@@ -155,7 +155,7 @@ export function createThreadActions({
       }));
       if (connected) {
         void (next ? api.apiPinThread(threadId) : api.apiUnpinThread(threadId))
-          .then(() => api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => {}))
+          .then(() => refreshThreadDetail(threadId).catch(() => {}))
           .catch((err) => handleMutationFailure(err));
       }
     },
@@ -204,7 +204,7 @@ export function createThreadActions({
       try {
         await api.apiSetThreadSummaryAgent(threadId, agentAddress);
         mapThread(threadId, (t) => ({ ...t, summaryAgent: agentAddress, items: [...t.items, event] }));
-        void api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => {});
+        void refreshThreadDetail(threadId).catch(() => {});
         return {};
       } catch (err) {
         return { error: formatActionError(err) };
@@ -214,7 +214,7 @@ export function createThreadActions({
       if (!withCanTalk(threadId)) return {};
       try {
         await api.apiRefreshThreadSummary(threadId);
-        void api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => {});
+        void refreshThreadDetail(threadId).catch(() => {});
         return {};
       } catch (err) {
         return { error: formatActionError(err) };
@@ -231,7 +231,7 @@ export function createThreadActions({
       try {
         await api.apiUpdateThreadSummary(threadId, trimmed);
         mapThread(threadId, (t) => ({ ...t, summary: trimmed, summaryUpdatedAt, summaryPostSeq: trimmed ? getMaxSeq(t.items) : 0 }));
-        void api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => {});
+        void refreshThreadDetail(threadId).catch(() => {});
         return {};
       } catch (err) {
         return { error: formatActionError(err) };

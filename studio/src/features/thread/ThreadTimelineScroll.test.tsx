@@ -12,6 +12,7 @@ import {
 import { type StudioApi, useStudio, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { StudioDomProvider } from '../../api/studioDomContext';
 import { createStudioInputs, StudioSubscriptions } from '../../api/studioSubscriptions';
+import { mergeThreadDetail, mergeThreadSnapshot } from '../../api/studioHelpers';
 import { StudioProvider } from '../../api/studioStore';
 import { I18nProvider } from '../../i18n';
 import { scrollElementToTop } from '../../lib/programmaticScroll';
@@ -210,6 +211,31 @@ describe('ScrollAnchorBoundary & ThreadTimeline scroll stability', () => {
     await render({ ...thread, items: [...thread.items, makePost(31)] });
     expect(scrollTo).toHaveBeenCalledTimes(1);
     expect(geometry.scrollTop).toBe(150);
+  });
+
+  it('keeps the reading turn mounted through a summary refresh and detail reload', async () => {
+    const thread = makeThread('th-refresh', 30);
+    const { render, geometry, scrollTo } = landingFixture(thread);
+    await render(thread);
+    geometry.scrollTop = 600;
+    await act(async () => { host.dispatchEvent(new Event('scroll')); });
+    const reading = () => host.querySelector('[data-post-seq="26"]');
+    const turn = reading();
+    expect(turn).not.toBeNull();
+    scrollTo.mockClear();
+
+    const summary = { ...thread, detailLoaded: false, items: [], currentSeq: 31 };
+    const pending = mergeThreadSnapshot(thread, summary, 'alice@laptop', {
+      viewer: 'alice@laptop', getThreadAccess: () => ({ canRead: true }),
+    });
+    await render(pending);
+    expect(reading() === turn).toBe(true);
+    await render(mergeThreadDetail(pending, {
+      ...thread, currentSeq: 31, items: [...thread.items, makePost(31)],
+    }));
+    expect(reading() === turn).toBe(true);
+    expect(scrollTo).not.toHaveBeenCalled();
+    expect(geometry.scrollTop).toBe(600);
   });
 
   it('restores the live page before scrolling a previously detached thread to latest', async () => {

@@ -51,7 +51,8 @@ function fixture(
     updateDrafts: (updater) => { drafts = updater(drafts); },
     readDraft: (tid) => drafts[tid],
     mapThread: (_, update) => { thread = update(thread); },
-    setThreads: vi.fn(),
+    syncThread: vi.fn(),
+    refreshThreadDetail: vi.fn(),
     setComposerAttachmentsByThread: (updater) => {
       attachmentsByThread = typeof updater === 'function' ? updater(attachmentsByThread) : updater;
     },

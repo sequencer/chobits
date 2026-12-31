@@ -4,7 +4,7 @@ import type {
   MintedSecretLease, Project, ProjectColorKey, ProjectIconKey, ResourceSharePolicy, SpawnAgentInput,
   Thread, ThreadEventItem, ThreadInvitation, ThreadRunItem, ThreadTimelineItem,
 } from '../types/models';
-import { UNCATEGORIZED_PROJECT_ID, isUncategorizedProjectId, normalizeTriggerPolicy } from '../types/models';
+import { threadCanonicalId, UNCATEGORIZED_PROJECT_ID, isUncategorizedProjectId, normalizeTriggerPolicy } from '../types/models';
 import {
   isAigisUnavailableError,
   isBabylonUnavailableError,
@@ -18,7 +18,7 @@ import { threadActivity, updateThreadActivity } from '../lib/threadActivity';
 import { isMobileViewport } from '../lib/panelSizing';
 import { resolveThreadFromRef, type parseStudioLocation } from '../lib/studioRouter';
 import { parseIdentityAddress } from './wakePlan';
-import { canViewProjectHelper, getThreadAccessHelper } from './studioPermissions';
+import { canViewProjectHelper, getThreadAccessHelper, sameIdentity } from './studioPermissions';
 import type { Locale } from '../i18n/common';
 import { tStore } from '../i18n/storeMessages';
 
@@ -75,11 +75,52 @@ export function isRelatedHoldWarningDetails(details: unknown): details is Relate
       typeof h.requester === 'string' && typeof h.payload_preview === 'string');
 }
 
-export function mergeThreadPreservingLiveRuns(prevThread: Thread | undefined, nextThread: Thread): Thread {
-  if (!prevThread) return nextThread;
-  const sameHostAndCanon =
-    prevThread.hostSite.toLowerCase() === nextThread.hostSite.toLowerCase() &&
-    (prevThread.threadId ?? prevThread.id) === (nextThread.threadId ?? nextThread.id);
+export interface ThreadSnapshotAccess {
+  viewer: string;
+  getThreadAccess: (thread: Thread) => { canRead: boolean };
+}
+
+export function sameThreadCache(previous: Thread, incoming: Thread): boolean {
+  return previous.id === incoming.id && previous.syncStatus !== 'revoked' && incoming.syncStatus !== 'revoked' &&
+    previous.hostSite.toLowerCase() === incoming.hostSite.toLowerCase() &&
+    threadCanonicalId(previous) === threadCanonicalId(incoming);
+}
+
+// Check the incoming permissions before restoring any viewer-specific metadata.
+export function mergeThreadSnapshot(
+  previous: Thread | undefined, incoming: Thread, sessionViewer: string | undefined, access: ThreadSnapshotAccess,
+): Thread {
+  // Only the store owns this version. Even a rejected cache reuse replaces
+  // the snapshot and invalidates reads started against its predecessor.
+  incoming = { ...incoming, snapshotVersion: Symbol(incoming.id) };
+  if (!previous || !sameIdentity(sessionViewer, access.viewer) || !sameThreadCache(previous, incoming) ||
+      !access.getThreadAccess(incoming).canRead) return incoming;
+  return incoming.detailLoaded === false
+    ? mergeThreadSummary(previous, incoming)
+    : mergeThreadDetail(previous, incoming);
+}
+
+// A summary invalidates freshness without replacing the reader's page. Runs
+// are partial updates, so an omitted run is still part of the cached timeline.
+function mergeThreadSummary(previous: Thread, summary: Thread): Thread {
+  const runs = new Map<string, ThreadRunItem>();
+  for (const item of summary.items) if (item.type === 'run') runs.set(item.runId, item);
+  let items = previous.items;
+  if (runs.size) {
+    items = previous.items.map((item) => {
+      if (item.type !== 'run') return item;
+      const update = runs.get(item.runId);
+      if (!update) return item;
+      runs.delete(item.runId);
+      return mergeLiveRun(item, update);
+    });
+    items.push(...runs.values());
+  }
+  return { ...mergeThreadMetadata(previous, summary), items, postHistory: previous.postHistory };
+}
+
+export function mergeThreadDetail(prevThread: Thread | undefined, nextThread: Thread): Thread {
+  if (!prevThread || !sameThreadCache(prevThread, nextThread)) return nextThread;
   const prevRunsById = new Map<string, ThreadRunItem>();
   for (const item of prevThread.items) if (item.type === 'run') prevRunsById.set(item.runId, item);
 
@@ -88,57 +129,59 @@ export function mergeThreadPreservingLiveRuns(prevThread: Thread | undefined, ne
     if (item.type !== 'run') return item;
     const prevRun = prevRunsById.get(item.runId);
     if (!prevRun) return item;
-    if (isStaleRunUpdate(prevRun, item)) { changed = true; return prevRun; }
-    if (item.attemptId && prevRun.attemptId && item.attemptId !== prevRun.attemptId) return item;
-
-    const mergedRawFrames = item.rawFrames?.length ? item.rawFrames : prevRun.rawFrames;
-    const mergedLastFrameSeq = Math.max(item.lastFrameSeq ?? 0, prevRun.lastFrameSeq ?? 0);
-    const preserveLiveEvents = item.status === 'running' && prevRun.status === 'running' && item.events.length === 0 && prevRun.events.length > 0;
-    const mergedEvents = preserveLiveEvents ? prevRun.events : item.events;
-    const mergedStreamPreview = item.streamPreview !== undefined ? item.streamPreview : preserveLiveEvents ? prevRun.streamPreview : undefined;
-    const mergedUsage = item.usage ?? prevRun.usage;
-
-    let mergedStage = item.deliveryStage;
-    let preservedStaleMetadata = false;
-    if (item.status === 'running' && prevRun.status === 'running') {
-      const nextRank = item.deliveryStage ? DELIVERY_STAGE_RANK[item.deliveryStage] : 0;
-      const prevRank = prevRun.deliveryStage ? DELIVERY_STAGE_RANK[prevRun.deliveryStage] : 0;
-      if (prevRun.deliveryStage && prevRank > nextRank && !(prevRun.deliveryStage === 'reconciling' && item.deliveryStage === 'running')) {
-        mergedStage = prevRun.deliveryStage;
-        preservedStaleMetadata = true;
-      }
-      if (mergedRawFrames?.length && (mergedStage === 'queued' || mergedStage === 'claimed' || !mergedStage)) {
-        mergedStage = 'running';
-      }
-    }
-
-    if (
-      mergedRawFrames === item.rawFrames && mergedLastFrameSeq === (item.lastFrameSeq ?? 0) &&
-      mergedEvents === item.events && mergedStreamPreview === item.streamPreview &&
-      mergedUsage === item.usage &&
-      mergedStage === item.deliveryStage && !preservedStaleMetadata
-    ) return item;
-
-    changed = true;
-    const mergedCheckpoint = Math.max(item.lastCheckpointSeq ?? 0, prevRun.lastCheckpointSeq ?? 0);
-    return {
-      ...item, deliveryStage: mergedStage, attemptId: item.attemptId ?? prevRun.attemptId,
-      turnStatus: preservedStaleMetadata && prevRun.turnStatus ? prevRun.turnStatus : item.turnStatus,
-      attemptStatus: preservedStaleMetadata && prevRun.attemptStatus ? prevRun.attemptStatus : item.attemptStatus,
-      workerId: item.workerId ?? prevRun.workerId, harness: item.harness ?? prevRun.harness, sessionId: item.sessionId ?? prevRun.sessionId,
-      lastCheckpointSeq: mergedCheckpoint > 0 ? mergedCheckpoint : item.lastCheckpointSeq, claimedAt: item.claimedAt ?? prevRun.claimedAt,
-      leaseExpiresAt: preservedStaleMetadata && prevRun.leaseExpiresAt ? prevRun.leaseExpiresAt : item.leaseExpiresAt,
-      streamPreview: mergedStreamPreview, events: mergedEvents, rawFrames: mergedRawFrames,
-      lastFrameSeq: mergedLastFrameSeq > 0 ? mergedLastFrameSeq : item.lastFrameSeq,
-      usage: mergedUsage,
-    };
+    const merged = mergeLiveRun(prevRun, item);
+    if (merged !== item) changed = true;
+    return merged;
   });
+  const metadata = mergeThreadMetadata(prevThread, nextThread);
+  const items = changed ? mergedItems : nextThread.items;
+  const history = refreshHistory(prevThread, items);
+  return history.items === nextThread.items && !history.postHistory ? metadata : { ...metadata, ...history };
+}
 
-  const refreshed = sameHostAndCanon && nextThread.detailLoaded
-    ? refreshHistory(prevThread, mergedItems)
-    : undefined;
-  if (refreshed && (refreshed.items !== mergedItems || refreshed.postHistory)) changed = true;
+function mergeLiveRun(prevRun: ThreadRunItem, item: ThreadRunItem): ThreadRunItem {
+  if (isStaleRunUpdate(prevRun, item)) return prevRun;
+  if (item.attemptId && prevRun.attemptId && item.attemptId !== prevRun.attemptId) return item;
+  const mergedRawFrames = item.rawFrames?.length ? item.rawFrames : prevRun.rawFrames;
+  const mergedLastFrameSeq = Math.max(item.lastFrameSeq ?? 0, prevRun.lastFrameSeq ?? 0);
+  const preserveLiveEvents = item.status === 'running' && prevRun.status === 'running' && item.events.length === 0 && prevRun.events.length > 0;
+  const mergedEvents = preserveLiveEvents ? prevRun.events : item.events;
+  const mergedStreamPreview = item.streamPreview !== undefined ? item.streamPreview : preserveLiveEvents ? prevRun.streamPreview : undefined;
+  const mergedUsage = item.usage ?? prevRun.usage;
+  let mergedStage = item.deliveryStage;
+  let preservedStaleMetadata = false;
+  if (item.status === 'running' && prevRun.status === 'running') {
+    const nextRank = item.deliveryStage ? DELIVERY_STAGE_RANK[item.deliveryStage] : 0;
+    const prevRank = prevRun.deliveryStage ? DELIVERY_STAGE_RANK[prevRun.deliveryStage] : 0;
+    if (prevRun.deliveryStage && prevRank > nextRank && !(prevRun.deliveryStage === 'reconciling' && item.deliveryStage === 'running')) {
+      mergedStage = prevRun.deliveryStage;
+      preservedStaleMetadata = true;
+    }
+    if (mergedRawFrames?.length && (mergedStage === 'queued' || mergedStage === 'claimed' || !mergedStage)) {
+      mergedStage = 'running';
+    }
+  }
+  if (
+    mergedRawFrames === item.rawFrames && mergedLastFrameSeq === (item.lastFrameSeq ?? 0) &&
+    mergedEvents === item.events && mergedStreamPreview === item.streamPreview &&
+    mergedUsage === item.usage &&
+    mergedStage === item.deliveryStage && !preservedStaleMetadata
+  ) return item;
+  const mergedCheckpoint = Math.max(item.lastCheckpointSeq ?? 0, prevRun.lastCheckpointSeq ?? 0);
+  return {
+    ...item, deliveryStage: mergedStage, attemptId: item.attemptId ?? prevRun.attemptId,
+    turnStatus: preservedStaleMetadata && prevRun.turnStatus ? prevRun.turnStatus : item.turnStatus,
+    attemptStatus: preservedStaleMetadata && prevRun.attemptStatus ? prevRun.attemptStatus : item.attemptStatus,
+    workerId: item.workerId ?? prevRun.workerId, harness: item.harness ?? prevRun.harness, sessionId: item.sessionId ?? prevRun.sessionId,
+    lastCheckpointSeq: mergedCheckpoint > 0 ? mergedCheckpoint : item.lastCheckpointSeq, claimedAt: item.claimedAt ?? prevRun.claimedAt,
+    leaseExpiresAt: preservedStaleMetadata && prevRun.leaseExpiresAt ? prevRun.leaseExpiresAt : item.leaseExpiresAt,
+    streamPreview: mergedStreamPreview, events: mergedEvents, rawFrames: mergedRawFrames,
+    lastFrameSeq: mergedLastFrameSeq > 0 ? mergedLastFrameSeq : item.lastFrameSeq,
+    usage: mergedUsage,
+  };
+}
 
+function mergeThreadMetadata(prevThread: Thread, nextThread: Thread): Thread {
   // Preserve canonical identity, viewerRole, summary unread counters, and fuseDrafts if omitted (R08, R09, R16).
   const threadId = nextThread.threadId ?? prevThread.threadId;
   const viewerRole = nextThread.viewerRole ?? prevThread.viewerRole;
@@ -161,7 +204,7 @@ export function mergeThreadPreservingLiveRuns(prevThread: Thread | undefined, ne
     unhandledMentionSeqs !== nextThread.unhandledMentionSeqs ||
     fuseDrafts !== nextThread.fuseDrafts;
 
-  if (!changed && !metaChanged) return nextThread;
+  if (!metaChanged) return nextThread;
   return {
     ...nextThread,
     ...(threadId !== undefined ? { threadId } : {}),
@@ -171,8 +214,6 @@ export function mergeThreadPreservingLiveRuns(prevThread: Thread | undefined, ne
     ...(firstUnreadSeq !== undefined ? { firstUnreadSeq } : {}),
     ...(unhandledMentionSeqs !== undefined ? { unhandledMentionSeqs } : {}),
     ...(fuseDrafts !== undefined ? { fuseDrafts } : {}),
-    ...(refreshed?.postHistory ? { postHistory: refreshed.postHistory } : {}),
-    items: changed ? refreshed?.items ?? mergedItems : nextThread.items,
   };
 }
 

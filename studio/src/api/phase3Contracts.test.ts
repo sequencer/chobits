@@ -8,7 +8,7 @@ import {
 } from './wireAdapters';
 import { getThreadAccessHelper } from './studioPermissions';
 import { resolveThreadFromRef } from '../lib/studioRouter';
-import { mergeThreadPreservingLiveRuns } from './studioHelpers';
+import { mergeThreadDetail, mergeThreadSnapshot } from './studioHelpers';
 import { matchesThreadIdentity } from '../types/models';
 import { apiCommitFuseDraft, apiSteerStudioRun, apiUpdateFuseDraft } from './httpClient';
 
@@ -152,14 +152,16 @@ describe('Phase 3 v3 wire contracts (R08, R09, R10, R12, R16, R17)', () => {
     const base = { id: 'th-1', homeSite: 'site-a', title: 'Long thread', status: 'open' };
     const summary = normalizeThread({ ...base, readUpToSeq: 5, firstUnreadSeq: 8, unreadCount: 2 });
     const detail = normalizeThread({ ...base, posts: [{ seq: 58, author: 'alice@site-a', body: 'tail' }] });
-    const merged = mergeThreadPreservingLiveRuns(summary, detail);
+    const merged = mergeThreadDetail(summary, detail);
     expect(merged).toMatchObject({ readUpToSeq: 5, firstUnreadSeq: 8, unreadCount: 2 });
     const read = normalizeThread({ ...base, readUpToSeq: 58, firstUnreadSeq: null, unreadCount: 0 });
     expect(read.firstUnreadSeq).toBeNull();
-    expect(mergeThreadPreservingLiveRuns(merged, read)).toMatchObject({ readUpToSeq: 58, firstUnreadSeq: null });
+    expect(mergeThreadSnapshot(merged, read, 'alice@site-a', {
+      viewer: 'alice@site-a', getThreadAccess: () => ({ canRead: true }),
+    })).toMatchObject({ readUpToSeq: 58, firstUnreadSeq: null });
   });
 
-  it('R10: mergeThreadPreservingLiveRuns preserves already-loaded older/folded posts and canonical metadata', () => {
+  it('R10: mergeThreadDetail preserves already-loaded older/folded posts and canonical metadata', () => {
     const prev = normalizeThread({
       id: 'rth-1',
       homeSite: 'site-a',
@@ -184,7 +186,7 @@ describe('Phase 3 v3 wire contracts (R08, R09, R10, R12, R16, R17)', () => {
         { seq: 51, author: 'alice@site-a~1', body: 'latest post updated', created_at: '2026-12-26T00:50:00Z' },
       ],
     });
-    const merged = mergeThreadPreservingLiveRuns(prev, next);
+    const merged = mergeThreadDetail(prev, next);
     const seqs = merged.items.filter((i) => i.type === 'post').map((i) => i.seq);
     expect(seqs).toContain(1);
     expect(seqs).toContain(51);

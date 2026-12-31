@@ -235,7 +235,10 @@ export interface Thread {
   revision?: number; syncStatus?: ThreadSyncStatus; pendingSubmissions?: PendingThreadSubmission[];
   currentSeq?: number;
   plan?: ThreadPlan;
+  // False requests a detail refresh. Cached items may still be visible while it loads.
   detailLoaded?: boolean;
+  // Local snapshot identity. Incremental updates preserve it across object spreads.
+  snapshotVersion?: symbol;
   // Studio-only paging state. An end sequence separates history from the live tail.
   postHistory?: { hasEarlier: boolean; includeFolded: boolean; endSeq?: number };
   viewerRole?: ThreadRole;

@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { INITIAL_THREADS } from '../../__tests__/fixtures';
 import { postsOf, timelineThread } from '../../lib/threadHistory';
 import type { Thread, ThreadPostItem } from '../../types/models';
-import { mergeThreadPreservingLiveRuns } from '../studioHelpers';
+import { mergeThreadDetail, mergeThreadSnapshot } from '../studioHelpers';
 import * as api from '../httpClient';
 import { createPostHistoryActions } from './postHistory';
 
@@ -40,7 +40,7 @@ it('bounds legacy accumulated history on the next live detail response', () => {
   const post = seed.items.find((item) => item.type === 'post')!;
   const history = Array.from({ length: 150_000 }, (_, i) => ({ ...post, seq: i + 1 }));
   const tail = { ...post, seq: history.length + 1 };
-  const refreshed = mergeThreadPreservingLiveRuns(
+  const refreshed = mergeThreadDetail(
     { ...seed, items: history },
     { ...seed, detailLoaded: true, items: [tail] },
   );
@@ -59,6 +59,60 @@ function page(end: number, size = 50, step = 1) {
   });
 }
 
+const access = { viewer: 'alice@site-a', getThreadAccess: () => ({ canRead: true }) };
+function snapshot(previous: Thread, next: Thread) {
+  return mergeThreadSnapshot(previous, next, access.viewer, access);
+}
+
+it('retains detached history across repeated summaries while refreshing detail and counters', () => {
+  const postHistory = { endSeq: 50, hasEarlier: false, includeFolded: false };
+  const thread = { ...INITIAL_THREADS[0]!, detailLoaded: true, items: [...page(50), ...page(200)], postHistory };
+  const summary = { ...thread, postHistory: undefined, detailLoaded: false, items: [], unreadCount: 3 };
+  const pending = snapshot(snapshot(thread, summary), summary);
+  expect(pending.detailLoaded).toBe(false);
+  expect(pending.unreadCount).toBe(3);
+  expect(pending.items).toBe(thread.items);
+  expect(pending.postHistory).toBe(postHistory);
+  const refreshed = mergeThreadDetail(pending, { ...summary, detailLoaded: true, items: page(201) });
+  expect(postsOf(timelineThread(refreshed))).toEqual(page(50));
+  expect(postsOf(refreshed).at(-1)?.seq).toBe(201);
+});
+
+it('does not carry cached posts into a revoked or different thread summary', () => {
+  const thread = { ...INITIAL_THREADS[0]!, items: page(50) };
+  const summary = { ...thread, detailLoaded: false, items: [] };
+  expect(snapshot(thread, { ...summary, syncStatus: 'revoked' }).items).toEqual([]);
+  expect(snapshot(thread, { ...summary, hostSite: 'other' }).items).toEqual([]);
+  expect(snapshot(thread, { ...summary, threadId: 'other' }).items).toEqual([]);
+});
+
+it('merges partial run updates without replacing posts, missing runs or newer frames', () => {
+  const seed = INITIAL_THREADS[0]!;
+  const run = seed.items.find((item) => item.type === 'run')!;
+  const live = { ...run, status: 'running' as const, lastCheckpointSeq: 5, streamPreview: 'latest' };
+  const other = { ...run, runId: 'other' };
+  const added = { ...run, runId: 'added' };
+  const post = page(1, 1)[0]!;
+  const thread = { ...seed, items: [post, live, other] };
+  const stale = { ...live, lastCheckpointSeq: 4, streamPreview: 'old' };
+  const next = snapshot(thread, { ...seed, detailLoaded: false, items: [stale, added] });
+  expect(next.items).toEqual([post, live, other, added]);
+  expect(next.detailLoaded).toBe(false);
+});
+
+it('isolates cached metadata and history across viewers, permission loss and prior revocation', () => {
+  const seed = INITIAL_THREADS[0]!;
+  const thread = { ...seed, unreadCount: 7, items: page(50), postHistory: { hasEarlier: true, includeFolded: false } };
+  const summary = { ...seed, unreadCount: undefined, detailLoaded: false, items: [] };
+  expect(mergeThreadSnapshot(thread, summary, 'bob@site-a', access)).toEqual({ ...summary, snapshotVersion: expect.any(Symbol) });
+  expect(mergeThreadSnapshot(thread, summary, access.viewer, {
+    ...access, getThreadAccess: () => ({ canRead: false }),
+  })).toEqual({ ...summary, snapshotVersion: expect.any(Symbol) });
+  expect(snapshot({ ...thread, syncStatus: 'revoked' }, summary)).toEqual({ ...summary, snapshotVersion: expect.any(Symbol) });
+  const different = { ...summary, id: 'different', threadId: thread.threadId ?? thread.id };
+  expect(snapshot(thread, different)).toEqual({ ...different, snapshotVersion: expect.any(Symbol) });
+});
+
 function historyFixture(items: Thread['items']) {
   let thread: Thread = { ...INITIAL_THREADS[0]!, detailLoaded: true, items };
   const actions = createPostHistoryActions({
@@ -69,7 +123,7 @@ function historyFixture(items: Thread['items']) {
   return {
     ...actions, id: thread.id, read: () => thread, visible: () => postsOf(timelineThread(thread)),
     refresh: (items: Thread['items']) => {
-      thread = mergeThreadPreservingLiveRuns(thread, { ...thread, postHistory: undefined, items });
+      thread = mergeThreadDetail(thread, { ...thread, postHistory: undefined, items });
     },
   };
 }

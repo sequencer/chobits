@@ -11,7 +11,7 @@ import { createStudioActions } from './store/actions';
 import { useStudioBackend } from './store/backend';
 import { createActionServices } from './store/services';
 import { useStudioState } from './store/state';
-import { useThreadSync } from './store/threadSync';
+import { createThreadDetailLoader, useThreadSync } from './store/threadSync';
 
 export {
   buildCreatePostWirePayloadHelper,
@@ -21,7 +21,7 @@ export {
   deriveThreadTitle,
   getThreadWorkspaceSlugHelper,
   isThreadUserPinnedHelper,
-  mergeThreadPreservingLiveRuns,
+  mergeThreadDetail,
   resolveSelectedRunHelper,
   toggleProjectFolderCollapsedHelper,
   toggleUserPinnedListHelper,
@@ -85,7 +85,12 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
   const snapshot = { ...state, ...derived, threadsById, projectsById, bootstrapSettled };
   const read = useCommittedSnapshot(snapshot);
 
+  const refreshThreadDetail = useMemo(
+    () => createThreadDetailLoader(read, updates.setThreads, seedBootstrap.viewer),
+    [read, updates.setThreads, seedBootstrap.viewer],
+  );
   const subscribeLogin = useStudioEventStream({
+    refreshThreadDetail,
     ...updates,
     isLiveSession,
     session,
@@ -107,10 +112,10 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     loadThreadRepositories: backend.loadThreadRepositories,
   });
   const actions = useMemo(() => createStudioActions(createActionServices({
-    read, updates, backend, history, inputs, frameRequests, subscribeLogin,
-  })), [read, updates, backend, history, inputs, frameRequests, subscribeLogin]);
+    sessionViewer: seedBootstrap.viewer, refreshThreadDetail, read, updates, backend, history, inputs, frameRequests, subscribeLogin,
+  })), [seedBootstrap.viewer, refreshThreadDetail, read, updates, backend, history, inputs, frameRequests, subscribeLogin]);
 
-  useThreadSync(state, threadsById, updates.setThreads, isLiveSession, actions.hydrateRunFrames);
+  useThreadSync(state, threadsById, refreshThreadDetail, isLiveSession, actions.hydrateRunFrames);
 
   const value: StudioState = {
     ...state,

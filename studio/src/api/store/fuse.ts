@@ -6,11 +6,11 @@ import type { StudioApi } from '../studioContext';
 import { runCatch, type ReadState, type ActionServices } from './services';
 
 type Dependencies = Pick<ActionServices,
-  | 'connected' | 'mapThread' | 'syncThread' | 'withCanTalk'
+  | 'connected' | 'mapThread' | 'refreshThreadDetail' | 'withCanTalk'
 > & ReadState<'threadsById' | 'viewer'>;
 
 export function createFuseActions({
-  read, connected, mapThread, syncThread, withCanTalk,
+  read, connected, mapThread, refreshThreadDetail, withCanTalk,
 }: Dependencies) {
   return {
     async createFuseDraft(threadId, input) {
@@ -82,7 +82,7 @@ export function createFuseActions({
             return { draft };
           } catch (err) {
             if (err instanceof api.ApiError && err.status === 409) {
-              void api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => {});
+              void refreshThreadDetail(threadId).catch(() => {});
             }
             throw err;
           }
@@ -112,7 +112,7 @@ export function createFuseActions({
             return { draft };
           } catch (err) {
             if (err instanceof api.ApiError && err.status === 409) {
-              void api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => {});
+              void refreshThreadDetail(threadId).catch(() => {});
             }
             throw err;
           }
@@ -152,12 +152,11 @@ export function createFuseActions({
             if (receipt.status === 'pending') {
               return { status: 'pending' as const };
             }
-            const detail = await api.apiGetThread(threadId);
-            syncThread(threadId, detail);
+            const detail = await refreshThreadDetail(threadId);
             return { status: 'committed' as const, thread: detail };
           } catch (err) {
             if (err instanceof api.ApiError && err.status === 409) {
-              void api.apiGetThread(threadId).then((srv) => syncThread(threadId, srv)).catch(() => {});
+              void refreshThreadDetail(threadId).catch(() => {});
             }
             throw err;
           }
