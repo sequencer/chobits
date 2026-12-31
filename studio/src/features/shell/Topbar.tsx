@@ -27,10 +27,19 @@ export interface TopbarProps {
   mobileRightAvailable?: boolean;
   mobileRightOpen?: boolean;
   onToggleMobileRight?: () => void;
+  onScrollToTop?: () => void;
   onSignOut?: () => void;
 }
 
 const navClick = (fn: () => void) => (e: MouseEvent) => { e.preventDefault(); fn(); };
+const INTERACTIVE_TOPBAR_SELECTOR = 'a, button, input, select, textarea, [role="button"], [role="menuitem"], [role="menu"]';
+const TOUCH_DOUBLE_TAP_MS = 350;
+const TOUCH_DOUBLE_TAP_MAX_DIST_PX = 28;
+const TOUCH_DBLCLICK_DEDUPE_MS = 450;
+
+function isInteractiveTopbarTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest(INTERACTIVE_TOPBAR_SELECTOR));
+}
 
 export const Topbar = memo(function Topbar({
   mobileNavAvailable = false,
@@ -39,6 +48,7 @@ export const Topbar = memo(function Topbar({
   mobileRightAvailable = false,
   mobileRightOpen = false,
   onToggleMobileRight,
+  onScrollToTop,
   onSignOut,
 }: TopbarProps) {
   const t = useSliceT(SHELL_MESSAGES);
@@ -51,6 +61,8 @@ export const Topbar = memo(function Topbar({
   const viewerBtnRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLUListElement | null>(null);
   const wasOpenOnTriggerDownRef = useRef(false);
+  const lastTouchTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+  const lastTouchDoubleTapAtRef = useRef(-Infinity);
   const [menuOpenForViewer, setMenuOpenForViewer] = useState<string | null>(null);
   const {
     viewer, streamReconnecting, serviceReadiness, centerView, dashboardExpandedPane,
@@ -172,6 +184,33 @@ export const Topbar = memo(function Topbar({
     }
   }, [accountMenuOpen, openAccountMenu]);
 
+  const handleHeaderDoubleClick = useCallback((e: MouseEvent<HTMLElement>) => {
+    if (isInteractiveTopbarTarget(e.target)) return;
+    if (Date.now() - lastTouchDoubleTapAtRef.current < TOUCH_DBLCLICK_DEDUPE_MS) return;
+    onScrollToTop?.();
+  }, [onScrollToTop]);
+
+  const handleHeaderPointerUp = useCallback((e: PointerEvent<HTMLElement>) => {
+    if (e.pointerType !== 'touch' || !e.isPrimary) return;
+    if (isInteractiveTopbarTarget(e.target)) {
+      lastTouchTapRef.current = null;
+      return;
+    }
+    const now = Date.now();
+    const prev = lastTouchTapRef.current;
+    if (
+      prev &&
+      now - prev.time <= TOUCH_DOUBLE_TAP_MS &&
+      Math.hypot(e.clientX - prev.x, e.clientY - prev.y) <= TOUCH_DOUBLE_TAP_MAX_DIST_PX
+    ) {
+      lastTouchTapRef.current = null;
+      lastTouchDoubleTapAtRef.current = now;
+      onScrollToTop?.();
+    } else {
+      lastTouchTapRef.current = { time: now, x: e.clientX, y: e.clientY };
+    }
+  }, [onScrollToTop]);
+
   const handleSignOut = useCallback(() => {
     closeAccountMenu();
     if (onSignOut) {
@@ -198,7 +237,11 @@ export const Topbar = memo(function Topbar({
 
   return (
     <>
-      <Theme theme="g100">
+      <Theme
+        theme="g100"
+        onDoubleClick={handleHeaderDoubleClick}
+        onPointerUp={handleHeaderPointerUp}
+      >
         <Header aria-label={banner || 'Chobits Studio'}>
           {mobileNavAvailable && onToggleMobileNav && (
             <HeaderMenuButton aria-label={mobileNavOpen ? t('topbarMobileMenuCloseAria') : t('topbarMobileMenuAria')} isActive={mobileNavOpen} onClick={onToggleMobileNav} isCollapsible />

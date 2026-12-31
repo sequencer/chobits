@@ -6,7 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { INITIAL_EXECUTION_HOLDS, INITIAL_IDENTITIES, INITIAL_PROJECTS, INITIAL_THREADS } from '../../__tests__/fixtures';
 import * as api from '../../api/httpClient';
 import { setPhrasePreference } from '../../lib/phraseCompletion';
-import { runProgrammaticScroll } from '../../lib/programmaticScroll';
+import { runProgrammaticScroll, scrollElementToTop } from '../../lib/programmaticScroll';
 import { clearMediaObjectUrlCache } from '../../lib/mediaPreview';
 import { useStudioActions, useStudioChannelSelector } from '../../api/studioContext';
 import { beginDraftSecretMint, clearMintedSecretLeases, getDraftSecretGrants } from '../../lib/secretLeaseTokens';
@@ -713,6 +713,11 @@ async function mountMobileComposerShell(initialWidth: number) {
   vi.spyOn(api, 'completeWordPrediction').mockResolvedValue({ suffix: null, confidence: 0 });
   const scrollState = { scrollHeight: 2800, clientHeight: 700, scrollTop: 2100 };
 
+  const scrollToSpy = vi.fn((arg?: ScrollToOptions | number, y?: number) => {
+    const next = typeof arg === 'number' ? (y ?? arg) : (arg?.top ?? scrollState.scrollTop);
+    scrollState.scrollTop = next;
+  });
+
   function Shell() {
     const actions = useStudioActions();
     const { registerCenterContainer, registerScrollContainer } = useStudioDom();
@@ -729,6 +734,10 @@ async function mountMobileComposerShell(initialWidth: number) {
               get: () => scrollState.scrollTop,
               set: (v: number) => { scrollState.scrollTop = v; },
             });
+            el.scrollTo = ((arg?: ScrollToOptions | number, y?: number) => {
+              scrollToSpy(arg, y);
+              el.dispatchEvent(new Event('scroll'));
+            }) as typeof el.scrollTo;
           }}
           className="gl-scroll has-docked-composer"
           data-testid="mobile-scroller"
@@ -774,6 +783,8 @@ async function mountMobileComposerShell(initialWidth: number) {
   const wrap = () => container.querySelector<HTMLElement>('.dl-composer-wrap')!;
   const inner = () => container.querySelector<HTMLElement>('.cb-composer-inner')!;
   const restoreBtn = () => container.querySelector<HTMLButtonElement>('[data-testid="composer-restore-btn"]')!;
+  const scrollTopBtn = () => container.querySelector<HTMLButtonElement>('[data-testid="composer-scroll-top-btn"]')!;
+  const scrollTopSlot = () => container.querySelector<HTMLElement>('.cb-composer-scroll-top-slot')!;
   const textarea = () => container.querySelector<HTMLTextAreaElement>('[data-composer-input]')!;
 
   const scrollToPos = async (nextTop: number) => {
@@ -783,7 +794,7 @@ async function mountMobileComposerShell(initialWidth: number) {
     });
   };
 
-  return { scroller, center, wrap, inner, restoreBtn, textarea, scrollState, scrollToPos };
+  return { scroller, center, wrap, inner, restoreBtn, scrollTopBtn, scrollTopSlot, textarea, scrollState, scrollToPos, scrollToSpy };
 }
 
 it('auto-collapses the composer on large mobile scroll, restores via button, and re-opens/focuses on repeated reply to the same post', async () => {
@@ -1115,4 +1126,62 @@ it('consumes composer focus requests once across thread switches while still foc
   await renderActive(other);
   await renderActive(thread);
   expect(document.activeElement).not.toBe(textarea());
+});
+
+it('shows a circular scroll-to-top button beside the collapsed mobile composer pill, jumps to top without expanding, and tucks away at the top', async () => {
+  const prevWidth = window.innerWidth;
+  try {
+    const { scroller, wrap, restoreBtn, scrollTopBtn, scrollTopSlot, scrollState, scrollToPos, scrollToSpy } =
+      await mountMobileComposerShell(390);
+
+    // While expanded, both island controls are non-tabbable.
+    expect(restoreBtn().tabIndex).toBe(-1);
+    expect(scrollTopBtn().tabIndex).toBe(-1);
+    expect(scrollTopSlot().classList.contains('is-hidden')).toBe(true);
+
+    // Programmatic scroll-to-top (e.g. from double-clicking Topbar) while expanded must not collapse composer.
+    await act(async () => {
+      scrollElementToTop(scroller);
+    });
+    expect(scrollState.scrollTop).toBe(0);
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(false);
+
+    // Scroll down far enough to collapse the composer into the Dynamic Island pill + scroll-top circle.
+    await scrollToPos(320);
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(true);
+    expect(container.querySelector('.cb-composer-restore-island')).not.toBeNull();
+    expect(restoreBtn().tabIndex).toBe(0);
+    expect(scrollTopBtn().tabIndex).toBe(0);
+    expect(scrollTopBtn().getAttribute('aria-label')).toBe('回到顶部');
+    expect(scrollTopSlot().classList.contains('is-hidden')).toBe(false);
+    expect(scrollTopSlot().getAttribute('aria-hidden')).toBe('false');
+
+    // Clicking the circular scroll-to-top button smoothly jumps to top: 0 and keeps the composer collapsed.
+    scrollToSpy.mockClear();
+    await act(async () => {
+      scrollTopBtn().click();
+    });
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 0, behavior: 'smooth' }, undefined);
+    expect(scrollState.scrollTop).toBe(0);
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(true);
+    expect(scrollTopSlot().classList.contains('is-hidden')).toBe(true);
+    expect(scrollTopSlot().getAttribute('aria-hidden')).toBe('true');
+    expect(scrollTopBtn().tabIndex).toBe(-1);
+    expect(restoreBtn().tabIndex).toBe(0);
+
+    // Scrolling back down while still collapsed re-surfaces the circular scroll-to-top button.
+    await scrollToPos(120);
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(true);
+    expect(scrollTopSlot().classList.contains('is-hidden')).toBe(false);
+    expect(scrollTopBtn().tabIndex).toBe(0);
+
+    // Entering chain mode hides both controls.
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="trigger-chain-mode"]')!.click();
+    });
+    expect(restoreBtn().tabIndex).toBe(-1);
+    expect(scrollTopBtn().tabIndex).toBe(-1);
+  } finally {
+    await setViewportWidth(prevWidth);
+  }
 });

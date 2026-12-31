@@ -8,6 +8,7 @@ import {
   ChevronLeft, ChevronRight, ChevronUp, Close, Earth, InProgress, Maximize, Minimize,
 } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { useStudioDom } from '../../api/studioDomContext';
 import { parseIdentityAddress } from '../../api/wakePlan';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
@@ -167,6 +168,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
     setSiteConsoleOpen, setDashboardExpandedPane, decideExecutionHold, canDecideExecutionHold,
     decideInvitation, markMentionHandled, markAllMentionsHandled,
   } = useStudioActions();
+  const { registerScrollContainer } = useStudioDom();
 
   const [holdError, setHoldError] = useState<string | null>(null);
   const [inviteError, setInviteError] = useState<string | null>(null);
@@ -381,7 +383,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
   const agentKind = (status: Identity['status'], running: boolean) => (running || status === 'busy' ? 'in-progress' : status === 'online' ? 'succeeded' : status === 'idle' ? 'caution-minor' : 'informative');
 
   return (
-    <Theme theme={dashboardTheme} className="gl-dashboard cb-home-dashboard">
+    <Theme ref={registerScrollContainer} theme={dashboardTheme} className="gl-dashboard cb-home-dashboard">
       <div className="cb-home-stage">
         <Grid fullWidth className="cb-home-hero-grid">
           <Column sm={4} md={8} lg={16}>

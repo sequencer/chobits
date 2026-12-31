@@ -17,6 +17,7 @@ import { NoDataEmptyState } from '@carbon/ibm-products';
 import '../../lib/carbonSetup';
 import { StudioPageHeader } from '../../components/StudioPageHeader';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { useStudioDom } from '../../api/studioDomContext';
 import { parseIdentityAddress } from '../../api/wakePlan';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
@@ -149,6 +150,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
     archiveAgent, unarchiveAgent, deleteAgent, setResourceSharePolicy, createUserSecret, updateUserSecret, deleteUserSecret,
     fetchUserSecretAccesses, revokeSecretLease, refreshUserSecrets,
   } = useStudioActions();
+  const { registerScrollContainer } = useStudioDom();
 
   const [agentFilter, setAgentFilter] = useState('');
   const [deletingAgent, setDeletingAgent] = useState<Identity | null>(null);
@@ -371,7 +373,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
   const selectedTabIndex = Math.max(0, SETTINGS_SECTIONS.indexOf(settingsSection));
 
   return (
-    <div className="gl-dashboard" data-testid="user-settings-page">
+    <div ref={registerScrollContainer} className="gl-dashboard" data-testid="user-settings-page">
       <StudioPageHeader
         breadcrumbs={[{
           key: 'dashboard',

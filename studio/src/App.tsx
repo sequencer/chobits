@@ -34,6 +34,7 @@ import {
   usePanelSizes,
   useVisualViewportSync,
 } from './lib/panelSizing';
+import { scrollElementToTop } from './lib/programmaticScroll';
 import { useMobileDrawerSwipe } from './lib/useMobileDrawerSwipe';
 import { isUncategorizedProjectId } from './types/models';
 
@@ -180,7 +181,7 @@ function StudioWorkspaceShell(): JSX.Element {
     closeSpawnAgentModal,
     closeCronjobModal,
   } = useStudioActions();
-  const { registerCenterContainer, registerScrollContainer } = useStudioDom();
+  const { scrollContainerRef, registerCenterContainer, registerScrollContainer } = useStudioDom();
 
   const carbonTheme = theme === 'dark' ? 'g100' : 'g10';
   const { tc } = useI18n();
@@ -376,8 +377,20 @@ function StudioWorkspaceShell(): JSX.Element {
   };
 
   const shellRef = useRef<HTMLDivElement | null>(null);
+  const leftScrollRef = useRef<HTMLDivElement | null>(null);
+  const rightScrollRef = useRef<HTMLDivElement | null>(null);
   const openDrawerSide = isMobile ? (mobileNavOpen ? 'left' : isMobileRightOpen ? 'right' : null) : null;
   useMobileDrawerSwipe({ openSide: openDrawerSide, shellRef, onDismiss: closeMobilePanels });
+
+  const handleScrollToTop = useCallback(() => {
+    const scroller: HTMLElement | null =
+      isMobile && mobileNavOpen
+        ? leftScrollRef.current
+        : isMobile && isMobileRightOpen
+          ? rightScrollRef.current
+          : scrollContainerRef.current;
+    if (scroller?.isConnected) scrollElementToTop(scroller);
+  }, [isMobile, isMobileRightOpen, mobileNavOpen, scrollContainerRef]);
 
   const shellWrapperRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -405,6 +418,7 @@ function StudioWorkspaceShell(): JSX.Element {
         mobileRightAvailable={isMobile && ((isThreadView && Boolean(activeThread)) || isProjectWikiView)}
         mobileRightOpen={isMobile && isMobileRightOpen}
         onToggleMobileRight={handleToggleMobileRight}
+        onScrollToTop={handleScrollToTop}
       />
       <Content className="cb-shell-content">
         <div ref={shellRef} className={shellCls} style={shellStyle} data-studio-settled={bootstrapSettled ? 'true' : 'false'}>
@@ -414,7 +428,7 @@ function StudioWorkspaceShell(): JSX.Element {
           {isProjectWikiView && activeProject ? (
             <ScopedErrorBoundary className="gl-left" resetKey={activeProject.id}>
               <Suspense fallback={<aside className="gl-left cb-route-loading" aria-busy="true" />}>
-                <WikiLeftSidebar project={activeProject} resizeHandle={leftResizeHandle} />
+                <WikiLeftSidebar project={activeProject} resizeHandle={leftResizeHandle} scrollRef={leftScrollRef} />
               </Suspense>
             </ScopedErrorBoundary>
           ) : (
@@ -428,6 +442,7 @@ function StudioWorkspaceShell(): JSX.Element {
                   : undefined
               }
               resizeHandle={isLeftRail ? undefined : leftResizeHandle}
+              scrollRef={leftScrollRef}
             />
           )}
 
@@ -491,7 +506,7 @@ function StudioWorkspaceShell(): JSX.Element {
             <aside className="gl-right">
               {rightResizeHandle}
               {mobileSheetBar}
-              <div className="gl-right-scroll">
+              <div ref={rightScrollRef} className="gl-right-scroll">
                 <ScopedErrorBoundary resetKey={`${activeProject.id}:wiki-toc`}>
                   <Suspense fallback={null}>
                     <WikiTocSidebar project={activeProject} />
@@ -513,7 +528,7 @@ function StudioWorkspaceShell(): JSX.Element {
                   {previewConfigured && (hasRightPreview || previewThread === activeThread.id) && (
                     <PreviewPane key={`preview-${activeThread.id}`} threadId={activeThread.id} visible={hasRightPreview} />
                   )}
-                  {hasRightPreview && !previewConfigured && <div className="gl-right-scroll">{tp('previewDisabled')}</div>}
+                  {hasRightPreview && !previewConfigured && <div ref={rightScrollRef} className="gl-right-scroll">{tp('previewDisabled')}</div>}
                   {hasRightPreview ? null : rightPanelMode === 'editor' ? (
                     <StudioEditorPane
                       key={activeThread.id}
@@ -530,19 +545,19 @@ function StudioWorkspaceShell(): JSX.Element {
                       onDetailHeightChange={(next) => setPanelSize('devtoolsDetailHeight', next)}
                     />
                   ) : rightPanelMode === 'git' ? (
-                    <div className="gl-right-scroll">
+                    <div ref={rightScrollRef} className="gl-right-scroll">
                       <GitSidebar key={activeThread.id} thread={activeThread} />
                     </div>
                   ) : rightPanelMode === 'runs' ? (
-                    <div className="gl-right-scroll">
+                    <div ref={rightScrollRef} className="gl-right-scroll">
                       <AgentRunsSidebar thread={activeThread} />
                     </div>
                   ) : rightPanelMode === 'secrets' ? (
-                    <div className="gl-right-scroll">
+                    <div ref={rightScrollRef} className="gl-right-scroll">
                       <ThreadSecretsSidebar key={activeThread.id} thread={activeThread} />
                     </div>
                   ) : (
-                    <div className="gl-right-scroll">
+                    <div ref={rightScrollRef} className="gl-right-scroll">
                       <ThreadInfoSidebar key={activeThread.id} thread={activeThread} />
                     </div>
                   )}

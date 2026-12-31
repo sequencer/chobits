@@ -852,7 +852,8 @@
         transform $duration-moderate-01 motion(entrance, expressive) $duration-fast-01,
         visibility 0ms linear 0ms;
     }
-    .cb-composer-restore-btn { pointer-events: auto; }
+    .cb-composer-restore-btn,
+    .cb-composer-scroll-top-slot:not(.is-hidden) .cb-composer-scroll-top-btn { pointer-events: auto; }
   }
 }
 
@@ -896,6 +897,7 @@
   padding-block: $spacing-03 calc(#{$spacing-04} + env(safe-area-inset-bottom, 0px));
   z-index: 2;
   display: flex;
+  align-items: center;
   justify-content: center;
   pointer-events: none;
   visibility: hidden;
@@ -907,24 +909,95 @@
     visibility 0ms linear $duration-fast-02;
 }
 
+.cb-composer-restore-island {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+@mixin floating-island-surface {
+  border: 1px solid var(--cds-border-subtle-01);
+  background: var(--cds-layer-01);
+  color: var(--cds-text-primary);
+  box-shadow: 0 4px 16px var(--cds-shadow);
+  cursor: pointer;
+  transition:
+    background-color $duration-fast-01 motion(standard, productive),
+    border-color $duration-fast-01 motion(standard, productive),
+    transform $duration-fast-01 motion(standard, productive);
+  @supports (backdrop-filter: blur(1px)) {
+    background: color-mix(in srgb, var(--cds-layer-01) 86%, transparent);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+  }
+  &:hover {
+    background: var(--cds-layer-hover-01);
+    border-color: var(--cds-border-strong-01);
+  }
+  &:focus-visible { @include focus-ring; }
+  &:active {
+    background: var(--cds-layer-active-01);
+    transform: scale(0.96);
+  }
+}
+
 .cb-composer-restore-btn {
   @include irow($spacing-02);
   @include type.type-style('label-02');
+  @include floating-island-surface;
   position: relative;
+  z-index: 1;
+  block-size: 2.75rem;
   min-block-size: 2.75rem;
   padding-inline: $spacing-05;
-  border: 1px solid var(--cds-border-subtle-01);
   border-radius: 999px;
-  background: var(--cds-layer-01);
-  color: var(--cds-text-primary);
-  box-shadow: 0 2px 12px rgb(0 0 0 / 16%);
-  cursor: pointer;
-  @supports (backdrop-filter: blur(1px)) {
-    background: color-mix(in srgb, var(--cds-layer-01) 85%, transparent);
-    backdrop-filter: blur(16px);
+}
+
+.cb-composer-scroll-top-slot {
+  position: relative;
+  z-index: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  inline-size: 2.75rem;
+  margin-inline-start: $spacing-03;
+  opacity: 1;
+  transform: translateX(0) scale(1);
+  visibility: visible;
+  transition:
+    inline-size $duration-moderate-01 motion(standard, expressive),
+    margin-inline-start $duration-moderate-01 motion(standard, expressive),
+    opacity $duration-fast-02 motion(entrance, productive),
+    transform $duration-moderate-01 motion(entrance, expressive),
+    visibility 0ms linear 0ms;
+
+  &.is-hidden {
+    inline-size: 0;
+    margin-inline-start: 0;
+    opacity: 0;
+    transform: translateX(-0.75rem) scale(0.5);
+    pointer-events: none;
+    visibility: hidden;
+    transition:
+      inline-size $duration-moderate-01 motion(standard, expressive),
+      margin-inline-start $duration-moderate-01 motion(standard, expressive),
+      opacity $duration-fast-01 motion(exit, productive),
+      transform $duration-moderate-01 motion(exit, expressive),
+      visibility 0ms linear $duration-moderate-01;
   }
-  &:focus-visible { @include focus-ring; }
-  &:active { background: var(--cds-layer-active-01); }
+}
+
+.cb-composer-scroll-top-btn {
+  @include floating-island-surface;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  inline-size: 2.75rem;
+  block-size: 2.75rem;
+  padding: 0;
+  border-radius: 50%;
 }
 
 .cb-composer-restore-dot {
@@ -1216,6 +1289,7 @@ html[data-vv-keyboard='true'] {
     .cb-composer-dock-shelf, .cb-composer-inner, .cb-composer-restore-dock { transition: none; }
   }
   .cb-composer-dock-shelf, .cb-composer-inner, .cb-composer-restore-dock,
+  .cb-composer-restore-btn, .cb-composer-scroll-top-slot, .cb-composer-scroll-top-btn,
   .dl-composer-wrap .dl-row > .dl-avatar-col, .dl-composer-wrap .dl-refs-stack,
   .dl-composer-wrap .gl-editor-body, .dl-composer-wrap .cb-composer-atts,
   .dl-composer-wrap .cb-whisper-bar, .dl-composer-wrap .cb-composer-readonly,

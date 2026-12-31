@@ -5,6 +5,7 @@ import { ArrowRight, Chat, Document, FolderOpen } from '@carbon/icons-react';
 import { NoDataEmptyState, NotFoundEmptyState, ProductiveCard } from '@carbon/ibm-products';
 import { StudioPageHeader } from '../../components/StudioPageHeader';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { useStudioDom } from '../../api/studioDomContext';
 import { ProjectIconBadge } from '../../components/ProjectIcon';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
@@ -36,6 +37,7 @@ export const GlobalWikiDashboard = memo(function GlobalWikiDashboard() {
     shallowEqual,
   );
   const { openProjectWiki, openProjectDashboard } = useStudioActions();
+  const { registerScrollContainer } = useStudioDom();
   const [query, setQuery] = useState('');
 
   const visibleProjects = useMemo(() => getVisibleProjects(), [getVisibleProjects]);
@@ -72,7 +74,7 @@ export const GlobalWikiDashboard = memo(function GlobalWikiDashboard() {
   const illustrationTheme = theme === 'dark' ? 'dark' : 'light';
 
   return (
-    <div className="gl-dashboard">
+    <div ref={registerScrollContainer} className="gl-dashboard">
       <StudioPageHeader
         title={t('globalWikiTitle')}
         subtitle={t('globalWikiSubtitle', { projects: visibleProjects.length, pages: totalWikiPages })}

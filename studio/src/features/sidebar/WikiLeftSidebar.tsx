@@ -1,4 +1,4 @@
-import { memo, useState, type CSSProperties, type ReactNode } from 'react';
+import { memo, useState, type CSSProperties, type ReactNode, type Ref } from 'react';
 import { Button, Layer, Search } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import { Add, ArrowLeft, Book, ChevronDown, ChevronRight, Document, Earth, EventSchedule, FolderOpen, Home } from '@carbon/icons-react';
@@ -12,11 +12,12 @@ import type { Project, ProjectWikiPage } from '../../types/models';
 export interface WikiLeftSidebarProps {
   project: Project;
   resizeHandle?: ReactNode;
+  scrollRef?: Ref<HTMLDivElement>;
 }
 
 const EMPTY_PAGES: ProjectWikiPage[] = [];
 
-export const WikiLeftSidebar = memo(function WikiLeftSidebar({ project, resizeHandle }: WikiLeftSidebarProps) {
+export const WikiLeftSidebar = memo(function WikiLeftSidebar({ project, resizeHandle, scrollRef }: WikiLeftSidebarProps) {
   const t = useSliceT(SHELL_MESSAGES);
   const actions = useStudioActions();
   const { pages, activeSlug, wikiDraftMode, canEdit, siteConsoleOpen, actionableCount, enabledCronjobsCount, totalWikiPages } =
@@ -72,7 +73,7 @@ export const WikiLeftSidebar = memo(function WikiLeftSidebar({ project, resizeHa
         </Layer>
       </div>
 
-      <div className="cb-sidebar-scroll">
+      <div ref={scrollRef} className="cb-sidebar-scroll">
         <nav className="cb-mobile-nav-section" aria-label={t('topbarNavAria')}>
           <button type="button" className="cb-nav-item" onClick={() => actions.openDashboard()}>
             <Home size={16} className="cb-icon-fixed" aria-hidden="true" />

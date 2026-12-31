@@ -114,6 +114,7 @@ export const THREAD_MESSAGES = definePairs({
   restoreComposerBtn: ["展开", "Expand"],
   restoreComposerDraftBtn: ["继续输入", "Resume draft"],
   restoreComposerHint: ["展开输入框", "Expand message input"],
+  scrollToTopBtn: ["回到顶部", "Scroll to top"],
   composerPlaceholderDirect: ["发送至 #{iid}…", "Message #{iid}…"],
   composerShortcutHint: ["输入 @ 提及成员，/ 使用命令", "Type @ to mention someone or / for commands"],
   composerPlaceholderReply: ["回复 @{name} (#{seq})…", "Reply to @{name} (#{seq})…"],

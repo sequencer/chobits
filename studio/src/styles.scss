@@ -152,6 +152,7 @@ code, pre, kbd, samp, .mono { font-family: var(--mono); }
     min-block-size: calc(3rem + env(safe-area-inset-top, 0px));
     padding-block-start: env(safe-area-inset-top, 0px);
     padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
+    touch-action: manipulation;
   }
   .cds--content.cb-shell-content { margin-block-start: 0; }
 }

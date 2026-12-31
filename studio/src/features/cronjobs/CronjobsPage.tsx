@@ -10,6 +10,7 @@ import { NoDataEmptyState } from '@carbon/ibm-products';
 import '../../lib/carbonSetup';
 import { StudioPageHeader } from '../../components/StudioPageHeader';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { useStudioDom } from '../../api/studioDomContext';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
 import { CRONJOB_MESSAGES } from '../../i18n/cronjobMessages';
@@ -53,6 +54,7 @@ export const CronjobsPage = memo(function CronjobsPage() {
     shallowEqual,
   );
   const { openDashboard, openThread, openCronjobModal, updateCronjob, deleteCronjob, runCronjobNow, fetchCronjobRuns } = useStudioActions();
+  const { registerScrollContainer } = useStudioDom();
 
   const [filterTab, setFilterTab] = useState(0);
   const [busyByJob, setBusyByJob] = useState<Record<string, boolean>>({});
@@ -277,7 +279,7 @@ export const CronjobsPage = memo(function CronjobsPage() {
   };
 
   return (
-    <div className="gl-dashboard" data-testid="cronjobs-page">
+    <div ref={registerScrollContainer} className="gl-dashboard" data-testid="cronjobs-page">
       <StudioPageHeader
         breadcrumbs={[
           {

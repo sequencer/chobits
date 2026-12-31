@@ -5,7 +5,7 @@ import {
 import { useStudioDom } from '../api/studioDomContext';
 import { focusNoScroll, useIsomorphicLayoutEffect } from '../components/completionPopup';
 import { isMobileViewport, useIsMobileViewport } from './panelSizing';
-import { isInProgrammaticScroll, subscribeProgrammaticScroll } from './programmaticScroll';
+import { createProgrammaticScrollTracker } from './programmaticScroll';
 
 export const MIN_COLLAPSE_SCROLL_PX = 160;
 export const MAX_COLLAPSE_SCROLL_PX = 260;
@@ -13,8 +13,7 @@ export const COLLAPSE_VIEWPORT_RATIO = 0.28;
 export const FALLBACK_COLLAPSE_SCROLL_PX = 200;
 export const GESTURE_IDLE_RESET_MS = 450;
 export const DIRECTION_REVERSAL_TOLERANCE_PX = 8;
-
-const SMOOTH_ARRIVAL_TOLERANCE_PX = 2;
+export const SCROLL_TOP_SHOW_THRESHOLD_PX = 32;
 
 export interface MobileComposerScrollState {
   lastScrollTop: number;
@@ -192,6 +191,7 @@ export interface UseMobileComposerCollapseOptions {
 
 export interface MobileComposerCollapseBinding {
   isCollapsed: boolean;
+  canScrollToTop: boolean;
   restore: (e?: ReactMouseEvent<HTMLButtonElement>) => void;
 }
 
@@ -215,6 +215,7 @@ export function useMobileComposerCollapse({
   const enabled = isMobile && canTalk && !isChainMode;
 
   const [collapsedAt, setCollapsedAt] = useState<{ threadId: string; intentNonce: number } | null>(null);
+  const [canScrollToTop, setCanScrollToTop] = useState(false);
   const isCollapsed =
     enabled &&
     collapsedAt !== null &&
@@ -222,7 +223,6 @@ export function useMobileComposerCollapse({
     collapsedAt.intentNonce === focusIntentNonce;
 
   const stateRef = useRef<MobileComposerScrollState>(createMobileComposerScrollState());
-  const smoothTargetTopRef = useRef<number | null>(null);
   const threadIdRef = useRef(threadId);
   const intentNonceRef = useRef(focusIntentNonce);
   const isCollapsedRef = useRef(isCollapsed);
@@ -293,19 +293,23 @@ export function useMobileComposerCollapse({
   useEffect(() => {
     if (!enabled || typeof window === 'undefined') {
       stateRef.current = createMobileComposerScrollState();
-      smoothTargetTopRef.current = null;
       return undefined;
     }
 
     const scroller = getScroller();
     if (!scroller) {
       stateRef.current = createMobileComposerScrollState();
-      smoothTargetTopRef.current = null;
       return undefined;
     }
 
+    const syncCanScrollToTop = (clampedTop: number) => {
+      const next = clampedTop > SCROLL_TOP_SHOW_THRESHOLD_PX;
+      setCanScrollToTop((prev) => (prev === next ? prev : next));
+    };
+
     const reanchor = (timestamp = nowMs()) => {
       const { clampedTop } = clampScroll(scroller.scrollTop, scroller.scrollHeight, scroller.clientHeight);
+      syncCanScrollToTop(clampedTop);
       stateRef.current = createMobileComposerScrollState({
         lastScrollTop: clampedTop,
         lastScrollHeight: scroller.scrollHeight,
@@ -314,58 +318,25 @@ export function useMobileComposerCollapse({
     };
 
     reanchor();
-    smoothTargetTopRef.current = null;
 
-    const unsubscribeProgrammatic = subscribeProgrammaticScroll(scroller, (event) => {
-      const timestamp = nowMs();
-      const { clampedTop } = clampScroll(scroller.scrollTop, scroller.scrollHeight, scroller.clientHeight);
-      stateRef.current = createMobileComposerScrollState({
-        lastScrollTop: clampedTop,
-        lastScrollHeight: scroller.scrollHeight,
-        lastTimestamp: timestamp,
-      });
-      if (event.smooth && event.targetTop !== null) {
-        const { clampedTop: clampedTarget } = clampScroll(
-          event.targetTop,
-          scroller.scrollHeight,
-          scroller.clientHeight,
-        );
-        smoothTargetTopRef.current =
-          Math.abs(clampedTop - clampedTarget) <= SMOOTH_ARRIVAL_TOLERANCE_PX ? null : clampedTarget;
-      } else {
-        smoothTargetTopRef.current = null;
-      }
+    const tracker = createProgrammaticScrollTracker(scroller, {
+      onProgrammatic: (_event, clampedTop) => {
+        syncCanScrollToTop(clampedTop);
+        reanchor();
+      },
+      onCancel: () => {
+        reanchor();
+      },
     });
 
-    const cancelSmoothTracking = () => {
-      if (smoothTargetTopRef.current !== null) {
-        smoothTargetTopRef.current = null;
-        reanchor();
-      }
-    };
-
-    const onScroll = () => {
+    const onScroll = (event: Event) => {
       const timestamp = nowMs();
-      if (isInProgrammaticScroll(scroller)) {
+      const { clampedTop } = clampScroll(scroller.scrollTop, scroller.scrollHeight, scroller.clientHeight);
+      syncCanScrollToTop(clampedTop);
+
+      if (tracker.consumeScroll(clampedTop, event)) {
         reanchor(timestamp);
         return;
-      }
-
-      const { clampedTop } = clampScroll(scroller.scrollTop, scroller.scrollHeight, scroller.clientHeight);
-      const smoothTarget = smoothTargetTopRef.current;
-      if (smoothTarget !== null) {
-        const prevTop = stateRef.current.lastScrollTop;
-        if (Math.abs(clampedTop - smoothTarget) <= SMOOTH_ARRIVAL_TOLERANCE_PX) {
-          smoothTargetTopRef.current = null;
-          reanchor(timestamp);
-          return;
-        }
-        const movingTowardTarget = prevTop < 0 || (clampedTop - prevTop) * (smoothTarget - prevTop) >= 0;
-        if (movingTowardTarget) {
-          reanchor(timestamp);
-          return;
-        }
-        smoothTargetTopRef.current = null;
       }
 
       if (isCollapsedRef.current || !canAutoCollapseRef.current()) {
@@ -386,19 +357,11 @@ export function useMobileComposerCollapse({
     };
 
     scroller.addEventListener('scroll', onScroll, { passive: true });
-    scroller.addEventListener('scrollend', cancelSmoothTracking, { passive: true });
-    scroller.addEventListener('touchstart', cancelSmoothTracking, { passive: true });
-    scroller.addEventListener('wheel', cancelSmoothTracking, { passive: true });
-    scroller.addEventListener('pointerdown', cancelSmoothTracking, { passive: true });
     return () => {
-      unsubscribeProgrammatic();
+      tracker.dispose();
       scroller.removeEventListener('scroll', onScroll);
-      scroller.removeEventListener('scrollend', cancelSmoothTracking);
-      scroller.removeEventListener('touchstart', cancelSmoothTracking);
-      scroller.removeEventListener('wheel', cancelSmoothTracking);
-      scroller.removeEventListener('pointerdown', cancelSmoothTracking);
     };
   }, [enabled, getScroller, threadId]);
 
-  return { isCollapsed, restore };
+  return { isCollapsed, canScrollToTop: enabled && canScrollToTop, restore };
 }

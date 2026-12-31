@@ -1,5 +1,5 @@
 import { runningAgentsFor, threadActivity } from '../../lib/threadActivity';
-import { memo, useState, type CSSProperties, type DragEvent, type ReactNode } from 'react';
+import { memo, useState, type CSSProperties, type DragEvent, type ReactNode, type Ref } from 'react';
 import { Button, Layer, Search } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import {
@@ -37,10 +37,11 @@ export interface LeftSidebarProps {
   onExpand?: () => void;
   onCollapse?: () => void;
   resizeHandle?: ReactNode;
+  scrollRef?: Ref<HTMLDivElement>;
 }
 
 export const LeftSidebar = memo(function LeftSidebar({
-  collapsed = false, onNavigate, onExpand, onCollapse, resizeHandle,
+  collapsed = false, onNavigate, onExpand, onCollapse, resizeHandle, scrollRef,
 }: LeftSidebarProps) {
   const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
@@ -277,7 +278,7 @@ export const LeftSidebar = memo(function LeftSidebar({
         </Layer>
       </div>
 
-      <div className="cb-sidebar-scroll">
+      <div ref={scrollRef} className="cb-sidebar-scroll">
         <nav className="cb-mobile-nav-section" aria-label={t('topbarNavAria')}>
           <button type="button" className={`cb-nav-item${centerView === 'dashboard' ? ' is-active' : ''}`} onClick={() => { actions.openDashboard(); onNavigate?.(); }}>
             <Home size={16} className="cb-icon-fixed" aria-hidden="true" />

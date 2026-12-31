@@ -14,6 +14,7 @@ import { StudioDomProvider } from '../../api/studioDomContext';
 import { createStudioInputs, StudioSubscriptions } from '../../api/studioSubscriptions';
 import { StudioProvider } from '../../api/studioStore';
 import { I18nProvider } from '../../i18n';
+import { scrollElementToTop } from '../../lib/programmaticScroll';
 import type { StreamTimelineUnit } from '../../lib/threadStream';
 import type { Thread, ThreadPostItem } from '../../types/models';
 import { ScrollAnchorBoundary } from './ScrollAnchorBoundary';
@@ -701,5 +702,209 @@ describe('ScrollAnchorBoundary & ThreadTimeline scroll stability', () => {
     expect(mountHost.querySelectorAll('.is-central-chain [data-post-seq]').length).toBe(5);
     expect(scrollToCalls.length).toBe(initialScrollCalls);
     expect(scrollState.scrollTop).toBe(360);
+  });
+
+  it('does not trigger earlier history pagination across multi-frame smooth scroll-to-top (1400 -> 500 -> 40 -> 2 -> 0), and still paginates after user interruption', async () => {
+    vi.useFakeTimers();
+    const thread = makeThread('th-scroll-top-frames', 30);
+    const scroller = document.createElement('div');
+    scroller.className = 'gl-scroll';
+    const scrollState = { scrollHeight: 2000, clientHeight: 600, scrollTop: 1400 };
+    defineScrollGeometry(scroller, scrollState);
+    scroller.getBoundingClientRect = () => makeDomRect(0, 600);
+    host.appendChild(scroller);
+
+    const mountHost = document.createElement('div');
+    scroller.appendChild(mountHost);
+    const activeRoot = mountOn(mountHost);
+
+    await act(async () => {
+      activeRoot.render(
+        <I18nProvider>
+          <StudioDomProvider>
+            <StudioProvider
+              initialBootstrap={{
+                viewer: 'alice@laptop',
+                identities: INITIAL_IDENTITIES,
+                projects: INITIAL_PROJECTS,
+                threads: [thread],
+                executionHolds: INITIAL_EXECUTION_HOLDS,
+              }}
+            >
+              <ThreadTimeline thread={thread} />
+            </StudioProvider>
+          </StudioDomProvider>
+        </I18nProvider>,
+      );
+    });
+
+    const earlierBtn = mountHost.querySelector('[data-testid="show-earlier"]') as HTMLElement | null;
+    expect(earlierBtn).not.toBeNull();
+    const earlierWrapper = earlierBtn!.closest('.dl-collapsed-break') as HTMLElement;
+    earlierWrapper.getBoundingClientRect = () => makeDomRect(10, 40);
+
+    const initialPosts = mountHost.querySelectorAll('[data-post-seq]').length;
+    expect(initialPosts).toBe(9);
+
+    // Override scrollTo to simulate an async browser smooth scroll animation that does not jump synchronously.
+    const smoothScrollTo = vi.fn();
+    scroller.scrollTo = smoothScrollTo as unknown as typeof scroller.scrollTo;
+    scrollState.scrollTop = 1400;
+
+    await act(async () => {
+      scrollElementToTop(scroller);
+    });
+    expect(smoothScrollTo).toHaveBeenCalledWith({ top: 0, behavior: 'smooth' });
+
+    // Simulate multi-frame smooth scroll including near-target deceleration (2 -> 0).
+    for (const frameTop of [500, 40, 2, 0]) {
+      scrollState.scrollTop = frameTop;
+      await act(async () => {
+        scroller.dispatchEvent(new Event('scroll'));
+        vi.advanceTimersByTime(150);
+      });
+    }
+    expect(mountHost.querySelectorAll('[data-post-seq]').length).toBe(initialPosts);
+
+    // Start another smooth scroll from 1400 -> 0, interrupt mid-way with user input,
+    // and verify manual upward scroll into the earlier fold still paginates normally.
+    scrollState.scrollTop = 1400;
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll'));
+      vi.advanceTimersByTime(150);
+    });
+    await act(async () => {
+      scrollElementToTop(scroller);
+    });
+    scrollState.scrollTop = 500;
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    await act(async () => {
+      scroller.dispatchEvent(new Event('wheel'));
+    });
+    scrollState.scrollTop = 40;
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll'));
+      vi.advanceTimersByTime(150);
+    });
+    expect(mountHost.querySelectorAll('[data-post-seq]').length).toBeGreaterThan(initialPosts);
+  });
+
+  it('preserves smooth scroll-to-top tracking when a new post arrives mid-scroll (1400 -> 500 -> new post -> 40 -> 2 -> 0) and still paginates after user interruption', async () => {
+    vi.useFakeTimers();
+    const baseThread = makeThread('th-scroll-top-live', 30);
+    const scroller = document.createElement('div');
+    scroller.className = 'gl-scroll';
+    const scrollState = { scrollHeight: 2000, clientHeight: 600, scrollTop: 1400 };
+    defineScrollGeometry(scroller, scrollState);
+    scroller.getBoundingClientRect = () => makeDomRect(0, 600);
+    host.appendChild(scroller);
+
+    const mountHost = document.createElement('div');
+    scroller.appendChild(mountHost);
+    const activeRoot = mountOn(mountHost);
+
+    const renderTimeline = (thread: Thread) => (
+      <I18nProvider>
+        <StudioDomProvider>
+          <StudioProvider
+            initialBootstrap={{
+              viewer: 'alice@laptop',
+              identities: INITIAL_IDENTITIES,
+              projects: INITIAL_PROJECTS,
+              threads: [thread],
+              executionHolds: INITIAL_EXECUTION_HOLDS,
+            }}
+          >
+            <ThreadTimeline thread={thread} />
+          </StudioProvider>
+        </StudioDomProvider>
+      </I18nProvider>
+    );
+
+    await act(async () => {
+      activeRoot.render(renderTimeline(baseThread));
+    });
+
+    const pinEarlierInViewport = () => {
+      const earlierBtn = mountHost.querySelector('[data-testid="show-earlier"]') as HTMLElement | null;
+      expect(earlierBtn).not.toBeNull();
+      const earlierWrapper = earlierBtn!.closest('.dl-collapsed-break') as HTMLElement;
+      earlierWrapper.getBoundingClientRect = () => makeDomRect(10, 40);
+    };
+    pinEarlierInViewport();
+
+    const initialPosts = mountHost.querySelectorAll('[data-post-seq]').length;
+    expect(initialPosts).toBe(9);
+
+    const smoothScrollTo = vi.fn();
+    scroller.scrollTo = smoothScrollTo as unknown as typeof scroller.scrollTo;
+    scrollState.scrollTop = 1400;
+
+    await act(async () => {
+      scrollElementToTop(scroller);
+    });
+    expect(smoothScrollTo).toHaveBeenCalledWith({ top: 0, behavior: 'smooth' });
+
+    // First frame arrives at 500px.
+    scrollState.scrollTop = 500;
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll'));
+      vi.advanceTimersByTime(150);
+    });
+    expect(mountHost.querySelectorAll('[data-post-seq]').length).toBe(initialPosts);
+
+    // A live post (#31) arrives mid-scroll, re-rendering ThreadTimeline and re-running its scroll effect.
+    const threadWith31: Thread = {
+      ...baseThread,
+      items: [...baseThread.items, makePost(31)],
+    };
+    await act(async () => {
+      activeRoot.render(renderTimeline(threadWith31));
+    });
+    pinEarlierInViewport();
+    expect(mountHost.querySelectorAll('[data-post-seq]').length).toBe(initialPosts);
+
+    // Remaining smooth scroll frames (40 -> 2 -> 0) must still not trigger earlier pagination.
+    for (const frameTop of [40, 2, 0]) {
+      scrollState.scrollTop = frameTop;
+      await act(async () => {
+        scroller.dispatchEvent(new Event('scroll'));
+        vi.advanceTimersByTime(150);
+      });
+    }
+    expect(mountHost.querySelectorAll('[data-post-seq]').length).toBe(initialPosts);
+
+    // Interrupting mid-scroll after another live update still allows manual earlier pagination.
+    scrollState.scrollTop = 1400;
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll'));
+      vi.advanceTimersByTime(150);
+    });
+    await act(async () => {
+      scrollElementToTop(scroller);
+    });
+    scrollState.scrollTop = 500;
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    const threadWith32: Thread = {
+      ...threadWith31,
+      items: [...threadWith31.items, makePost(32)],
+    };
+    await act(async () => {
+      activeRoot.render(renderTimeline(threadWith32));
+    });
+    pinEarlierInViewport();
+    await act(async () => {
+      scroller.dispatchEvent(new Event('wheel'));
+    });
+    scrollState.scrollTop = 40;
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll'));
+      vi.advanceTimersByTime(150);
+    });
+    expect(mountHost.querySelectorAll('[data-post-seq]').length).toBeGreaterThan(initialPosts);
   });
 });

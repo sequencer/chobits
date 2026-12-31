@@ -5,6 +5,7 @@ import {
 } from '@carbon/react';
 import { At, Attachment, Bot, Chat, Pin, PinFilled, Task, TaskApproved } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { useStudioDom } from '../../api/studioDomContext';
 import { FastIconButton, FastTag as Tag } from '../../components/FastCarbon';
 import { useI18n, useSliceT } from '../../i18n';
 import { PROJECT_DASHBOARD_MESSAGES } from '../../i18n/projectDashboardMessages';
@@ -215,6 +216,7 @@ function ProjectWorkspace({ project }: { project: Project | null }) {
     getProjectRole: s.getProjectRole, getVisibleThreads: s.getVisibleThreads,
   }), shallowEqual);
   const { openProjectDashboard } = useStudioActions();
+  const { registerScrollContainer } = useStudioDom();
   const section = useStudioSelector((s) => s.projectSection);
   const projectId = project?.id ?? null;
   const settings = section === 'settings' && !!project;
@@ -255,7 +257,7 @@ function ProjectWorkspace({ project }: { project: Project | null }) {
   const tab = Math.max(0, tabs.findIndex((item) => item.section === section));
 
   return (
-    <div className="gl-dashboard cb-project-workspace">
+    <div ref={registerScrollContainer} className="gl-dashboard cb-project-workspace">
       <div className="cb-project-header">
         <ProjectTitle project={project} />
         {!canTalk && <InlineNotification kind="info" lowContrast hideCloseButton title={shell('projectReadOnlyNotice')} />}

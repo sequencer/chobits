@@ -30,7 +30,7 @@ import {
 import { formatLocalDateTime } from '../../lib/localTime';
 import { InlineMentionText } from '../../lib/inlineMention';
 import { MarkdownBody, extractSiteFromAddress } from '../../lib/markdownRenderer';
-import { runProgrammaticScroll } from '../../lib/programmaticScroll';
+import { createProgrammaticScrollTracker, runProgrammaticScroll } from '../../lib/programmaticScroll';
 import { formatEventDuration, resolveEventStatus, RUN_STATUS_INDICATOR, summarizeRunActivity } from '../../lib/runStatus';
 import {
   computeUnreadContextScrollTop, resolveInitialThreadLanding,
@@ -946,13 +946,22 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
   };
 
   // Only move in the reader's scroll direction. Programmatic anchor corrections
-  // update lastScrollTopRef synchronously and cannot trigger a second page.
+  // and programmatic jumps (such as scroll-to-top) update lastScrollTopRef
+  // without triggering an unintended earlier/newer page load.
   useIsomorphicLayoutEffect(() => {
     const scroller = getScroller();
     if (!scroller || isInChain) return;
     lastScrollTopRef.current = clampScrollTop(scroller);
     let timer: number | undefined;
-    const onScroll = () => {
+
+    const tracker = createProgrammaticScrollTracker(scroller, {
+      onProgrammatic: (_event, clampedTop) => {
+        window.clearTimeout(timer);
+        lastScrollTopRef.current = clampedTop;
+      },
+    });
+
+    const onScroll = (event: Event) => {
       // Freeze the end by sequence while reading history. Never replace an
       // explicit older window with the live tail during a scroll correction.
       const currentTop = clampScrollTop(scroller);
@@ -967,6 +976,10 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
       }
       const delta = currentTop - lastScrollTopRef.current;
       lastScrollTopRef.current = currentTop;
+      if (tracker.consumeScroll(currentTop, event)) {
+        window.clearTimeout(timer);
+        return;
+      }
       if (Math.abs(delta) < 1) return;
       const direction = delta < 0 ? 'earlier' : 'newer';
       window.clearTimeout(timer);
@@ -980,6 +993,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     };
     scroller.addEventListener('scroll', onScroll, { passive: true });
     return () => {
+      tracker.dispose();
       scroller.removeEventListener('scroll', onScroll);
       window.clearTimeout(timer);
     };

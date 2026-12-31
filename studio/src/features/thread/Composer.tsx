@@ -1,6 +1,6 @@
 import {
   memo, useCallback, useEffect, useMemo, useRef, useState,
-  type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode,
+  type ClipboardEvent, type DragEvent, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode,
 } from 'react';
 import {
   Button, InlineNotification, Layer,
@@ -8,7 +8,7 @@ import {
 } from '@carbon/react';
 import { FastIconButton as IconButton, FastOperationalTag as OperationalTag } from '../../components/FastCarbon';
 import {
-  Add, At, Attachment as AttachmentIcon, ChevronUp, Close, Flash, FolderOpen,
+  Add, ArrowUp, At, Attachment as AttachmentIcon, ChevronUp, Close, Flash, FolderOpen,
   Locked, NotificationOff, Return, SendAlt, View,
 } from '@carbon/icons-react';
 import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
@@ -34,7 +34,7 @@ import {
 } from '../../lib/identityPrettifier';
 import { MarkdownBody } from '../../lib/markdownRenderer';
 import { rememberStagedMediaBlob } from '../../lib/mediaPreview';
-import { runProgrammaticScroll } from '../../lib/programmaticScroll';
+import { runProgrammaticScroll, scrollElementToTop } from '../../lib/programmaticScroll';
 import { extractPlainSnippet, extractPostQuotes, formatStructuredQuoteBlock } from '../../lib/threadStream';
 import { useMobileComposerCollapse } from '../../lib/useMobileComposerScroll';
 import { extractSiteFromAddress, formatWorkspaceLink } from '../../lib/workspaceLink';
@@ -151,7 +151,11 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     [centerContainerRef, scrollContainerRef],
   );
 
-  const { isCollapsed: isMobileCollapsed, restore: handleRestoreComposer } = useMobileComposerCollapse({
+  const {
+    isCollapsed: isMobileCollapsed,
+    canScrollToTop,
+    restore: handleRestoreComposer,
+  } = useMobileComposerCollapse({
     threadId: thread.id,
     canTalk,
     isChainMode,
@@ -330,6 +334,12 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     },
     [registerComposerTextarea],
   );
+
+  const handleScrollToTop = useCallback((e: ReactMouseEvent<HTMLButtonElement>) => {
+    if (e.detail > 0) e.currentTarget.blur();
+    const scroller = getScroller();
+    if (scroller) scrollElementToTop(scroller);
+  }, [getScroller]);
 
   const chainExitDock = (
     <div className="cb-chain-exit-dock" data-carbon-surface-state={isChainMode ? 'enter' : 'exit'} aria-hidden={!isChainMode}>
@@ -557,6 +567,8 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     hasReplyTarget ||
     pendingQuotes.length > 0;
 
+  const showScrollToTop = isMobileCollapsed && canScrollToTop;
+
   const mobileRestoreDock = (
     <div
       ref={restoreDockRef}
@@ -564,19 +576,37 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
       data-carbon-surface-state={isMobileCollapsed ? 'enter' : 'exit'}
       aria-hidden={!isMobileCollapsed}
     >
-      <button
-        type="button"
-        className="cb-composer-restore-btn"
-        aria-label={t(hasUnsentContent ? 'restoreComposerDraftBtn' : 'restoreComposerHint')}
-        tabIndex={isMobileCollapsed ? 0 : -1}
-        title={t('restoreComposerHint')}
-        data-testid="composer-restore-btn"
-        onClick={handleRestoreComposer}
-      >
-        {hasUnsentContent && <span className="cb-composer-restore-dot" aria-hidden="true" />}
-        <ChevronUp size={16} aria-hidden="true" />
-        {t('restoreComposerBtn')}
-      </button>
+      <div className={`cb-composer-restore-island${showScrollToTop ? ' has-scroll-top' : ''}`}>
+        <button
+          type="button"
+          className="cb-composer-restore-btn"
+          aria-label={t(hasUnsentContent ? 'restoreComposerDraftBtn' : 'restoreComposerHint')}
+          tabIndex={isMobileCollapsed ? 0 : -1}
+          title={t('restoreComposerHint')}
+          data-testid="composer-restore-btn"
+          onClick={handleRestoreComposer}
+        >
+          {hasUnsentContent && <span className="cb-composer-restore-dot" aria-hidden="true" />}
+          <ChevronUp size={16} aria-hidden="true" />
+          {t('restoreComposerBtn')}
+        </button>
+        <div
+          className={`cb-composer-scroll-top-slot${showScrollToTop ? '' : ' is-hidden'}`}
+          aria-hidden={!showScrollToTop}
+        >
+          <button
+            type="button"
+            className="cb-composer-scroll-top-btn"
+            aria-label={t('scrollToTopBtn')}
+            tabIndex={showScrollToTop ? 0 : -1}
+            title={t('scrollToTopBtn')}
+            data-testid="composer-scroll-top-btn"
+            onClick={handleScrollToTop}
+          >
+            <ArrowUp size={18} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
     </div>
   );
 

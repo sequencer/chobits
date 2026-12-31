@@ -209,4 +209,57 @@ describe('Topbar account menu and sign-out', () => {
     expect(trigger!.getAttribute('aria-expanded')).toBe('false');
     expect(document.body.querySelector('[role="menu"]')).toBeNull();
   });
+
+  it('invokes onScrollToTop when double-clicking or double-tapping empty topbar space, and ignores interactive controls', async () => {
+    const onScrollToTop = vi.fn();
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <StudioFeatureFlags>
+          <I18nProvider>
+            <StudioProvider initialBootstrap={makeBootstrap('alice@laptop')}>
+              <Topbar onScrollToTop={onScrollToTop} />
+            </StudioProvider>
+          </I18nProvider>
+        </StudioFeatureFlags>,
+      );
+    });
+
+    const header = container.querySelector('header') as HTMLElement | null;
+    expect(header).not.toBeNull();
+
+    // Double-clicking interactive links/buttons must not invoke onScrollToTop.
+    const brandLink = container.querySelector('a.cb-header-brand') as HTMLElement;
+    const bellBtn = container.querySelector('[data-testid="topbar-notifications-btn"]') as HTMLElement;
+    await act(async () => {
+      brandLink.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+      bellBtn.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    });
+    expect(onScrollToTop).not.toHaveBeenCalled();
+
+    // Double-clicking the empty header bar invokes onScrollToTop.
+    await act(async () => {
+      header!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    });
+    expect(onScrollToTop).toHaveBeenCalledTimes(1);
+
+    // Touch double-tap on empty header space invokes onScrollToTop once and deduplicates a follow-up dblclick.
+    onScrollToTop.mockClear();
+    const makeTouchUp = () =>
+      new PointerEvent('pointerup', {
+        bubbles: true,
+        cancelable: true,
+        pointerType: 'touch',
+        isPrimary: true,
+        clientX: 120,
+        clientY: 20,
+      });
+    await act(async () => {
+      header!.dispatchEvent(makeTouchUp());
+      header!.dispatchEvent(makeTouchUp());
+      header!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    });
+    expect(onScrollToTop).toHaveBeenCalledTimes(1);
+  });
 });
