@@ -1520,6 +1520,74 @@ fn build_claude_pty_raw_cmd(
     cmd
 }
 
+const PTY_MODAL_SETTLE_DELAY: Duration = Duration::from_millis(250);
+const PTY_MODAL_CONFIRM_ATTEMPTS: usize = 6;
+
+fn modal_selection_state(visible_text: &str, accept_needle: &str) -> (bool, bool) {
+    let lower = visible_text.to_ascii_lowercase();
+    let mut accept_selected = false;
+    let mut other_selected = false;
+    for line in lower.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('>') || trimmed.starts_with('❯') {
+            if trimmed.contains(accept_needle) {
+                accept_selected = true;
+            } else {
+                other_selected = true;
+            }
+        }
+    }
+    (accept_selected, other_selected)
+}
+
+/// Confirm a Claude Code Yes/No modal (`workspace_trust`, `bypass_permissions`) without
+/// racing Claude's ~150ms post-render terminal probe reset (which snaps selection back
+/// to `No, exit` if `Down` is sent immediately on first paint).
+///
+/// Waits for the modal to settle, advances selection until `accept_needle` is highlighted,
+/// verifies the highlight stays on `accept_needle` across a second snapshot, and only then
+/// presses `Enter`.
+fn confirm_claude_choice_modal(pty: &PtySession, accept_needle: &str) {
+    thread::sleep(PTY_MODAL_SETTLE_DELAY);
+    for _ in 0..PTY_MODAL_CONFIRM_ATTEMPTS {
+        let gen_before = pty.screen_generation();
+        let snap = pty.snapshot();
+        if snap.exited.is_some() {
+            return;
+        }
+        let (accept_selected, other_selected) =
+            modal_selection_state(&snap.visible_text, accept_needle);
+        if accept_selected && !other_selected {
+            thread::sleep(PTY_MODAL_ENTER_DELAY);
+            let verify = pty.snapshot();
+            if verify.exited.is_some() {
+                return;
+            }
+            let (still_accept, still_other) =
+                modal_selection_state(&verify.visible_text, accept_needle);
+            if still_accept && !still_other {
+                let _ = pty.send_key(TerminalKey::Enter);
+                return;
+            }
+            continue;
+        }
+        if !accept_selected && !other_selected {
+            // Minimal modal layout without a visible `>`/`❯` cursor glyph.
+            let _ = pty.send_key(TerminalKey::Down);
+            thread::sleep(PTY_MODAL_ENTER_DELAY);
+            let _ = pty.send_key(TerminalKey::Enter);
+            return;
+        }
+        let _ = pty.send_key(TerminalKey::Down);
+        thread::sleep(PTY_MODAL_ENTER_DELAY);
+        if pty.screen_generation() == gen_before {
+            // Non-redrawing PTY (e.g. simple mock without interactive selection redraw).
+            let _ = pty.send_key(TerminalKey::Enter);
+            return;
+        }
+    }
+}
+
 /// Dismiss known Claude Code interactive startup modals using `VirtualTerminal` `visible_text`.
 /// Each modal type is answered at most once per session.
 pub fn handle_claude_startup_modals(
@@ -1568,36 +1636,35 @@ pub fn handle_claude_startup_modals(
             .into_iter()
             .find_map(|(tag, matched)| (matched && seen.insert(tag.to_owned())).then_some(tag))
     }?;
-    if matches!(modal, "onboarding_theme" | "onboarding_security_notes") {
-        thread::sleep(PTY_MODAL_ENTER_DELAY);
-        let _ = pty.send_key(TerminalKey::Enter);
-        return Some(modal);
-    }
-    if modal == "workspace_trust" {
-        let yes_already_selected = lower.lines().any(|line| {
-            let trimmed = line.trim();
-            (trimmed.starts_with('>') || trimmed.starts_with('❯'))
-                && trimmed.contains("yes, i trust this folder")
-        });
-        if yes_already_selected {
+    match modal {
+        "onboarding_theme" | "onboarding_security_notes" => {
+            thread::sleep(PTY_MODAL_SETTLE_DELAY);
             let _ = pty.send_key(TerminalKey::Enter);
-            return Some(modal);
+        }
+        "workspace_trust" => {
+            confirm_claude_choice_modal(pty, "yes, i trust this folder");
+        }
+        "bypass_permissions" => {
+            confirm_claude_choice_modal(pty, "yes, i accept");
+        }
+        _ => {
+            thread::sleep(PTY_MODAL_SETTLE_DELAY);
+            let _ = pty.send_key(TerminalKey::Down);
+            thread::sleep(PTY_MODAL_ENTER_DELAY);
+            let _ = pty.send_key(TerminalKey::Enter);
         }
     }
-    let _ = pty.send_key(TerminalKey::Down);
-    thread::sleep(PTY_MODAL_ENTER_DELAY);
-    let _ = pty.send_key(TerminalKey::Enter);
     Some(modal)
 }
 
-/// Mark Claude Code's first-run onboarding complete in a slot's `.claude/.claude.json`
-/// when that file already exists without `hasCompletedOnboarding: true`.
+/// Mark Claude Code's first-run onboarding complete and trust the authorized workspace
+/// directory in a slot's `.claude/.claude.json` when that file already exists.
 ///
-/// `claude auth login` creates `.claude.json` without `hasCompletedOnboarding`, which
-/// otherwise causes interactive PTY runs to stop at the theme/security-notes wizard
+/// `claude auth login` creates `.claude.json` without `hasCompletedOnboarding` or project
+/// trust entries, which otherwise causes interactive PTY runs to stop at startup modals
 /// before firing `SessionStart`. Best-effort: never fails a turn if the file is absent
 /// or cannot be rewritten.
-fn ensure_claude_onboarding_completed(slot_home: &Path) {
+fn ensure_claude_onboarding_completed(slot_home: &Path, working_dir: &Path) {
     let claude_dir = slot_home.join(".claude");
     let config_path = claude_dir.join(".claude.json");
     let Ok(meta) = fs::symlink_metadata(&config_path) else {
@@ -1615,10 +1682,34 @@ fn ensure_claude_onboarding_completed(slot_home: &Path) {
     let Some(obj) = val.as_object_mut() else {
         return;
     };
-    if obj.get("hasCompletedOnboarding").and_then(Value::as_bool) == Some(true) {
+    let mut changed = false;
+    if obj.get("hasCompletedOnboarding").and_then(Value::as_bool) != Some(true) {
+        obj.insert("hasCompletedOnboarding".to_owned(), Value::Bool(true));
+        changed = true;
+    }
+    let ws_key = working_dir.to_string_lossy().into_owned();
+    if !ws_key.is_empty() {
+        let projects = obj
+            .entry("projects".to_owned())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(projects_map) = projects.as_object_mut() {
+            let entry = projects_map
+                .entry(ws_key)
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(entry_map) = entry.as_object_mut()
+                && entry_map
+                    .get("hasTrustDialogAccepted")
+                    .and_then(Value::as_bool)
+                    != Some(true)
+            {
+                entry_map.insert("hasTrustDialogAccepted".to_owned(), Value::Bool(true));
+                changed = true;
+            }
+        }
+    }
+    if !changed {
         return;
     }
-    obj.insert("hasCompletedOnboarding".to_owned(), Value::Bool(true));
     let Ok(mut serialized) = serde_json::to_string_pretty(&val) else {
         return;
     };
@@ -2720,7 +2811,7 @@ impl ClaudeWorkerAdapter {
             )?;
         let mut child_env = self.scrubbed_env_for_child(Some(ctx));
         if let Some(home) = active_slot_home {
-            ensure_claude_onboarding_completed(home);
+            ensure_claude_onboarding_completed(home, &ctx.working_dir);
             Self::apply_slot_env(&mut child_env, home);
         }
         child_env.insert(HOOK_BRIDGE_URL_ENV.to_owned(), hook_url);
@@ -5751,23 +5842,115 @@ time.sleep(0.3)
     }
 
     #[test]
+    fn handle_claude_trust_modal_recovers_from_selection_bounce_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-claude-trust-bounce");
+        let outcome_log = dir.path().join("outcome.log");
+        write_executable(
+            &script,
+            &format!(
+                r#"#!/usr/bin/env python3
+import os, select, sys, termios, tty, time
+if sys.stdin.isatty():
+    tty.setraw(sys.stdin.fileno())
+fd = sys.stdin.fileno()
+selected = 0
+bounced = False
+
+def draw():
+    sys.stdout.write("\x1b[2J\x1b[HTrust this folder?\r\n")
+    if selected == 0:
+        sys.stdout.write("❯ No, exit\r\n  Yes, I trust this folder\r\n")
+    else:
+        sys.stdout.write("  No, exit\r\n❯ Yes, I trust this folder\r\n")
+    sys.stdout.flush()
+
+draw()
+buf = bytearray()
+while True:
+    r, _, _ = select.select([fd], [], [], 0.05)
+    if not r:
+        continue
+    chunk = os.read(fd, 64)
+    if not chunk:
+        break
+    buf.extend(chunk)
+    while buf:
+        if buf.startswith(b"\x1b[B"):
+            del buf[:3]
+            selected = 1
+            draw()
+            if not bounced:
+                # Simulate Claude 2.1.358 resetting selection back to No, exit 50ms later.
+                bounced = True
+                time.sleep(0.05)
+                selected = 0
+                draw()
+        elif buf[0] in (13, 10):
+            del buf[:1]
+            with open({outcome_log:?}, "w") as f:
+                f.write("TRUSTED" if selected == 1 else "REJECTED")
+            sys.exit(0 if selected == 1 else 1)
+        else:
+            del buf[:1]
+"#,
+                outcome_log = outcome_log.to_string_lossy()
+            ),
+        );
+
+        let pty = PtySession::spawn(
+            script.to_str().unwrap(),
+            &[],
+            PtyConfig {
+                cols: 120,
+                rows: 32,
+                ..PtyConfig::default()
+            },
+        )
+        .unwrap();
+        let handled = Mutex::new(HashSet::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut dismissed = None;
+        while Instant::now() < deadline {
+            let snap = pty.snapshot();
+            if let Some(tag) = handle_claude_startup_modals(&snap, &pty, &handled) {
+                dismissed = Some(tag);
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(dismissed, Some("workspace_trust"));
+        let dl2 = Instant::now() + Duration::from_secs(2);
+        while !outcome_log.exists() && Instant::now() < dl2 {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(fs::read_to_string(&outcome_log).unwrap(), "TRUSTED");
+        pty.terminate(Duration::from_millis(200));
+    }
+
+    #[test]
     fn ensure_claude_onboarding_completed_sets_flag_preserving_fields() {
         let dir = tempfile::tempdir().unwrap();
         let claude_dir = dir.path().join(".claude");
         fs::create_dir_all(&claude_dir).unwrap();
         let cfg_path = claude_dir.join(".claude.json");
         fs::write(&cfg_path, r#"{"firstStartVersion":"2.1.358","userID":"u1"}"#).unwrap();
+        let ws = Path::new("/tmp/test-ws-123");
 
-        ensure_claude_onboarding_completed(dir.path());
+        ensure_claude_onboarding_completed(dir.path(), ws);
 
         let parsed: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert_eq!(parsed["hasCompletedOnboarding"], Value::Bool(true));
+        assert_eq!(
+            parsed["projects"]["/tmp/test-ws-123"]["hasTrustDialogAccepted"],
+            Value::Bool(true)
+        );
         assert_eq!(parsed["firstStartVersion"], Value::String("2.1.358".into()));
         assert_eq!(parsed["userID"], Value::String("u1".into()));
 
         // Missing file in a fresh slot home should remain untouched (no spurious file created).
         let empty = tempfile::tempdir().unwrap();
-        ensure_claude_onboarding_completed(empty.path());
+        ensure_claude_onboarding_completed(empty.path(), ws);
         assert!(!empty.path().join(".claude/.claude.json").exists());
     }
 
