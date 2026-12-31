@@ -1,10 +1,9 @@
 import {
   useCallback, useEffect, useRef, useState,
-  type MouseEvent as ReactMouseEvent, type RefObject,
+  type RefObject,
 } from 'react';
 import { useStudioDom } from '../api/studioDomContext';
 import { focusNoScroll, useIsomorphicLayoutEffect } from '../components/completionPopup';
-import { isMobileViewport, useIsMobileViewport } from './panelSizing';
 import { createProgrammaticScrollTracker } from './programmaticScroll';
 
 export const MIN_COLLAPSE_SCROLL_PX = 160;
@@ -29,7 +28,7 @@ function scrollDestination(edge: ScrollEdge, direction: -1 | 0 | 1, hasNewer: bo
   return direction === 1 ? 'latest' : 'top';
 }
 
-export interface MobileComposerScrollState {
+export interface ComposerScrollState {
   lastScrollTop: number;
   lastScrollHeight: number;
   lastTimestamp: number;
@@ -38,15 +37,15 @@ export interface MobileComposerScrollState {
   extremumTop: number;
 }
 
-export interface MobileComposerScrollSample {
+export interface ComposerScrollSample {
   scrollTop: number;
   scrollHeight: number;
   clientHeight: number;
   timestamp: number;
 }
 
-export interface MobileComposerScrollStepResult {
-  nextState: MobileComposerScrollState;
+export interface ComposerScrollStepResult {
+  nextState: ComposerScrollState;
   shouldCollapse: boolean;
 }
 
@@ -59,9 +58,9 @@ export function computeCollapseScrollThreshold(clientHeight: number): number {
   );
 }
 
-export function createMobileComposerScrollState(
-  initial?: Partial<Pick<MobileComposerScrollState, 'lastScrollTop' | 'lastScrollHeight' | 'lastTimestamp'>>,
-): MobileComposerScrollState {
+export function createComposerScrollState(
+  initial?: Partial<Pick<ComposerScrollState, 'lastScrollTop' | 'lastScrollHeight' | 'lastTimestamp'>>,
+): ComposerScrollState {
   const anchor = initial?.lastScrollTop ?? -1;
   return {
     lastScrollTop: anchor,
@@ -92,16 +91,16 @@ function clampScroll(scrollTop: number, scrollHeight: number, clientHeight: numb
  * from accumulating unboundedly while filtering out iOS overscroll, DOM height
  * mutations, and idle pauses.
  */
-export function stepMobileComposerScroll(
-  state: MobileComposerScrollState,
-  sample: MobileComposerScrollSample,
-): MobileComposerScrollStepResult {
+export function stepComposerScroll(
+  state: ComposerScrollState,
+  sample: ComposerScrollSample,
+): ComposerScrollStepResult {
   const { clampedTop, maxScrollTop } = clampScroll(sample.scrollTop, sample.scrollHeight, sample.clientHeight);
   const timestamp = Number.isFinite(sample.timestamp) ? sample.timestamp : 0;
 
   if (maxScrollTop <= 0) {
     return {
-      nextState: createMobileComposerScrollState({
+      nextState: createComposerScrollState({
         lastScrollTop: clampedTop,
         lastScrollHeight: sample.scrollHeight,
         lastTimestamp: timestamp,
@@ -114,7 +113,7 @@ export function stepMobileComposerScroll(
   const heightChanged = state.lastScrollHeight >= 0 && Math.abs(sample.scrollHeight - state.lastScrollHeight) > 1;
   if (state.lastScrollTop < 0 || heightChanged) {
     return {
-      nextState: createMobileComposerScrollState({
+      nextState: createComposerScrollState({
         lastScrollTop: clampedTop,
         lastScrollHeight: sample.scrollHeight,
         lastTimestamp: timestamp,
@@ -182,7 +181,7 @@ function nowMs(): number {
     : Date.now();
 }
 
-export interface UseMobileComposerCollapseOptions {
+export interface UseComposerCollapseOptions {
   threadId: string;
   hasNewer: boolean;
   canTalk: boolean;
@@ -194,18 +193,18 @@ export interface UseMobileComposerCollapseOptions {
   canAutoCollapse: () => boolean;
 }
 
-export interface MobileComposerCollapseBinding {
+export interface ComposerCollapseBinding {
   isCollapsed: boolean;
   destination: ScrollDestination;
-  restore: (e?: ReactMouseEvent<HTMLButtonElement>) => void;
+  restore: (options: { focus: boolean }) => void;
 }
 
 /**
- * Manages mobile composer auto-collapse on large continuous scrolls, programmatic
+ * Manages composer auto-collapse on large continuous scrolls, programmatic
  * scroll re-anchoring, explicit reply/quote restore & focus intent, `inert` sync,
- * and manual restore via the floating action button.
+ * and manual restore from the collapsed dock.
  */
-export function useMobileComposerCollapse({
+export function useComposerCollapse({
   threadId,
   hasNewer,
   canTalk,
@@ -215,21 +214,20 @@ export function useMobileComposerCollapse({
   composerInnerRef,
   textareaRef,
   canAutoCollapse,
-}: UseMobileComposerCollapseOptions): MobileComposerCollapseBinding {
+}: UseComposerCollapseOptions): ComposerCollapseBinding {
   const { consumeComposerFocusRequest } = useStudioDom();
-  const isMobile = useIsMobileViewport();
-  const enabled = isMobile && canTalk && !isChainMode;
+  const enabled = canTalk && !isChainMode;
 
   const [collapsedAt, setCollapsedAt] = useState<{ threadId: string; intentNonce: number } | null>(null);
   const [edge, setEdge] = useState<ScrollEdge>('both');
-  const [direction, setDirection] = useState<MobileComposerScrollState['direction']>(0);
+  const [direction, setDirection] = useState<ComposerScrollState['direction']>(0);
   const isCollapsed =
     enabled &&
     collapsedAt !== null &&
     collapsedAt.threadId === threadId &&
     collapsedAt.intentNonce === focusIntentNonce;
 
-  const stateRef = useRef<MobileComposerScrollState>(createMobileComposerScrollState());
+  const stateRef = useRef<ComposerScrollState>(createComposerScrollState());
   const threadIdRef = useRef(threadId);
   const intentNonceRef = useRef(focusIntentNonce);
   const isCollapsedRef = useRef(isCollapsed);
@@ -242,18 +240,6 @@ export function useMobileComposerCollapse({
     isCollapsedRef.current = isCollapsed;
     canAutoCollapseRef.current = canAutoCollapse;
   });
-
-  // Clear stale collapsed state when leaving mobile widths so resizing back starts expanded.
-  useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-    const onResize = () => {
-      if (!isMobileViewport(window.innerWidth)) {
-        setCollapsedAt(null);
-      }
-    };
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, []);
 
   // Keep collapsed or chain-hidden composer inert and never trap focus inside aria-hidden.
   useIsomorphicLayoutEffect(() => {
@@ -288,12 +274,8 @@ export function useMobileComposerCollapse({
     }
   }, [isCollapsed, textareaRef]);
 
-  const restore = useCallback((e?: ReactMouseEvent<HTMLButtonElement>) => {
-    if (e && e.detail === 0) {
-      pendingRestoreFocusRef.current = true;
-    } else {
-      e?.currentTarget.blur();
-    }
+  const restore = useCallback(({ focus }: { focus: boolean }) => {
+    pendingRestoreFocusRef.current = focus;
     setCollapsedAt(null);
   }, []);
 
@@ -305,18 +287,18 @@ export function useMobileComposerCollapse({
 
   useEffect(() => {
     if (!enabled || typeof window === 'undefined') {
-      stateRef.current = createMobileComposerScrollState();
+      stateRef.current = createComposerScrollState();
       return undefined;
     }
 
     const scroller = getScroller();
     if (!scroller) {
-      stateRef.current = createMobileComposerScrollState();
+      stateRef.current = createComposerScrollState();
       return undefined;
     }
 
     const reanchor = (timestamp = nowMs(), clampedTop = readPosition(scroller)) => {
-      stateRef.current = createMobileComposerScrollState({
+      stateRef.current = createComposerScrollState({
         lastScrollTop: clampedTop,
         lastScrollHeight: scroller.scrollHeight,
         lastTimestamp: timestamp,
@@ -339,7 +321,7 @@ export function useMobileComposerCollapse({
         return;
       }
 
-      const { nextState, shouldCollapse } = stepMobileComposerScroll(stateRef.current, {
+      const { nextState, shouldCollapse } = stepComposerScroll(stateRef.current, {
         scrollTop: scroller.scrollTop,
         scrollHeight: scroller.scrollHeight,
         clientHeight: scroller.clientHeight,

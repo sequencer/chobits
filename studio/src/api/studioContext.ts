@@ -104,6 +104,7 @@ export interface StudioApi {
   decideInvitation(threadId: string, invitationId: string, decision: 'accept' | 'decline'): Promise<{ invitation?: ThreadInvitation; error?: string }>;
   withdrawInvitation(threadId: string, invitationId: string): Promise<{ error?: string }>;
   removeParticipant(threadId: string, address: string): Promise<{ error?: string }>;
+  requestComposerFocus(threadId: string): void;
   setComposerDraft(threadId: string, draft: string): void; insertTextIntoComposer(threadId: string, snippet: string): void;
   addComposerAttachment(threadId: string, attachment: Attachment): void; removeComposerAttachment(threadId: string, uri: string): void;
   setReplyTarget(threadId: string, target: ReplyTarget | null): void;

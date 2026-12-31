@@ -8,8 +8,6 @@ export interface StudioDomContextValue {
   registerCenterContainer: (el: HTMLElement | null) => void;
   chatRootRef: RefObject<HTMLElement | null>;
   registerChatRoot: (el: HTMLElement | null) => void;
-  composerTextareaRef: RefObject<HTMLTextAreaElement | null>;
-  registerComposerTextarea: (el: HTMLTextAreaElement | null) => void;
   consumeComposerFocusRequest: (threadId: string, nonce: number) => boolean;
 }
 
@@ -23,8 +21,6 @@ const FALLBACK_DOM_CONTEXT: StudioDomContextValue = {
   registerCenterContainer: NOOP_REGISTER,
   chatRootRef: { current: null },
   registerChatRoot: NOOP_REGISTER,
-  composerTextareaRef: { current: null },
-  registerComposerTextarea: NOOP_REGISTER,
   consumeComposerFocusRequest: NOOP_CONSUME_FOCUS,
 };
 
@@ -34,7 +30,6 @@ export function StudioDomProvider({ children }: { children: ReactNode }) {
   const scrollContainerRef = useRef<HTMLElement | null>(null);
   const centerContainerRef = useRef<HTMLElement | null>(null);
   const chatRootRef = useRef<HTMLElement | null>(null);
-  const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const consumedComposerFocusRef = useRef<Map<string, number>>(new Map());
 
   const registerScrollContainer = useCallback((el: HTMLElement | null) => {
@@ -47,10 +42,6 @@ export function StudioDomProvider({ children }: { children: ReactNode }) {
 
   const registerChatRoot = useCallback((el: HTMLElement | null) => {
     chatRootRef.current = el;
-  }, []);
-
-  const registerComposerTextarea = useCallback((el: HTMLTextAreaElement | null) => {
-    composerTextareaRef.current = el;
   }, []);
 
   const consumeComposerFocusRequest = useCallback((threadId: string, nonce: number): boolean => {
@@ -69,15 +60,12 @@ export function StudioDomProvider({ children }: { children: ReactNode }) {
       registerCenterContainer,
       chatRootRef,
       registerChatRoot,
-      composerTextareaRef,
-      registerComposerTextarea,
       consumeComposerFocusRequest,
     }),
     [
       consumeComposerFocusRequest,
       registerChatRoot,
       registerCenterContainer,
-      registerComposerTextarea,
       registerScrollContainer,
     ],
   );

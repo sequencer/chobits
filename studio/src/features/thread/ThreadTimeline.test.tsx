@@ -52,7 +52,7 @@ describe('ThreadTimeline & Composer Carbon UX', () => {
     expect(html).toContain('has-adj-reply-below');
     expect(html).toContain('is-adj-reply');
     expect(html).toContain('dl-adj-pill');
-    // Docked Carbon composer with gl-editor-body hook for SiteConsoleModal focus
+    // Docked Carbon composer structure
     expect(html).toContain('dl-composer-wrap sc-dock-outer');
     expect(html).toContain('class="sc-capsule"');
     expect(html).toContain('class="gl-editor-body"');

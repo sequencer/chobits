@@ -8,7 +8,6 @@ import { Tearsheet } from '@carbon/ibm-products';
 import '../lib/carbonSetup';
 import { Chat } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
-import { useStudioDom } from '../api/studioDomContext';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import { translateIdentityStatus, translateSiteStatus } from '../i18n/common';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
@@ -88,21 +87,17 @@ const SiteConsoleModalBody = memo(function SiteConsoleModalBody(): JSX.Element {
     [identities, normQ],
   );
 
-  const { composerTextareaRef } = useStudioDom();
   const canTalkInThread = activeThread?.status === 'open' && getThreadAccess(activeThread).canTalk;
   const isViewingThread = centerView === 'thread' && activeThread !== null;
 
   const openAndFocusComposer = (mentionAddress?: string): void => {
     if (!activeThread || !canTalkInThread) return;
-    if (mentionAddress) actions.insertTextIntoComposer(activeThread.id, `${formatMentionHandle(mentionAddress)} `);
     if (!isViewingThread) actions.openThread(activeThread.id);
     actions.setSiteConsoleOpen(false);
-    if (typeof window !== 'undefined') {
-      window.requestAnimationFrame(() => {
-        const el = composerTextareaRef.current;
-        el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        el?.focus();
-      });
+    if (mentionAddress) {
+      actions.insertTextIntoComposer(activeThread.id, `${formatMentionHandle(mentionAddress)} `);
+    } else {
+      actions.requestComposerFocus(activeThread.id);
     }
   };
 

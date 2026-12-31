@@ -1,15 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
   computeCollapseScrollThreshold,
-  createMobileComposerScrollState,
+  createComposerScrollState,
   FALLBACK_COLLAPSE_SCROLL_PX,
   GESTURE_IDLE_RESET_MS,
   MAX_COLLAPSE_SCROLL_PX,
   MIN_COLLAPSE_SCROLL_PX,
-  stepMobileComposerScroll,
-} from './useMobileComposerScroll';
+  stepComposerScroll,
+} from './useComposerCollapse';
 
-describe('useMobileComposerScroll helpers', () => {
+describe('useComposerCollapse helpers', () => {
   it('computes bounded collapse thresholds across phone, tablet, and fallback heights', () => {
     expect(computeCollapseScrollThreshold(0)).toBe(FALLBACK_COLLAPSE_SCROLL_PX);
     expect(computeCollapseScrollThreshold(Number.NaN)).toBe(FALLBACK_COLLAPSE_SCROLL_PX);
@@ -23,33 +23,33 @@ describe('useMobileComposerScroll helpers', () => {
     const scrollHeight = 2600;
 
     // Anchor at bottom
-    let state = createMobileComposerScrollState();
-    let res = stepMobileComposerScroll(state, { scrollTop: 1900, scrollHeight, clientHeight, timestamp: 100 });
+    let state = createComposerScrollState();
+    let res = stepComposerScroll(state, { scrollTop: 1900, scrollHeight, clientHeight, timestamp: 100 });
     expect(res.shouldCollapse).toBe(false);
     state = res.nextState;
 
     // Small upward scroll (100px < 196px) -> stays expanded
-    res = stepMobileComposerScroll(state, { scrollTop: 1800, scrollHeight, clientHeight, timestamp: 132 });
+    res = stepComposerScroll(state, { scrollTop: 1800, scrollHeight, clientHeight, timestamp: 132 });
     expect(res.shouldCollapse).toBe(false);
     state = res.nextState;
 
     // Continued upward scroll (+110px -> net 210px >= 196px) -> collapses
-    res = stepMobileComposerScroll(state, { scrollTop: 1690, scrollHeight, clientHeight, timestamp: 164 });
+    res = stepComposerScroll(state, { scrollTop: 1690, scrollHeight, clientHeight, timestamp: 164 });
     expect(res.shouldCollapse).toBe(true);
     state = res.nextState;
 
     // Large continuous downward scroll -> also collapses
-    res = stepMobileComposerScroll(state, { scrollTop: 1800, scrollHeight, clientHeight, timestamp: 200 });
+    res = stepComposerScroll(state, { scrollTop: 1800, scrollHeight, clientHeight, timestamp: 200 });
     expect(res.shouldCollapse).toBe(false);
     state = res.nextState;
-    res = stepMobileComposerScroll(state, { scrollTop: 1900, scrollHeight, clientHeight, timestamp: 232 });
+    res = stepComposerScroll(state, { scrollTop: 1900, scrollHeight, clientHeight, timestamp: 232 });
     expect(res.shouldCollapse).toBe(true);
   });
 
   it('never accumulates sub-tolerance back-and-forth jitter (e.g. 1000 <-> 1005 every 16ms)', () => {
     const clientHeight = 700; // threshold = 196px
     const scrollHeight = 2600;
-    let state = stepMobileComposerScroll(createMobileComposerScrollState(), {
+    let state = stepComposerScroll(createComposerScrollState(), {
       scrollTop: 1000,
       scrollHeight,
       clientHeight,
@@ -58,7 +58,7 @@ describe('useMobileComposerScroll helpers', () => {
 
     for (let step = 1; step <= 200; step += 1) {
       const target = step % 2 === 1 ? 1005 : 1000;
-      const res = stepMobileComposerScroll(state, {
+      const res = stepComposerScroll(state, {
         scrollTop: target,
         scrollHeight,
         clientHeight,
@@ -73,7 +73,7 @@ describe('useMobileComposerScroll helpers', () => {
     for (let i = 0; i < 8; i += 1) {
       t += 32;
       const target = i % 2 === 0 ? 910 : 1000;
-      const res = stepMobileComposerScroll(state, {
+      const res = stepComposerScroll(state, {
         scrollTop: target,
         scrollHeight,
         clientHeight,
@@ -89,13 +89,13 @@ describe('useMobileComposerScroll helpers', () => {
     const scrollHeight = 2600;
 
     // Initial downward move from 1000 -> 1050 (extremum = 1050)
-    let state = stepMobileComposerScroll(createMobileComposerScrollState(), {
+    let state = stepComposerScroll(createComposerScrollState(), {
       scrollTop: 1000,
       scrollHeight,
       clientHeight,
       timestamp: 0,
     }).nextState;
-    let res = stepMobileComposerScroll(state, {
+    let res = stepComposerScroll(state, {
       scrollTop: 1050,
       scrollHeight,
       clientHeight,
@@ -112,7 +112,7 @@ describe('useMobileComposerScroll helpers', () => {
     while (pos > 800) {
       timestamp += 16;
       pos -= 3;
-      res = stepMobileComposerScroll(state, {
+      res = stepComposerScroll(state, {
         scrollTop: pos,
         scrollHeight,
         clientHeight,
@@ -127,13 +127,13 @@ describe('useMobileComposerScroll helpers', () => {
     expect(collapsedAt).toBe(852); // 1050 - 852 = 198 >= 196; previous step 855 had 195 < 196
 
     // Symmetric case: initial upward move 1000 -> 950, then +3px reverse steps
-    state = stepMobileComposerScroll(createMobileComposerScrollState(), {
+    state = stepComposerScroll(createComposerScrollState(), {
       scrollTop: 1000,
       scrollHeight,
       clientHeight,
       timestamp: 5000,
     }).nextState;
-    state = stepMobileComposerScroll(state, {
+    state = stepComposerScroll(state, {
       scrollTop: 950,
       scrollHeight,
       clientHeight,
@@ -146,7 +146,7 @@ describe('useMobileComposerScroll helpers', () => {
     while (pos < 1200) {
       timestamp += 16;
       pos += 3;
-      res = stepMobileComposerScroll(state, {
+      res = stepComposerScroll(state, {
         scrollTop: pos,
         scrollHeight,
         clientHeight,
@@ -164,7 +164,7 @@ describe('useMobileComposerScroll helpers', () => {
   it('resets gesture anchor after idle pauses and ignores overscroll, short threads, and height mutations', () => {
     const clientHeight = 700; // threshold = 196px
     const scrollHeight = 2600;
-    let state = stepMobileComposerScroll(createMobileComposerScrollState(), {
+    let state = stepComposerScroll(createComposerScrollState(), {
       scrollTop: 1000,
       scrollHeight,
       clientHeight,
@@ -177,7 +177,7 @@ describe('useMobileComposerScroll helpers', () => {
     for (let i = 0; i < 4; i += 1) {
       t += GESTURE_IDLE_RESET_MS + 100;
       pos -= 100;
-      const res = stepMobileComposerScroll(state, {
+      const res = stepComposerScroll(state, {
         scrollTop: pos,
         scrollHeight,
         clientHeight,
@@ -188,13 +188,13 @@ describe('useMobileComposerScroll helpers', () => {
     }
 
     // Short thread with maxScrollTop < threshold never collapses
-    let shortState = stepMobileComposerScroll(createMobileComposerScrollState(), {
+    let shortState = stepComposerScroll(createComposerScrollState(), {
       scrollTop: 0,
       scrollHeight: 820,
       clientHeight,
       timestamp: 0,
     }).nextState;
-    let res = stepMobileComposerScroll(shortState, {
+    let res = stepComposerScroll(shortState, {
       scrollTop: 120,
       scrollHeight: 820,
       clientHeight,
@@ -203,13 +203,13 @@ describe('useMobileComposerScroll helpers', () => {
     expect(res.shouldCollapse).toBe(false);
 
     // Overscroll < 0 is clamped and ignored
-    shortState = stepMobileComposerScroll(createMobileComposerScrollState(), {
+    shortState = stepComposerScroll(createComposerScrollState(), {
       scrollTop: 0,
       scrollHeight: 2000,
       clientHeight,
       timestamp: 100,
     }).nextState;
-    res = stepMobileComposerScroll(shortState, {
+    res = stepComposerScroll(shortState, {
       scrollTop: -240,
       scrollHeight: 2000,
       clientHeight,
@@ -218,7 +218,7 @@ describe('useMobileComposerScroll helpers', () => {
     expect(res.shouldCollapse).toBe(false);
 
     // scrollHeight mutation (e.g. prepending earlier messages or composer resize) re-anchors without collapsing
-    res = stepMobileComposerScroll(res.nextState, {
+    res = stepComposerScroll(res.nextState, {
       scrollTop: 600,
       scrollHeight: 2600,
       clientHeight,

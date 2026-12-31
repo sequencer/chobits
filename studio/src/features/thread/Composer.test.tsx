@@ -13,6 +13,7 @@ import { beginDraftSecretMint, clearMintedSecretLeases, getDraftSecretGrants } f
 import { StudioDomProvider, useStudioDom } from '../../api/studioDomContext';
 import { StudioProvider } from '../../api/studioStore';
 import { I18nProvider } from '../../i18n';
+import { SiteConsoleModal } from '../../components/SiteConsoleModal';
 import { Composer } from './Composer';
 import { ThreadTimeline } from './ThreadTimeline';
 import { NewThreadModal } from '../modals/NewThreadModal';
@@ -708,7 +709,7 @@ async function setViewportWidth(width: number) {
   });
 }
 
-async function mountMobileComposerShell(initialWidth: number, hasNewer = false) {
+async function mountComposerShell(initialWidth: number, hasNewer = false) {
   const jumpLatest = vi.fn();
   await setViewportWidth(initialWidth);
   vi.spyOn(api, 'completeWordPrediction').mockResolvedValue({ suffix: null, confidence: 0 });
@@ -757,6 +758,11 @@ async function mountMobileComposerShell(initialWidth: number, hasNewer = false) 
         >
           chain
         </button>
+        <button type="button" data-testid="open-console" onClick={() => {
+          actions.openThread(thread.id);
+          actions.setSiteConsoleOpen(true);
+        }}>console</button>
+        <SiteConsoleModal />
         <Composer thread={thread} navigation={{ hasNewer, jumpLatest }} />
         <Draft />
       </div>
@@ -801,7 +807,7 @@ async function mountMobileComposerShell(initialWidth: number, hasNewer = false) 
 it('auto-collapses the composer on large mobile scroll, restores via button, and re-opens/focuses on repeated reply to the same post', async () => {
   const prevWidth = window.innerWidth;
   try {
-    const { center, wrap, inner, restoreBtn, textarea, scrollToPos } = await mountMobileComposerShell(390);
+    const { center, wrap, inner, restoreBtn, textarea, scrollToPos } = await mountComposerShell(390);
     expect(wrap().classList.contains('is-mobile-collapsed')).toBe(false);
     expect(inner().hasAttribute('inert')).toBe(false);
     expect(restoreBtn().tabIndex).toBe(-1);
@@ -860,7 +866,7 @@ it('ignores cross-screen and delayed programmatic jumps with unchanged height, t
   vi.useFakeTimers();
   const prevWidth = window.innerWidth;
   try {
-    const { scroller, wrap, scrollState, scrollToPos } = await mountMobileComposerShell(390);
+    const { scroller, wrap, scrollState, scrollToPos } = await mountComposerShell(390);
 
     // 1. Cross-screen programmatic jump with UNCHANGED scrollHeight (2800 -> 2800) does not collapse.
     await act(async () => {
@@ -1000,17 +1006,73 @@ it('does not collapse when ThreadTimeline performs an internal jumpToPostInMain 
   }
 });
 
-it('does not auto-collapse on desktop widths or while the mobile virtual keyboard is open, and defers to chain mode', async () => {
+it('opens and focuses a collapsed editor from the site console without changing the draft', async () => {
+  const prevUrl = window.location.href
   const prevWidth = window.innerWidth;
   try {
-    // Desktop viewport never auto-collapses
-    const desktop = await mountMobileComposerShell(1280);
-    await desktop.scrollToPos(1500);
-    expect(desktop.wrap().classList.contains('is-mobile-collapsed')).toBe(false);
-    await act(async () => root.unmount());
+    const { inner, textarea, scrollToPos } = await mountComposerShell(1280);
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea(), 'Keep me');
+    await act(async () => { textarea().dispatchEvent(new InputEvent('input', { bubbles: true })); });
+    await scrollToPos(1500);
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-testid="open-console"]')!.click(); });
+    expect(inner().hasAttribute('inert')).toBe(true);
+    const open = Array.from(document.querySelectorAll('button')).find(btn => btn.textContent?.trim() === '打开编辑器');
+    expect(open).toBeDefined();
+    await act(async () => { open!.click(); });
+    expect(inner().hasAttribute('inert')).toBe(false);
+    expect(document.activeElement).toBe(textarea());
+    expect(textarea().value).toBe('Keep me');
+  } finally {
+    window.history.replaceState(null, '', prevUrl);
+    await setViewportWidth(prevWidth);
+  }
+});
 
+it('keeps the mobile keyboard closed on tap and focuses on keyboard activation', async () => {
+  const prevWidth = window.innerWidth;
+  try {
+    const { restoreBtn, textarea, scrollToPos, inner } = await mountComposerShell(390);
+    await scrollToPos(1500);
+    await act(async () => {
+      restoreBtn().dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+    });
+    expect(inner().hasAttribute('inert')).toBe(false);
+    expect(document.activeElement).not.toBe(textarea());
+    await scrollToPos(1100);
+    expect(inner().hasAttribute('inert')).toBe(true);
+    await act(async () => { restoreBtn().click(); });
+    expect(document.activeElement).toBe(textarea());
+  } finally {
+    await setViewportWidth(prevWidth);
+  }
+});
+
+it('shows a desktop draft preview and jump button, and focuses the full editor on click', async () => {
+  const prevWidth = window.innerWidth;
+  try {
+    const { wrap, textarea, restoreBtn, jumpBtn, scrollToPos } = await mountComposerShell(1280);
+    const draft = 'First line\nSecond line';
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea(), draft);
+    await act(async () => { textarea().dispatchEvent(new InputEvent('input', { bubbles: true })); });
+    await scrollToPos(1500);
+    expect(wrap().classList.contains('is-desktop-collapsed')).toBe(true);
+    expect(restoreBtn().textContent).toBe(draft);
+    expect(jumpBtn().dataset.destination).toBe('top');
+    await act(async () => {
+      restoreBtn().dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+    });
+    expect(document.activeElement).toBe(textarea());
+    expect(textarea().value).toBe(draft);
+  } finally {
+    await setViewportWidth(prevWidth);
+  }
+});
+
+it('does not auto-collapse while the mobile virtual keyboard is open, and defers to chain mode', async () => {
+  const prevWidth = window.innerWidth;
+  try {
     // Mobile viewport with virtual keyboard open does not auto-collapse
-    const mobile = await mountMobileComposerShell(390);
+    const mobile = await mountComposerShell(390);
     document.documentElement.setAttribute('data-vv-keyboard', 'true');
     await mobile.scrollToPos(1600);
     expect(mobile.wrap().classList.contains('is-mobile-collapsed')).toBe(false);
@@ -1133,7 +1195,7 @@ it('follows manual direction and reverses the collapsed composer button at the t
   const prevWidth = window.innerWidth;
   try {
     const { textarea, scroller, wrap, restoreBtn, jumpBtn, jumpSlot, scrollState, scrollToPos, scrollToSpy } =
-      await mountMobileComposerShell(390);
+      await mountComposerShell(390);
 
     // While expanded, both island controls are non-tabbable.
     expect(restoreBtn().tabIndex).toBe(-1);
@@ -1203,7 +1265,7 @@ it('follows manual direction and reverses the collapsed composer button at the t
 it('expands without focusing the input when tapping jump to latest', async () => {
   const prevWidth = window.innerWidth;
   try {
-    const { wrap, inner, textarea, jumpBtn, jumpLatest, scrollToPos } = await mountMobileComposerShell(390);
+    const { wrap, inner, textarea, jumpBtn, jumpLatest, scrollToPos } = await mountComposerShell(390);
     await scrollToPos(0);
     expect(jumpBtn().dataset.destination).toBe('latest');
     await act(async () => {
@@ -1222,7 +1284,7 @@ it('expands without focusing the input when tapping jump to latest', async () =>
 it('restores keyboard focus when jumping to the latest messages from a historical window', async () => {
   const prevWidth = window.innerWidth;
   try {
-    const { jumpBtn, jumpLatest, scrollToPos, scrollState, textarea, wrap } = await mountMobileComposerShell(390, true);
+    const { jumpBtn, jumpLatest, scrollToPos, scrollState, textarea, wrap } = await mountComposerShell(390, true);
     await scrollToPos(1600);
     await scrollToPos(2100);
     expect(jumpBtn().dataset.destination).toBe('latest');

@@ -37,7 +37,8 @@ import { rememberStagedMediaBlob } from '../../lib/mediaPreview';
 import { runProgrammaticScroll, scrollElementToTop } from '../../lib/programmaticScroll';
 import { extractPlainSnippet, extractPostQuotes, formatStructuredQuoteBlock } from '../../lib/threadStream';
 import type { ThreadNavigation } from './ThreadTimeline';
-import { useMobileComposerCollapse } from '../../lib/useMobileComposerScroll';
+import { useIsMobileViewport } from '../../lib/panelSizing';
+import { useComposerCollapse } from '../../lib/useComposerCollapse';
 import { extractSiteFromAddress, formatWorkspaceLink } from '../../lib/workspaceLink';
 import type { Attachment, ComposerQuoteItem, Thread, WakeEntry, WorkspaceFile } from '../../types/models';
 import { ComposerAttachments } from './ComposerAttachments';
@@ -135,7 +136,7 @@ export const Composer = memo(function Composer({ thread, navigation }: ComposerP
     ghostRef.current = ghostCompletion;
   });
 
-  const { centerContainerRef, scrollContainerRef, registerComposerTextarea } = useStudioDom();
+  const { centerContainerRef, scrollContainerRef } = useStudioDom();
   const hasReplyTarget = Boolean(replyTarget);
   const replySeq = replyTarget?.seq;
   const mentionOpen = mentionWizard.isOpen;
@@ -152,11 +153,12 @@ export const Composer = memo(function Composer({ thread, navigation }: ComposerP
     [centerContainerRef, scrollContainerRef],
   );
 
+  const isMobile = useIsMobileViewport();
   const {
-    isCollapsed: isMobileCollapsed,
+    isCollapsed,
     destination,
     restore: handleRestoreComposer,
-  } = useMobileComposerCollapse({
+  } = useComposerCollapse({
     hasNewer: navigation?.hasNewer ?? false,
     threadId: thread.id,
     canTalk,
@@ -233,7 +235,7 @@ export const Composer = memo(function Composer({ thread, navigation }: ComposerP
     if (!inner || !center) return undefined;
     const sync = () => {
       if (isChainMode) return;
-      const nextH = isMobileCollapsed
+      const nextH = isCollapsed
         ? restoreDockRef.current?.offsetHeight || COLLAPSED_RESTORE_FALLBACK_PX
         : inner.offsetHeight;
       if (nextH <= 0 || nextH === lastComposerHeightRef.current) return;
@@ -242,7 +244,7 @@ export const Composer = memo(function Composer({ thread, navigation }: ComposerP
       lastComposerHeightRef.current = nextH;
       center.style.setProperty('--cb-composer-height', `${nextH}px`);
       const scroller = getScroller();
-      if (!isMobileCollapsed && delta > 0 && scroller) {
+      if (!isCollapsed && delta > 0 && scroller) {
         const distFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
         if (distFromBottom <= delta + 48) {
           runProgrammaticScroll(scroller, () => {
@@ -259,7 +261,7 @@ export const Composer = memo(function Composer({ thread, navigation }: ComposerP
     return () => {
       obs.disconnect();
     };
-  }, [canTalk, centerContainerRef, getScroller, isChainMode, isMobileCollapsed, thread.id]);
+  }, [canTalk, centerContainerRef, getScroller, isChainMode, isCollapsed, thread.id]);
 
   useEffect(() => {
     const center = centerContainerRef.current ?? composerInnerRef.current?.closest<HTMLElement>('.gl-center') ?? null;
@@ -329,18 +331,11 @@ export const Composer = memo(function Composer({ thread, navigation }: ComposerP
       );
   }, [canTalk, draft, identities, silentMode, thread.id]);
 
-  const attachTextareaRef = useCallback(
-    (el: HTMLTextAreaElement | null) => {
-      textareaRef.current = el;
-      registerComposerTextarea(el);
-    },
-    [registerComposerTextarea],
-  );
-
   const handleJump = useCallback((e: ReactMouseEvent<HTMLButtonElement>) => {
     if (destination === 'latest' && navigation) {
       navigation.jumpLatest();
-      handleRestoreComposer(e);
+      if (e.detail > 0) e.currentTarget.blur();
+      handleRestoreComposer({ focus: e.detail === 0 });
       return;
     }
     if (destination !== 'top') return;
@@ -578,26 +573,36 @@ export const Composer = memo(function Composer({ thread, navigation }: ComposerP
   const showJump = destination === 'top' || (destination === 'latest' && !!navigation);
   const jumpLabel = t(destination === 'latest' ? 'jumpLatest' : 'scrollToTopBtn');
 
-  const mobileRestoreDock = (
+  const restoreDock = (
     <div
       ref={restoreDockRef}
-      className="cb-composer-restore-dock"
-      data-carbon-surface-state={isMobileCollapsed ? 'enter' : 'exit'}
-      aria-hidden={!isMobileCollapsed}
+      className={`cb-composer-restore-dock${isMobile ? '' : ' is-wide'}`}
+      data-carbon-surface-state={isCollapsed ? 'enter' : 'exit'}
+      aria-hidden={!isCollapsed}
     >
       <div className="cb-composer-restore-island">
+        {!isMobile && (
+          <div className="dl-avatar-col" aria-hidden="true"><Avatar address={viewer} size="md" disablePopover /></div>
+        )}
         <button
           type="button"
           className="cb-composer-restore-btn"
           aria-label={t(hasUnsentContent ? 'restoreComposerDraftBtn' : 'restoreComposerHint')}
-          tabIndex={isMobileCollapsed ? 0 : -1}
+          tabIndex={isCollapsed ? 0 : -1}
           title={t('restoreComposerHint')}
           data-testid="composer-restore-btn"
-          onClick={handleRestoreComposer}
+          onClick={(e) => {
+            const focus = !isMobile || e.detail === 0;
+            if (!focus) e.currentTarget.blur();
+            handleRestoreComposer({ focus });
+          }}
         >
           {hasUnsentContent && <span className="cb-composer-restore-dot" aria-hidden="true" />}
-          <ChevronUp size={16} aria-hidden="true" />
-          {t('restoreComposerBtn')}
+          {isMobile ? (
+            <><ChevronUp size={16} aria-hidden="true" />{t('restoreComposerBtn')}</>
+          ) : (
+            <span className={draft.trim() ? 'has-draft' : undefined}>{draft.trim() || placeholderText}</span>
+          )}
         </button>
         <div
           className={`cb-composer-jump-slot${showJump ? '' : ' is-hidden'}`}
@@ -621,9 +626,9 @@ export const Composer = memo(function Composer({ thread, navigation }: ComposerP
   );
 
   return (
-    <Layer className={`dl-composer-wrap sc-dock-outer${isChainMode ? ' is-chain-mode' : ''}${isMobileCollapsed ? ' is-mobile-collapsed' : ''}`}>
+    <Layer className={`dl-composer-wrap sc-dock-outer${isChainMode ? ' is-chain-mode' : ''}${isCollapsed ? (isMobile ? ' is-mobile-collapsed' : ' is-desktop-collapsed') : ''}`}>
       <div className="cb-composer-dock-shelf" aria-hidden="true" />
-      <div ref={composerInnerRef} className="cb-composer-inner" aria-hidden={isChainMode || isMobileCollapsed}>
+      <div ref={composerInnerRef} className="cb-composer-inner" aria-hidden={isChainMode || isCollapsed}>
         <div className={`cb-composer-shell${silentMode ? ' is-silent-mode' : ''}`}>
           {pendingQuotes.length > 0 ? (
             <div className="dl-refs-stack">
@@ -715,7 +720,7 @@ export const Composer = memo(function Composer({ thread, navigation }: ComposerP
                       onAccept={ghostCompletion.acceptSuggestion} mirrorRef={ghostCompletion.mirrorRef} className="cb-composer-ghost-mirror" testId="reply-composer-ghost"
                     />
                     <textarea
-                      ref={attachTextareaRef} data-composer-input="true" rows={3} className="cb-composer-textarea"
+                      ref={textareaRef} data-composer-input="true" rows={3} className="cb-composer-textarea"
                       aria-label={placeholderText} placeholder={`${placeholderText} ${t('composerShortcutHint')}`} value={draft}
                       onChange={ghostCompletion.handleChange} onKeyDown={handleKeyDown} onPaste={handleTextareaPaste}
                       onFocus={() => { setPreviewOpen(false); ghostCompletion.handleFocus(); }}
@@ -877,7 +882,7 @@ export const Composer = memo(function Composer({ thread, navigation }: ComposerP
           </div>
         </div>
       </div>
-      {mobileRestoreDock}
+      {restoreDock}
       {chainExitDock}
     </Layer>
   );

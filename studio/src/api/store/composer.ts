@@ -34,6 +34,7 @@ export function createComposerActions({
     setComposerFocusRequestByThread((prev) => ({ ...prev, [threadId]: (prev[threadId] ?? 0) + 1 }));
   };
   return {
+    requestComposerFocus,
     setComposerDraft(threadId, draft) {
       // The editor normalizes committed text. Preserve IME preedit text verbatim.
       if (draft !== (readDraft(threadId) ?? '')) cancelDraftSecretRetry(threadId);
