@@ -18,6 +18,27 @@ async function flushLazy() {
   }
 }
 
+function dragAcross(target: HTMLElement, start: number, end: number, pinch = false) {
+  const finger = (identifier: number, clientX: number) => ({ identifier, clientX, clientY: 50, target });
+  const list = (points: ReturnType<typeof finger>[]) =>
+    Object.assign(points, { item: (index: number) => points[index] ?? null });
+  const send = (type: string, x: number, others: ReturnType<typeof finger>[]) => {
+    const moving = finger(0, x);
+    const event = Object.assign(new Event(type, { bubbles: true, cancelable: true }), {
+      touches: list(type === 'touchend' ? others : [moving, ...others]),
+      changedTouches: list(type === 'touchstart' && others.length ? others : [moving]),
+    });
+    target.dispatchEvent(event);
+    return event;
+  };
+  send('touchstart', start, []);
+  const others = pinch ? [finger(1, 10)] : [];
+  if (pinch) send('touchstart', start, others);
+  const move = send('touchmove', end, others);
+  send('touchend', end, others);
+  return move;
+}
+
 const BASE_BOOTSTRAP = {
   bootId: 'boot-phone-rail',
   currentSeq: 1,
@@ -95,6 +116,40 @@ describe('Phone persistent right icon rail and wiki TOC toggle', () => {
 
     expect(container.querySelector('aside.gl-right')).toBeNull();
     expect(secretsBtn!.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('leaves horizontal drags and pinches to drawer content while preserving explicit dismissal', async () => {
+    window.history.replaceState(null, '', `/threads/${INITIAL_THREADS[0]!.iid}`);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(<App initialBootstrap={BASE_BOOTSTRAP} />);
+    });
+    await flushLazy();
+
+    const click = async (selector: string) => {
+      await act(async () => container.querySelector<HTMLElement>(selector)!.click());
+    };
+    const openNav = 'header button[aria-label="Open navigation sidebar"]';
+    await click(openNav);
+    act(() => {
+      expect(dragAcross(container.querySelector<HTMLElement>('.gl-left')!, 260, 40).defaultPrevented).toBe(false);
+    });
+    expect(container.querySelector('.mobile-nav-open')).not.toBeNull();
+    await click('header button[aria-label="Close navigation sidebar"]');
+    expect(container.querySelector('.mobile-nav-open')).toBeNull();
+    await click(openNav);
+    await click('.gl-mobile-backdrop');
+    expect(container.querySelector('.mobile-nav-open')).toBeNull();
+
+    await click('[data-testid="rail-secrets-btn"]');
+    await flushLazy();
+    const content = container.querySelector<HTMLElement>('.gl-right-scroll')!;
+    act(() => {
+      expect(dragAcross(content, 110, 260, true).defaultPrevented).toBe(false);
+    });
+    expect(container.querySelector('aside.gl-right')).not.toBeNull();
+    await click('.gl-mobile-sheet-bar button');
+    expect(container.querySelector('aside.gl-right')).toBeNull();
   });
 
   it('keeps the topbar toggle for mobile project wiki TOC where no right rail exists', async () => {

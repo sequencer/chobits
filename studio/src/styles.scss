@@ -1339,8 +1339,6 @@ $proj-colors: (
     transform: translateX(-100%);
     transition: transform $duration-moderate-01 motion(exit, productive);
     box-shadow: var(--cds-shadow);
-    touch-action: pan-y pinch-zoom;
-    &.is-swiping { transition: none !important; }
   }
   .gl-shell.mobile-nav-open > .gl-left { transform: translateX(0); transition-timing-function: motion(entrance, productive); }
   .gl-shell > .gl-right {
@@ -1353,9 +1351,7 @@ $proj-colors: (
     box-shadow: var(--cds-shadow);
     padding-right: env(safe-area-inset-right, 0px);
     padding-bottom: env(safe-area-inset-bottom, 0px);
-    touch-action: pan-y pinch-zoom;
     animation: cb-mobile-drawer-in-right $duration-moderate-01 motion(entrance, productive);
-    &.is-swiping { transition: none !important; animation: none; }
   }
   .gl-shell.has-session-rail > .gl-right {
     right: var(--gl-rail-slot);

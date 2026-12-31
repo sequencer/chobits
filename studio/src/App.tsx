@@ -36,7 +36,6 @@ import {
   useVisualViewportSync,
 } from './lib/panelSizing';
 import { scrollElementToTop } from './lib/programmaticScroll';
-import { useMobileDrawerSwipe } from './lib/useMobileDrawerSwipe';
 import { isUncategorizedProjectId } from './types/models';
 
 const LazyNoDataEmptyState = lazy(() =>
@@ -370,11 +369,8 @@ function StudioWorkspaceShell(): JSX.Element {
     setPanel(mobileAuxRightOpen ? null : { ...panelRoute, kind: 'wiki-toc' });
   };
 
-  const shellRef = useRef<HTMLDivElement | null>(null);
   const leftScrollRef = useRef<HTMLDivElement | null>(null);
   const rightScrollRef = useRef<HTMLDivElement | null>(null);
-  const openDrawerSide = isMobile ? (mobileNavOpen ? 'left' : isMobileRightOpen ? 'right' : null) : null;
-  useMobileDrawerSwipe({ openSide: openDrawerSide, shellRef, onDismiss: closeMobilePanels });
 
   const handleScrollToTop = useCallback(() => {
     const scroller: HTMLElement | null =
@@ -409,7 +405,7 @@ function StudioWorkspaceShell(): JSX.Element {
         onScrollToTop={handleScrollToTop}
       />
       <Content className="cb-shell-content">
-        <div ref={shellRef} className={shellCls} style={shellStyle} data-studio-settled={bootstrapSettled ? 'true' : 'false'}>
+        <div className={shellCls} style={shellStyle} data-studio-settled={bootstrapSettled ? 'true' : 'false'}>
           {isMobile && (mobileNavOpen || isMobileRightOpen) && (
             <div className="gl-mobile-backdrop" aria-hidden="true" onClick={closeMobilePanels} />
           )}
