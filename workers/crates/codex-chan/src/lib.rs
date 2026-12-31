@@ -1272,11 +1272,7 @@ impl CodexWorkerAdapter {
         let mut env = scrub_child_environment(None);
         let (launch_cmd, cwd) = if let Some(home) = slot_home {
             let cmd = self.cfg.harness_utility_command(&raw_cmd, Some(home))?;
-            env.insert(
-                "CODEX_HOME".to_owned(),
-                home.to_string_lossy().into_owned(),
-            );
-            env.remove("OPENAI_API_KEY");
+            chobits_core::sandbox::apply_slot_environment(&mut env, home, "codex");
             (cmd, Some(home))
         } else {
             (self.cfg.harness_utility_command(&raw_cmd, None)?, None)
@@ -1504,11 +1500,7 @@ impl CodexWorkerAdapter {
         let mut env = self.scrubbed_env(ctx);
         agent_session.apply_env(&mut env);
         if let Some(slot_home) = active_slot_home {
-            env.insert(
-                "CODEX_HOME".to_owned(),
-                slot_home.to_string_lossy().into_owned(),
-            );
-            env.remove("OPENAI_API_KEY");
+            chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "codex");
         }
         let child = ctx
             .spawner()
@@ -2407,9 +2399,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
             if let Some(model) = &model_hint {
                 turn_params.insert("model".to_owned(), Value::String(model.clone()));
             }
-            if btw.minimize_effort {
-                turn_params.insert("effort".to_owned(), Value::String("low".to_owned()));
-            } else if let Some(effort) = &effort_hint {
+            if !btw.minimize_effort && let Some(effort) = &effort_hint {
                 turn_params.insert("effort".to_owned(), Value::String(effort.clone()));
             }
 
@@ -2686,11 +2676,8 @@ impl HarnessAdapter for CodexWorkerAdapter {
             cmd.push("login".to_owned());
             cmd.push("--device-auth".to_owned());
         }
-        let home_str = slot_home.to_string_lossy().into_owned();
         let mut env = HashMap::new();
-        env.insert("CODEX_HOME".to_owned(), home_str.clone());
-        env.insert("HOME".to_owned(), home_str);
-        env.insert("OPENAI_API_KEY".to_owned(), String::new());
+        chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "codex");
         Ok((cmd, env))
     }
 
@@ -2718,11 +2705,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
         let launch_cmd = self.cfg.harness_utility_command(&raw_cmd, Some(slot_home))?;
 
         let mut env = scrub_child_environment(None);
-        let home_str = slot_home.to_string_lossy().into_owned();
-        env.insert("CODEX_HOME".to_owned(), home_str.clone());
-        env.insert("HOME".to_owned(), home_str);
-        env.remove("OPENAI_API_KEY");
-
+        chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "codex");
         let mut child = get_default_spawner()
             .spawn(
                 &launch_cmd,
@@ -2801,11 +2784,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
         }
 
         let mut env = scrub_child_environment(None);
-        env.insert(
-            "CODEX_HOME".to_owned(),
-            slot_home.to_string_lossy().into_owned(),
-        );
-        env.remove("OPENAI_API_KEY");
+        chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "codex");
         self.check_login_status(&env, Some(slot_home))?;
 
         let fp = hash_slot_home_contents(slot_home, "codex")
@@ -2851,9 +2830,6 @@ impl HarnessAdapter for CodexWorkerAdapter {
             }
         }
         proc.close();
-        if !all_models.is_empty() && !all_models.iter().any(|m| m.is_default) {
-            all_models[0].is_default = true;
-        }
         all_models
     }
 
@@ -3969,8 +3945,16 @@ for line in sys.stdin:
         *api.cancel_on_seq.lock().unwrap() = None;
         let _ = fs::remove_file(&log_path);
         let api_bg = Arc::clone(&api);
+        let started_log = log_path.clone();
         let trigger = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(150));
+            // Cancel after turn/start even if the fake CLI starts slowly under load.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if fs::read_to_string(&started_log).is_ok_and(|s| s.contains("turn/start")) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
             *api_bg.cancel_on_seq.lock().unwrap() = Some(0);
         });
         let claimed_mid = sample_claimed_turn(
@@ -4382,7 +4366,7 @@ for line in sys.stdin:
         assert_eq!(fork_ev["params"]["sandbox"], "danger-full-access");
         let turn_ev = evs.iter().find(|e| e["method"] == "turn/start").unwrap();
         assert_eq!(turn_ev["params"]["threadId"], "fork-thr-main-1");
-        assert_eq!(turn_ev["params"]["effort"], "low");
+        assert!(turn_ev["params"].get("effort").is_none());
         assert!(
             turn_ev["params"]["input"][0]["text"]
                 .as_str()
@@ -4406,13 +4390,13 @@ for line in sys.stdin:
                 "next_prompt",
                 json!({"wake_mode": "next_prompt", "reasoning_effort": "high"}),
                 "",
-                "low",
+                None,
             ),
             (
                 "quote_ask",
                 json!({"wake_mode": "quote_ask", "quote": "lock order", "reasoning_effort": "high"}),
                 "Check deadlock",
-                "high",
+                Some("high"),
             ),
         ] {
             api.clear();
@@ -4449,7 +4433,7 @@ for line in sys.stdin:
             assert_eq!(start_ev["params"]["ephemeral"], true);
             assert_eq!(start_ev["params"]["sandbox"], "danger-full-access");
             let turn_ev2 = evs2.iter().find(|e| e["method"] == "turn/start").unwrap();
-            assert_eq!(turn_ev2["params"]["effort"], expected_effort, "case={label}");
+            assert_eq!(turn_ev2["params"]["effort"].as_str(), expected_effort, "case={label}");
         }
         pool.close();
     }

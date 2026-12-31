@@ -46,9 +46,6 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// Valid reasoning effort hints accepted by `claude --effort`.
-pub const VALID_CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-
 const SESSION_LOST_MARKERS: &[&str] = &[
     "no conversation found with session id",
     "resume_target_not_found",
@@ -596,9 +593,6 @@ pub fn parse_claude_model_catalog_json(val: &Value) -> Vec<HarnessModelSpec> {
         });
     }
 
-    if !out.is_empty() && !out.iter().any(|m| m.is_default) {
-        out[0].is_default = true;
-    }
     out
 }
 
@@ -609,13 +603,14 @@ fn probe_anthropic_models_api(
     let mut candidate_dirs = Vec::new();
     if let Some(home) = slot_home {
         candidate_dirs.push(home.join(".claude"));
+    } else {
+        if let Ok(custom) = std::env::var("CLAUDE_CONFIG_DIR")
+            && !custom.trim().is_empty()
+        {
+            candidate_dirs.push(expand_user(custom.trim()));
+        }
+        candidate_dirs.push(expand_user("~/.claude"));
     }
-    if let Ok(custom) = std::env::var("CLAUDE_CONFIG_DIR")
-        && !custom.trim().is_empty()
-    {
-        candidate_dirs.push(expand_user(custom.trim()));
-    }
-    candidate_dirs.push(expand_user("~/.claude"));
 
     for claude_dir in candidate_dirs {
         let oauth_token = fs::read_to_string(claude_dir.join(".credentials.json"))
@@ -954,7 +949,7 @@ where
         working_dir: Some(slot_home.to_path_buf()),
         env: extra_env,
         scrub_env: true,
-        replace_env: false,
+        replace_env: true,
         term: "xterm-256color".to_owned(),
     };
 
@@ -1231,17 +1226,9 @@ fn parse_json_object_line(line: &str) -> Option<Map<String, Value>> {
 }
 
 fn validate_effort_hint(ctx: &TurnContext) -> Result<Option<String>, String> {
-    let Some(raw) = ctx.reasoning_effort_hint() else {
-        return Ok(None);
-    };
-    let norm = raw.trim().to_ascii_lowercase();
-    if norm == "none" {
-        return Ok(None);
-    }
-    if VALID_CLAUDE_EFFORTS.contains(&norm.as_str()) {
-        Ok(Some(norm))
-    } else {
-        Err(format!("Unsupported claude reasoning effort hint: {raw:?}"))
+    match ctx.effort_flag_value()? {
+        Some(norm) if norm == "none" => Ok(None),
+        other => Ok(other),
     }
 }
 
@@ -1911,13 +1898,7 @@ impl ClaudeWorkerAdapter {
     }
 
     fn apply_slot_env(env: &mut HashMap<String, String>, slot_home: &Path) {
-        let home_str = slot_home.to_string_lossy().into_owned();
-        let claude_dir_str = slot_home.join(".claude").to_string_lossy().into_owned();
-        env.insert("HOME".to_owned(), home_str);
-        env.insert("CLAUDE_CONFIG_DIR".to_owned(), claude_dir_str);
-        env.insert("DBUS_SESSION_BUS_ADDRESS".to_owned(), String::new());
-        env.remove("ANTHROPIC_API_KEY");
-        env.remove("CLAUDE_CODE_OAUTH_TOKEN");
+        chobits_core::sandbox::apply_slot_environment(env, slot_home, "claude");
     }
 
     fn scrubbed_env_for_child(&self, ctx: Option<&TurnContext>) -> HashMap<String, String> {
@@ -3858,12 +3839,8 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
             cmd.push("login".to_owned());
         }
 
-        let mut env = HashMap::new();
-        env.insert("HOME".to_owned(), slot_home.to_string_lossy().into_owned());
-        env.insert(
-            "CLAUDE_CONFIG_DIR".to_owned(),
-            claude_dir.to_string_lossy().into_owned(),
-        );
+        let mut env = scrub_child_environment(None);
+        Self::apply_slot_env(&mut env, slot_home);
         env.insert("BROWSER".to_owned(), "false".to_owned());
         env.insert("DISPLAY".to_owned(), String::new());
         env.insert("WAYLAND_DISPLAY".to_owned(), String::new());
@@ -4018,9 +3995,11 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
     fn discover_models(&self, slot_home: Option<&Path>) -> Vec<HarnessModelSpec> {
         if let Some(home) = slot_home {
             let from_slot = discover_models_from_claude_dir(&home.join(".claude"));
-            if !from_slot.is_empty() {
-                return from_slot;
-            }
+            return if from_slot.is_empty() {
+                probe_anthropic_models_api(Some(home), None)
+            } else {
+                from_slot
+            };
         }
         if let Ok(custom) = std::env::var("CLAUDE_CONFIG_DIR")
             && !custom.trim().is_empty()
@@ -4184,7 +4163,7 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
             );
         };
         let effort_val = if btw.minimize_effort {
-            Some("low".to_owned())
+            None
         } else {
             match validate_effort_hint(ctx) {
                 Ok(v) => v,
@@ -5002,7 +4981,7 @@ print(json.dumps({
         assert_eq!(btw_term["state"], "completed");
         assert_eq!(
             btw_term["final_text"],
-            "CLAUDE BTW SUMMARY (fork-claude-sess-001) effort=low"
+            "CLAUDE BTW SUMMARY (fork-claude-sess-001) effort=None"
         );
         assert_eq!(
             btw_term["harness_binding"]["session_id"],
@@ -5152,7 +5131,7 @@ print(json.dumps({
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "claude-real-model-1");
         assert_eq!(models[0].display_name.as_deref(), Some("Claude Real 1"));
-        assert!(models[0].is_default);
+        assert!(!models[0].is_default);
         assert_eq!(models[0].reasoning_efforts, vec!["low", "high"]);
         assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("high"));
     }

@@ -1,6 +1,20 @@
 //! Rust Chobits worker adapter for Antigravity CLI (`agy`).
 //!
-//! Implements the Rust `agy-chan` Antigravity CLI worker.
+//! Implements the Rust `agy-chan` Antigravity CLI worker using the Agent Client Protocol (`agy acp`),
+//! with explicit PTY support and one-shot `--input-format text --output-format stream-json` pipe mode.
+
+mod acp;
+pub use acp::{
+    acp_mode_for_permission, choose_acp_permission_option, is_acp_quota_banner,
+    remove_stale_agy_bridge_plugin,
+};
+
+/// Prompt-independent runtime options forwarded to `agy acp` / pipe mode.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct AgyHarnessOptions {
+    pub(crate) require_approval: bool,
+    pub(crate) acp_args: Vec<String>,
+}
 
 use chobits_core::checkpoint::AbortCallback;
 use chobits_core::sandbox::{
@@ -15,9 +29,8 @@ use chobits_core::{
     WarmChild, WarmSessionPool, WorkerConfig, WorkerError, WorkerRunUsage, WorkerStatusEvent,
     build_auth_expired_balance_report, build_exhausted_balance_report,
     build_logged_out_balance_report, build_unavailable_balance_report, ensure_slot_home_dir,
-    hash_slot_home_contents, is_auth_expired_error, is_rate_limit_error,
-    is_timeout_or_unavailable_error, make_status_event, mask_email_or_label,
-    parse_agy_usage_json, read_json_stream_lines, realpath_best_effort,
+    is_auth_expired_error, is_rate_limit_error, is_timeout_or_unavailable_error, make_status_event,
+    mask_email_or_label, parse_agy_usage_json, read_json_stream_lines, realpath_best_effort,
     resolve_hook_relay_command, resolve_slot_home, sanitize_pty_prompt, sha256_hex,
     slot_home_has_credentials, truncate_valid_utf8, validate_slot_id, which,
     wipe_dir_contents_safe,
@@ -33,14 +46,14 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Valid reasoning effort hints accepted by `agy --effort`.
-pub const VALID_AGY_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+/// Canonical ordering for effort suffixes parsed from `agy models` IDs.
+/// Not a runtime whitelist — arbitrary effort hints are validated only for CLI flag safety.
+const AGY_EFFORT_SUFFIX_ORDER: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AgyModelFamily {
     canonical_base: String,
     efforts: Vec<String>,
-    default_effort: String,
 }
 
 fn split_agy_model_effort_suffix(model_id: &str) -> Option<(String, String)> {
@@ -72,15 +85,6 @@ fn strip_agy_label_effort_suffix(label: &str, suffix: &str) -> String {
     trimmed.to_owned()
 }
 
-fn choose_agy_default_effort(efforts: &[String], first_seen: &str) -> String {
-    for preferred in ["high", "medium"] {
-        if let Some(found) = efforts.iter().find(|e| e.as_str() == preferred) {
-            return found.clone();
-        }
-    }
-    first_seen.to_owned()
-}
-
 fn choose_agy_minimized_effort(efforts: &[String]) -> Option<String> {
     for preferred in ["low", "none", "medium", "high", "xhigh", "max"] {
         if let Some(found) = efforts.iter().find(|e| e.eq_ignore_ascii_case(preferred)) {
@@ -88,18 +92,6 @@ fn choose_agy_minimized_effort(efforts: &[String]) -> Option<String> {
         }
     }
     efforts.first().cloned()
-}
-
-fn known_agy_suffixed_family_default(base_lower: &str) -> Option<&'static str> {
-    match base_lower {
-        "gemini-4-neon"
-        | "gemini-4-carbon"
-        | "gemini-helium"
-        | "gemini-4-hydrogen"
-        | "claude-opus-5-5"
-        | "claude-sonnet-5-5" => Some("high"),
-        _ => None,
-    }
 }
 
 fn resolve_agy_cli_model_and_effort(
@@ -117,17 +109,13 @@ fn resolve_agy_cli_model_and_effort(
             if req_eff.eq_ignore_ascii_case(&existing_suffix) {
                 raw_model.to_owned()
             } else if let Some(fam) = discovered.get(&base_lower) {
-                if fam
-                    .efforts
-                    .iter()
-                    .any(|e| e.eq_ignore_ascii_case(req_eff))
-                {
+                if fam.efforts.iter().any(|e| e.eq_ignore_ascii_case(req_eff)) {
                     format!("{base_orig}-{}", req_eff.to_ascii_lowercase())
                 } else {
                     raw_model.to_owned()
                 }
             } else {
-                format!("{base_orig}-{}", req_eff.to_ascii_lowercase())
+                raw_model.to_owned()
             }
         } else {
             raw_model.to_owned()
@@ -139,61 +127,39 @@ fn resolve_agy_cli_model_and_effort(
     if let Some(fam) = discovered.get(&model_lower)
         && !fam.efforts.is_empty()
     {
-        let eff = effort_hint
-            .and_then(|req| {
-                fam.efforts
-                    .iter()
-                    .find(|e| e.eq_ignore_ascii_case(req))
-                    .cloned()
-            })
-            .unwrap_or_else(|| fam.default_effort.clone());
+        let Some(eff) = effort_hint.and_then(|req| {
+            fam.efforts
+                .iter()
+                .find(|e| e.eq_ignore_ascii_case(req))
+                .cloned()
+        }) else {
+            return (Some(raw_model.to_owned()), None);
+        };
         return (Some(format!("{}-{eff}", fam.canonical_base)), None);
     }
 
-    if let Some(default_eff) = known_agy_suffixed_family_default(&model_lower) {
-        let eff = effort_hint
-            .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_else(|| default_eff.to_owned());
-        return (Some(format!("{raw_model}-{eff}")), None);
-    }
-
-    (Some(raw_model.to_owned()), effort_hint.map(ToOwned::to_owned))
+    (
+        Some(raw_model.to_owned()),
+        effort_hint.map(ToOwned::to_owned),
+    )
 }
 
 fn resolve_agy_cli_model_and_effort_minimized(
     model_hint: Option<&str>,
     discovered: &HashMap<String, AgyModelFamily>,
 ) -> (Option<String>, Option<String>) {
-    let Some(raw_model) = model_hint.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (None, Some("low".to_owned()));
+    let Some(raw) = model_hint else {
+        return (None, None);
     };
-
-    if let Some((base_lower, existing_suffix)) = split_agy_model_effort_suffix(raw_model) {
-        let base_orig = &raw_model[..raw_model.len() - existing_suffix.len() - 1];
-        let eff = discovered
-            .get(&base_lower)
-            .and_then(|fam| choose_agy_minimized_effort(&fam.efforts))
-            .unwrap_or_else(|| "low".to_owned());
-        return (
-            Some(format!("{base_orig}-{}", eff.to_ascii_lowercase())),
-            None,
-        );
-    }
-
-    let model_lower = raw_model.to_ascii_lowercase();
-    if let Some(fam) = discovered.get(&model_lower)
-        && !fam.efforts.is_empty()
+    let key = split_agy_model_effort_suffix(raw)
+        .map(|v| v.0)
+        .unwrap_or_else(|| raw.to_ascii_lowercase());
+    if let Some(fam) = discovered.get(&key)
+        && let Some(eff) = choose_agy_minimized_effort(&fam.efforts)
     {
-        let eff = choose_agy_minimized_effort(&fam.efforts)
-            .unwrap_or_else(|| fam.default_effort.clone());
         return (Some(format!("{}-{eff}", fam.canonical_base)), None);
     }
-
-    if known_agy_suffixed_family_default(&model_lower).is_some() {
-        return (Some(format!("{raw_model}-low")), None);
-    }
-
-    (Some(raw_model.to_owned()), Some("low".to_owned()))
+    (Some(raw.to_owned()), None)
 }
 
 fn parse_agy_models_with_families(
@@ -263,7 +229,6 @@ fn parse_agy_models_with_families(
         canonical_base: String,
         display_name: Option<String>,
         seen_suffixes: HashSet<String>,
-        first_suffix: Option<String>,
     }
 
     let mut order: Vec<String> = Vec::new();
@@ -282,14 +247,10 @@ fn parse_agy_models_with_families(
                     canonical_base: base_orig,
                     display_name: None,
                     seen_suffixes: HashSet::new(),
-                    first_suffix: None,
                 }
             });
             if entry.display_name.is_none() {
                 entry.display_name = clean_label;
-            }
-            if entry.first_suffix.is_none() {
-                entry.first_suffix = Some(suffix.clone());
             }
             entry.seen_suffixes.insert(suffix);
         } else {
@@ -300,7 +261,6 @@ fn parse_agy_models_with_families(
                     canonical_base: id.clone(),
                     display_name: None,
                     seen_suffixes: HashSet::new(),
-                    first_suffix: None,
                 }
             });
             entry.canonical_base = id;
@@ -326,22 +286,16 @@ fn parse_agy_models_with_families(
                 default_reasoning_effort: None,
             });
         } else {
-            let efforts: Vec<String> = VALID_AGY_EFFORTS
+            let efforts: Vec<String> = AGY_EFFORT_SUFFIX_ORDER
                 .iter()
                 .filter(|e| entry.seen_suffixes.contains(**e))
                 .map(|e| (*e).to_owned())
                 .collect();
-            let first_seen = entry
-                .first_suffix
-                .as_deref()
-                .unwrap_or_else(|| efforts[0].as_str());
-            let default_effort = choose_agy_default_effort(&efforts, first_seen);
             families.insert(
                 key,
                 AgyModelFamily {
                     canonical_base: entry.canonical_base.clone(),
                     efforts: efforts.clone(),
-                    default_effort: default_effort.clone(),
                 },
             );
             out.push(HarnessModelSpec {
@@ -349,26 +303,11 @@ fn parse_agy_models_with_families(
                 display_name: entry.display_name,
                 is_default: false,
                 reasoning_efforts: efforts,
-                default_reasoning_effort: Some(default_effort),
+                default_reasoning_effort: None,
             });
         }
     }
 
-    if !out.is_empty() && !out.iter().any(|m| m.is_default) {
-        if let Some(preferred) = out
-            .iter_mut()
-            .find(|m| m.id.eq_ignore_ascii_case("gemini-4-carbon"))
-        {
-            preferred.is_default = true;
-        } else if let Some(preferred) = out
-            .iter_mut()
-            .find(|m| m.id.eq_ignore_ascii_case("gemini-4-carbon-high"))
-        {
-            preferred.is_default = true;
-        } else {
-            out[0].is_default = true;
-        }
-    }
     (out, families)
 }
 
@@ -448,7 +387,10 @@ fn pty_flags() -> Vec<String> {
 
 fn pipe_flags() -> Vec<String> {
     [
-        "--input-format", "text", "--output-format", "stream-json",
+        "--input-format",
+        "text",
+        "--output-format",
+        "stream-json",
         "--disable-slash-commands",
     ]
     .into_iter()
@@ -537,10 +479,7 @@ pub fn extract_session_id(obj: &Map<String, Value>) -> String {
 
 /// Extract assistant response text from an `assistant`/`message`/`text`/`text_delta` object.
 pub fn extract_assistant_text_from_message(obj: &Map<String, Value>) -> String {
-    let msg = obj
-        .get("message")
-        .and_then(Value::as_object)
-        .unwrap_or(obj);
+    let msg = obj.get("message").and_then(Value::as_object).unwrap_or(obj);
     if let Some(content) = msg.get("content") {
         if let Some(s) = content.as_str() {
             return s.to_owned();
@@ -606,15 +545,18 @@ pub fn summarize_agy_tool_params(tool_name: &str, params: Option<&Value>) -> Str
     if ["command", "shell", "exec", "bash"]
         .iter()
         .any(|k| lower_tool.contains(k))
-        && let Some(val) = first_trimmed_str_in(map, &["toolSummary", "CommandLine", "command", "cmd"])
+        && let Some(val) =
+            first_trimmed_str_in(map, &["toolSummary", "CommandLine", "command", "cmd"])
     {
         return val;
     }
     if ["file", "read", "write", "edit", "replace", "view", "sed"]
         .iter()
         .any(|k| lower_tool.contains(k))
-        && let Some(val) =
-            first_trimmed_str_in(map, &["Path", "TargetFile", "AbsolutePath", "path", "file_path"])
+        && let Some(val) = first_trimmed_str_in(
+            map,
+            &["Path", "TargetFile", "AbsolutePath", "path", "file_path"],
+        )
     {
         let p = val.trim_end_matches('/');
         let parts: Vec<&str> = p.split('/').filter(|seg| !seg.is_empty()).collect();
@@ -629,8 +571,10 @@ pub fn summarize_agy_tool_params(tool_name: &str, params: Option<&Value>) -> Str
     if ["search", "grep", "find", "web"]
         .iter()
         .any(|k| lower_tool.contains(k))
-        && let Some(val) =
-            first_trimmed_str_in(map, &["Query", "query", "Pattern", "pattern", "SearchPath", "url"])
+        && let Some(val) = first_trimmed_str_in(
+            map,
+            &["Query", "query", "Pattern", "pattern", "SearchPath", "url"],
+        )
     {
         return val;
     }
@@ -644,7 +588,14 @@ pub fn summarize_agy_tool_params(tool_name: &str, params: Option<&Value>) -> Str
     }
     if let Some(val) = first_trimmed_str_in(
         map,
-        &["toolSummary", "Description", "Path", "Query", "CommandLine", "url"],
+        &[
+            "toolSummary",
+            "Description",
+            "Path",
+            "Query",
+            "CommandLine",
+            "url",
+        ],
     ) {
         return val;
     }
@@ -682,7 +633,11 @@ fn first_truthy_str(map: &Map<String, Value>, keys: &[&str]) -> String {
     String::new()
 }
 
-fn first_truthy_str_pair(primary: &Map<String, Value>, fallback: &Map<String, Value>, key: &str) -> String {
+fn first_truthy_str_pair(
+    primary: &Map<String, Value>,
+    fallback: &Map<String, Value>,
+    key: &str,
+) -> String {
     let a = python_str_or_empty(primary.get(key));
     if !a.is_empty() {
         return a;
@@ -704,9 +659,7 @@ pub fn translate_agy_step_update(su: &Map<String, Value>) -> Option<WorkerStatus
         .and_then(Value::as_i64)
         .map(|idx| format!("agy-step-{idx}"));
 
-    let state_raw = python_str_or_empty(su.get("state"))
-        .trim()
-        .to_uppercase();
+    let state_raw = python_str_or_empty(su.get("state")).trim().to_uppercase();
     let status = match state_raw.as_str() {
         "DONE" | "COMPLETED" | "SUCCEEDED" => "done",
         "ERROR" | "FAILED" | "CANCELED" | "CANCELLED" => "error",
@@ -740,7 +693,8 @@ pub fn translate_agy_step_update(su: &Map<String, Value>) -> Option<WorkerStatus
             })
             .unwrap_or("tool");
         let tool_name = raw_name.trim();
-        let detail = summarize_agy_tool_params(tool_name, tool_info.and_then(|ti| ti.get("parameters")));
+        let detail =
+            summarize_agy_tool_params(tool_name, tool_info.and_then(|ti| ti.get("parameters")));
         return Some(make_status_event(
             ev_id.as_deref(),
             "tool",
@@ -753,8 +707,9 @@ pub fn translate_agy_step_update(su: &Map<String, Value>) -> Option<WorkerStatus
     }
 
     if matches!(step_type.as_str(), "thought" | "thinking" | "reasoning") {
-        let text = first_trimmed_str_in(su, &["thought", "response", "text", "text_delta", "delta"])
-            .unwrap_or_default();
+        let text =
+            first_trimmed_str_in(su, &["thought", "response", "text", "text_delta", "delta"])
+                .unwrap_or_default();
         return Some(make_status_event(
             ev_id.as_deref(),
             "thought",
@@ -863,7 +818,11 @@ where
     (handle, done_rx)
 }
 
-fn join_reader_timeout(handle: Option<JoinHandle<()>>, done_rx: Option<mpsc::Receiver<()>>, timeout: Duration) {
+fn join_reader_timeout(
+    handle: Option<JoinHandle<()>>,
+    done_rx: Option<mpsc::Receiver<()>>,
+    timeout: Duration,
+) {
     if let Some(rx) = done_rx {
         if rx.recv_timeout(timeout).is_ok()
             && let Some(h) = handle
@@ -888,7 +847,10 @@ fn try_wait_proc_slot(proc_slot: &Mutex<Option<Child>>) -> Option<ExitStatus> {
     child.try_wait().ok().flatten()
 }
 
-fn wait_proc_slot_timeout(proc_slot: &Mutex<Option<Child>>, timeout: Duration) -> Option<ExitStatus> {
+fn wait_proc_slot_timeout(
+    proc_slot: &Mutex<Option<Child>>,
+    timeout: Duration,
+) -> Option<ExitStatus> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = try_wait_proc_slot(proc_slot) {
@@ -992,20 +954,17 @@ fn parse_json_object_line(line: &str) -> Option<Map<String, Value>> {
 }
 
 fn validate_effort_hint(ctx: &TurnContext) -> Result<Option<String>, String> {
-    let Some(raw) = ctx.reasoning_effort_hint() else {
-        return Ok(None);
-    };
-    let norm = raw.trim().to_lowercase();
-    if VALID_AGY_EFFORTS.contains(&norm.as_str()) {
-        Ok(Some(norm))
-    } else {
-        Err(format!("Unsupported agy reasoning effort hint: {raw:?}"))
-    }
+    ctx.effort_flag_value()
 }
 
 fn format_auth_failure_summary(auth_detail: &str, env: &HashMap<String, String>) -> String {
-    let mut msg = "agy authentication required (interactive OAuth cannot run in background worker)".to_owned();
-    if !auth_detail.is_empty() && !auth_detail.to_lowercase().contains("authentication required") {
+    let mut msg = "agy authentication required (interactive OAuth cannot run in background worker)"
+        .to_owned();
+    if !auth_detail.is_empty()
+        && !auth_detail
+            .to_lowercase()
+            .contains("authentication required")
+    {
         msg = format!("{msg}: {auth_detail}");
     }
     format_agy_auth_error(&msg, env)
@@ -1069,7 +1028,11 @@ impl TurnParseState {
         }
     }
 
-    fn emit_status_or_hold(&mut self, ev: Option<WorkerStatusEvent>, out: &mut Vec<WorkerStatusEvent>) {
+    fn emit_status_or_hold(
+        &mut self,
+        ev: Option<WorkerStatusEvent>,
+        out: &mut Vec<WorkerStatusEvent>,
+    ) {
         let Some(event) = ev else {
             return;
         };
@@ -1137,7 +1100,10 @@ impl Drop for TurnCleanup<'_> {
                     ephem_sid,
                 ];
                 if let Ok(slot) = self.adapter.resolve_active_slot_home(self.ctx)
-                    && let Ok(cmd) = self.adapter.cfg.harness_utility_command(&clean_cmd, slot.as_deref())
+                    && let Ok(cmd) = self
+                        .adapter
+                        .cfg
+                        .harness_utility_command(&clean_cmd, slot.as_deref())
                 {
                     let _ = run_with_timeout(&cmd, &env, BTW_CLEAN_TIMEOUT, false);
                 }
@@ -1146,9 +1112,9 @@ impl Drop for TurnCleanup<'_> {
     }
 }
 
-/// Resolve the `agy` execution transport: `CHOBITS_AGY_TRANSPORT` -> `worker.agy.transport` -> `"pty"`.
+/// Resolve the `agy` execution transport: `CHOBITS_AGY_TRANSPORT` -> `worker.agy.transport` -> `"acp"`.
 ///
-/// Defaults to `"pty"`; supports `"pipe"` fallback.
+/// Defaults to `"acp"`; supports explicit PTY and pipe modes.
 pub fn resolve_agy_transport(cfg: &WorkerConfig) -> String {
     if let Ok(raw) = std::env::var("CHOBITS_AGY_TRANSPORT") {
         let norm = raw.trim().to_ascii_lowercase();
@@ -1165,7 +1131,7 @@ pub fn resolve_agy_transport(cfg: &WorkerConfig) -> String {
             return norm;
         }
     }
-    "pty".to_owned()
+    "acp".to_owned()
 }
 
 fn write_file_if_changed_atomic(path: &Path, content: &str) -> Result<(), WorkerError> {
@@ -1182,10 +1148,7 @@ fn write_file_if_changed_atomic(path: &Path, content: &str) -> Result<(), Worker
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let tmp_path = parent.join(format!(
         ".{file_name}.tmp.{}.{nanos}.{seq}",
         std::process::id()
@@ -1476,11 +1439,14 @@ fn handle_agy_startup_modals(
             let mut yes_idx: Option<usize> = None;
             for (idx, line) in visible_text.lines().enumerate() {
                 let trimmed = line.trim().to_lowercase();
-                if trimmed.contains("yes, i trust") || (trimmed.contains("yes") && trimmed.contains("trust")) {
+                if trimmed.contains("yes, i trust")
+                    || (trimmed.contains("yes") && trimmed.contains("trust"))
+                {
                     yes_idx = Some(idx);
                 }
                 if trimmed.starts_with('>')
-                    && (trimmed.contains("no, exit") || (trimmed.contains("no,") && !trimmed.contains("yes")))
+                    && (trimmed.contains("no, exit")
+                        || (trimmed.contains("no,") && !trimmed.contains("yes")))
                 {
                     no_selected_idx = Some(idx);
                 }
@@ -1522,7 +1488,12 @@ fn is_agy_prompt_ready(visible_text: &str, trust_handled: bool) -> bool {
 }
 
 fn extract_hook_session_id(payload: &Value) -> String {
-    for key in ["conversationId", "conversation_id", "sessionId", "session_id"] {
+    for key in [
+        "conversationId",
+        "conversation_id",
+        "sessionId",
+        "session_id",
+    ] {
         if let Some(s) = payload.get(key).and_then(Value::as_str) {
             let trimmed = s.trim();
             if !trimmed.is_empty() {
@@ -1602,8 +1573,10 @@ impl PendingTools {
         if !self.by_id.contains_key(&id) {
             self.order.push(id.clone());
         }
-        self.by_id
-            .insert(id.clone(), (name.to_owned(), detail.to_owned(), Instant::now()));
+        self.by_id.insert(
+            id.clone(),
+            (name.to_owned(), detail.to_owned(), Instant::now()),
+        );
         id
     }
 
@@ -1710,9 +1683,17 @@ fn step_indices_compatible(compact: &Value, full: &Value) -> bool {
 
 fn compact_large_tool_call_args(frame_val: &mut Value) -> bool {
     let mut changed = false;
-    let key = if frame_val.get("tool_calls").and_then(Value::as_array).is_some() {
+    let key = if frame_val
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .is_some()
+    {
         "tool_calls"
-    } else if frame_val.get("toolCalls").and_then(Value::as_array).is_some() {
+    } else if frame_val
+        .get("toolCalls")
+        .and_then(Value::as_array)
+        .is_some()
+    {
         "toolCalls"
     } else {
         return false;
@@ -1896,7 +1877,12 @@ struct PtyTurnCleanup<'a> {
 }
 
 impl PtyTurnCleanup<'_> {
-    fn finish(mut self, key: chobits_core::WarmPoolKey, outcome: TurnState, cancelled_or_aborted: bool) {
+    fn finish(
+        mut self,
+        key: chobits_core::WarmPoolKey,
+        outcome: TurnState,
+        cancelled_or_aborted: bool,
+    ) {
         if let Some(w) = self.warm.take() {
             w.hook_session.set_responder(None);
             lock_unpoisoned(&w.transcript).close_files();
@@ -1917,8 +1903,7 @@ impl Drop for PtyTurnCleanup<'_> {
     }
 }
 
-/// Interactive PTY (+ plugin hooks + transcript tailer) Chobits adapter for Antigravity CLI (`agy`),
-/// with optional fallback to one-shot `--input-format text --output-format stream-json` pipe mode.
+/// Antigravity CLI adapter with pooled ACP sessions and explicit PTY and pipe transports.
 pub struct AgyWorkerAdapter {
     pub cfg: WorkerConfig,
     pub harness_name: String,
@@ -1926,6 +1911,11 @@ pub struct AgyWorkerAdapter {
     hook_bridge: Arc<HookBridgeServer>,
     agent_bridge: Arc<AgentBridgeServer>,
     warm_pool: WarmSessionPool<WarmAgyPtyHandle>,
+    acp_pool: WarmSessionPool<acp::AgyAcpProcess>,
+    #[cfg(test)]
+    acp_handshake_timeout_override: Mutex<Option<Duration>>,
+    #[cfg(test)]
+    acp_cancel_grace_override: Mutex<Option<Duration>>,
     active_aborts: Mutex<(u64, HashMap<u64, (Option<String>, AbortCallback)>)>,
     staged_host_plugin_dirs: Mutex<HashSet<PathBuf>>,
     discovered_model_families: Mutex<HashMap<String, AgyModelFamily>>,
@@ -1947,7 +1937,15 @@ impl AgyWorkerAdapter {
             Duration::from_secs(cfg.session_idle_ttl_secs),
         );
         Self {
+            acp_pool: WarmSessionPool::new(
+                cfg.max_warm_sessions,
+                Duration::from_secs(cfg.session_idle_ttl_secs),
+            ),
             cfg,
+            #[cfg(test)]
+            acp_handshake_timeout_override: Mutex::new(None),
+            #[cfg(test)]
+            acp_cancel_grace_override: Mutex::new(None),
             harness_name,
             agy_bin: agy_bin.into(),
             hook_bridge,
@@ -1961,6 +1959,32 @@ impl AgyWorkerAdapter {
             #[cfg(test)]
             prompt_start_timeout_override: Mutex::new(None),
         }
+    }
+    #[cfg(test)]
+    #[allow(dead_code)]
+    fn set_acp_handshake_timeout_for_test(&self, timeout: Option<Duration>) {
+        *lock_unpoisoned(&self.acp_handshake_timeout_override) = timeout;
+    }
+
+    #[cfg(test)]
+    fn set_acp_cancel_grace_for_test(&self, grace: Option<Duration>) {
+        *lock_unpoisoned(&self.acp_cancel_grace_override) = grace;
+    }
+
+    pub(crate) fn effective_acp_handshake_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(ov) = *lock_unpoisoned(&self.acp_handshake_timeout_override) {
+            return ov;
+        }
+        acp::ACP_HANDSHAKE_TIMEOUT
+    }
+
+    pub(crate) fn effective_acp_cancel_grace(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(ov) = *lock_unpoisoned(&self.acp_cancel_grace_override) {
+            return ov;
+        }
+        acp::ACP_CANCEL_GRACE
     }
 
     fn resolve_cli_model_and_effort(
@@ -2004,7 +2028,79 @@ impl AgyWorkerAdapter {
         st.1.remove(&tok);
     }
 
-    fn resolve_active_slot_home(&self, ctx: &TurnContext) -> Result<Option<PathBuf>, String> {
+    fn check_slot_identity(
+        &self,
+        slot_home: &Path,
+        expected_slot: Option<&str>,
+    ) -> Result<(String, String), WorkerError> {
+        let resolved_bin = which(&self.agy_bin).ok_or_else(|| {
+            WorkerError::Preflight(format!("agy binary not found: {}", self.agy_bin))
+        })?;
+        let mut env = self.scrubbed_env_for_child(None);
+        chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "agy");
+        let cmd = vec![
+            resolved_bin.to_string_lossy().into_owned(),
+            "login".to_owned(),
+            "--status".to_owned(),
+        ];
+        let cmd = self.cfg.harness_utility_command(&cmd, Some(slot_home))?;
+        let outcome = run_with_timeout(&cmd, &env, PREFLIGHT_TIMEOUT, true).map_err(|err| {
+            WorkerError::Preflight(format!("failed to invoke agy login --status: {err}"))
+        })?;
+        let Some((status, stdout, stderr)) = outcome else {
+            return Err(WorkerError::Preflight(
+                "agy login --status timed out after 15s".to_owned(),
+            ));
+        };
+        if !status.success()
+            && (String::from_utf8_lossy(&stderr).contains("not signed in")
+                || String::from_utf8_lossy(&stdout).contains("not signed in"))
+        {
+            return Err(WorkerError::Preflight(
+                "AGY login required: sign in again for this isolated account slot".into(),
+            ));
+        }
+        if !status.success() {
+            let err_txt = String::from_utf8_lossy(&stderr).trim().to_owned();
+            let out_txt = String::from_utf8_lossy(&stdout).trim().to_owned();
+            let detail = if !err_txt.is_empty() {
+                err_txt
+            } else {
+                out_txt
+            };
+            return Err(WorkerError::Preflight(format_agy_auth_error(&detail, &env)));
+        }
+
+        let out = String::from_utf8_lossy(&stdout);
+        let mut emails = out
+            .split_whitespace()
+            .map(|s| s.trim_matches(|c: char| !c.is_alphanumeric() && !"_+-".contains(c)))
+            .filter(|s| {
+                s.split_once('@').is_some_and(|(user, host)| {
+                    !user.is_empty() && host.contains('.') && !host.contains('@')
+                })
+            });
+        let Some(email) = emails.next().filter(|_| emails.next().is_none()) else {
+            return Err(WorkerError::Preflight(
+                "AGY authentication required: cannot confirm a unique signed-in account".into(),
+            ));
+        };
+        let fp = sha256_hex(&format!("agy:{}", email.to_ascii_lowercase()));
+        if let Some(slot_id) = expected_slot
+            && !chobits_core::account_pool::slot_identity_matches(slot_home, slot_id, &fp)
+        {
+            return Err(WorkerError::Preflight(
+                "AGY account identity mismatch or unverified legacy slot: please sign in again"
+                    .into(),
+            ));
+        }
+        Ok((fp, mask_email_or_label(email)))
+    }
+
+    pub(crate) fn resolve_active_slot_home(
+        &self,
+        ctx: &TurnContext,
+    ) -> Result<Option<PathBuf>, String> {
         let Some(raw_slot) = ctx.account_slot_id.as_deref() else {
             return Ok(None);
         };
@@ -2018,7 +2114,12 @@ impl AgyWorkerAdapter {
             ));
             return Err(format!("Account slot '{slot_id}' is not logged in"));
         }
-        let _ = ensure_slot_home_dir(&home);
+        ensure_slot_home_dir(&home).map_err(|e| e.to_string())?;
+        if let Err(err) = self.check_slot_identity(&home, Some(slot_id)) {
+            let msg = err.to_string();
+            Self::report_slot_error_if_needed(ctx, &msg);
+            return Err(msg);
+        }
         Ok(Some(home))
     }
 
@@ -2075,7 +2176,10 @@ impl AgyWorkerAdapter {
         agy_prompt_start_timeout()
     }
 
-    fn check_launch_preflight_with_env(&self, env: &HashMap<String, String>) -> Result<(), WorkerError> {
+    fn check_launch_preflight_with_env(
+        &self,
+        env: &HashMap<String, String>,
+    ) -> Result<(), WorkerError> {
         let Some(resolved_bin) = which(&self.agy_bin) else {
             return Err(WorkerError::Preflight(format!(
                 "agy binary not found: {}",
@@ -2150,6 +2254,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
 
     fn shutdown(&self) {
         self.warm_pool.close();
+        self.acp_pool.close();
         self.abort_execution();
         self.cleanup_staged_host_plugins();
     }
@@ -2171,10 +2276,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
             cmd.push("--no-browser".to_owned());
         }
         let mut env = HashMap::new();
-        env.insert(
-            "HOME".to_owned(),
-            slot_home.to_string_lossy().into_owned(),
-        );
+        chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "agy");
         Ok((cmd, env))
     }
 
@@ -2183,64 +2285,25 @@ impl HarnessAdapter for AgyWorkerAdapter {
         slot_home: &Path,
         slot_id: &str,
     ) -> Result<InspectedSlotAuth, WorkerError> {
+        let staged = slot_home
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.starts_with(".staging-"));
+        let (fp, label) = self.check_slot_identity(slot_home, (!staged).then_some(slot_id))?;
         let resolved_bin = which(&self.agy_bin).ok_or_else(|| {
             WorkerError::Preflight(format!("agy binary not found: {}", self.agy_bin))
         })?;
         let mut env = self.scrubbed_env_for_child(None);
-        env.insert(
-            "HOME".to_owned(),
-            slot_home.to_string_lossy().into_owned(),
-        );
-        let cmd = vec![
-            resolved_bin.to_string_lossy().into_owned(),
-            "login".to_owned(),
-            "--status".to_owned(),
-        ];
-        let cmd = self.cfg.harness_utility_command(&cmd, Some(slot_home))?;
-        let outcome = run_with_timeout(&cmd, &env, PREFLIGHT_TIMEOUT, true).map_err(|err| {
-            WorkerError::Preflight(format!("failed to invoke agy login --status: {err}"))
-        })?;
-        let Some((status, stdout, stderr)) = outcome else {
-            return Err(WorkerError::Preflight(
-                "agy login --status timed out after 15s".to_owned(),
-            ));
-        };
-        if !status.success() {
-            let err_txt = String::from_utf8_lossy(&stderr).trim().to_owned();
-            let out_txt = String::from_utf8_lossy(&stdout).trim().to_owned();
-            let detail = if !err_txt.is_empty() {
-                err_txt
-            } else {
-                out_txt
-            };
-            return Err(WorkerError::Preflight(format_agy_auth_error(&detail, &env)));
-        }
-
-        let out_txt = String::from_utf8_lossy(&stdout);
-        let email = out_txt
-            .split_whitespace()
-            .find(|tok| tok.contains('@') && tok.contains('.'))
-            .map(|tok| tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '@' && c != '.' && c != '_' && c != '-' && c != '+'));
-
-        let (fp, suggested_label) = if let Some(em) = email.filter(|s| !s.is_empty()) {
-            (
-                sha256_hex(&format!("agy:{}", em.to_ascii_lowercase())),
-                Some(mask_email_or_label(em)),
-            )
-        } else {
-            (
-                hash_slot_home_contents(slot_home, "agy")
-                    .unwrap_or_else(|| sha256_hex(&format!("agy:slot:{slot_id}"))),
-                None,
-            )
-        };
-
+        chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "agy");
         let usage_cmd = vec![
             resolved_bin.to_string_lossy().into_owned(),
             "usage".to_owned(),
             "--json".to_owned(),
         ];
-        let usage_cmd = self.cfg.harness_utility_command(&usage_cmd, Some(slot_home))?;
+        let usage_cmd = self
+            .cfg
+            .harness_utility_command(&usage_cmd, Some(slot_home))?;
         let balance = run_with_timeout(&usage_cmd, &env, AGY_USAGE_PROBE_TIMEOUT, true)
             .ok()
             .flatten()
@@ -2268,7 +2331,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
 
         Ok(InspectedSlotAuth {
             account_fingerprint: fp,
-            suggested_label,
+            suggested_label: Some(label),
             balance,
         })
     }
@@ -2279,7 +2342,17 @@ impl HarnessAdapter for AgyWorkerAdapter {
         };
         let mut env = self.scrubbed_env_for_child(None);
         if let Some(home) = slot_home {
-            env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+            let Some(slot_id) = home
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+            else {
+                return Vec::new();
+            };
+            if self.check_slot_identity(home, Some(slot_id)).is_err() {
+                return Vec::new();
+            }
+            chobits_core::sandbox::apply_slot_environment(&mut env, home, "agy");
         }
         let cmd = vec![
             resolved_bin.to_string_lossy().into_owned(),
@@ -2311,6 +2384,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
 
     fn on_slot_logged_out(&self, slot_id: &str) {
         self.warm_pool.evict_slot(slot_id);
+        self.acp_pool.evict_slot(slot_id);
         let callbacks: Vec<AbortCallback> = {
             let st = lock_unpoisoned(&self.active_aborts);
             st.1.values()
@@ -2324,10 +2398,10 @@ impl HarnessAdapter for AgyWorkerAdapter {
     }
 
     fn execute_turn(&self, ctx: &TurnContext) -> TurnResult {
-        if resolve_agy_transport(&self.cfg) == "pipe" {
-            self.execute_turn_pipe(ctx)
-        } else {
-            self.execute_turn_pty(ctx)
+        match resolve_agy_transport(&self.cfg).as_str() {
+            "pipe" => self.execute_turn_pipe(ctx),
+            "pty" => self.execute_turn_pty(ctx),
+            _ => self.execute_turn_acp(ctx, &AgyHarnessOptions::default()),
         }
     }
 
@@ -2380,7 +2454,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
         let mut child_env = self.scrubbed_env_for_child(Some(ctx));
         agent_session.apply_env(&mut child_env);
         if let Some(ref home) = active_slot_home {
-            child_env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+            chobits_core::sandbox::apply_slot_environment(&mut child_env, home, "agy");
         }
         let prompt = ctx.build_btw_prompt();
 
@@ -2737,7 +2811,10 @@ impl HarnessAdapter for AgyWorkerAdapter {
         }
 
         if matches!(res_status.as_str(), "CANCELED" | "CANCELLED")
-            || matches!(fin_reason.as_str(), "cancelled" | "canceled" | "interrupted")
+            || matches!(
+                fin_reason.as_str(),
+                "cancelled" | "canceled" | "interrupted"
+            )
         {
             let summary = if res_err.is_empty() {
                 "Cancelled by agy".to_owned()
@@ -3045,16 +3122,17 @@ impl AgyWorkerAdapter {
             )
         };
 
-        let abort_cancelled = |cleanup: PtyTurnCleanup<'_>,
-                               sid: &str,
-                               abort_reason: &Mutex<Option<String>>,
-                               make_key: &dyn Fn(&str) -> chobits_core::WarmPoolKey| {
-            let reason = lock_unpoisoned(abort_reason)
-                .clone()
-                .unwrap_or_else(|| "Cancelled".to_owned());
-            cleanup.finish(make_key(sid), TurnState::Cancelled, true);
-            TurnResult::cancelled(reason, ctx.make_binding(sid))
-        };
+        let abort_cancelled =
+            |cleanup: PtyTurnCleanup<'_>,
+             sid: &str,
+             abort_reason: &Mutex<Option<String>>,
+             make_key: &dyn Fn(&str) -> chobits_core::WarmPoolKey| {
+                let reason = lock_unpoisoned(abort_reason)
+                    .clone()
+                    .unwrap_or_else(|| "Cancelled".to_owned());
+                cleanup.finish(make_key(sid), TurnState::Cancelled, true);
+                TurnResult::cancelled(reason, ctx.make_binding(sid))
+            };
 
         let mut feedback_dismiss_remaining = MAX_FEEDBACK_DISMISS_ATTEMPTS;
 
@@ -3073,7 +3151,11 @@ impl AgyWorkerAdapter {
                             } else {
                                 ev.instruction
                             };
-                            cleanup.finish(make_release_key(&bound_sid), TurnState::Cancelled, true);
+                            cleanup.finish(
+                                make_release_key(&bound_sid),
+                                TurnState::Cancelled,
+                                true,
+                            );
                             return TurnResult::cancelled(reason, ctx.make_binding(&bound_sid));
                         }
                         chobits_core::ControlKind::Steer => {
@@ -3315,64 +3397,65 @@ impl AgyWorkerAdapter {
         let mut last_planner_final_text: Option<String> = None;
         let mut thought_seq: u64 = 0;
 
-        let drain_transcript = |parse_state: &mut TurnParseState,
-                                last_final: &mut Option<String>,
-                                thought_seq: &mut u64,
-                                out_frames: &mut Vec<String>,
-                                out_statuses: &mut Vec<WorkerStatusEvent>,
-                                out_usage: &mut Option<WorkerRunUsage>| {
-            let records = lock_unpoisoned(&warm.transcript).read_enriched_records();
-            for (raw_line, val, full_rec, full_final_content) in records {
-                parse_state.emit_or_hold(raw_line, out_frames);
-                if let Some(obj) = val.as_object() {
-                    let u = parse_state
-                        .usage_acc
-                        .observe_agy_transcript_record_with_full(
-                            obj,
-                            full_rec.as_ref().and_then(Value::as_object),
-                        );
-                    parse_state.emit_usage_or_hold(u, out_usage);
-                }
-                if is_user_input_record(&val) {
-                    *last_final = None;
-                    continue;
-                }
-                if is_planner_response_record(&val) {
-                    if let Some(thinking) = val
-                        .get("thinking")
-                        .or_else(|| val.get("thought"))
-                        .and_then(Value::as_str)
-                    {
-                        let trimmed = thinking.trim();
-                        if !trimmed.is_empty() {
-                            *thought_seq += 1;
-                            let id = format!("agy-thought-{thought_seq}");
-                            parse_state.emit_status_or_hold(
-                                Some(make_status_event(
-                                    Some(&id),
-                                    "thought",
-                                    "done",
-                                    "thinking",
-                                    trimmed,
-                                    None,
-                                    None,
-                                )),
-                                out_statuses,
+        let drain_transcript =
+            |parse_state: &mut TurnParseState,
+             last_final: &mut Option<String>,
+             thought_seq: &mut u64,
+             out_frames: &mut Vec<String>,
+             out_statuses: &mut Vec<WorkerStatusEvent>,
+             out_usage: &mut Option<WorkerRunUsage>| {
+                let records = lock_unpoisoned(&warm.transcript).read_enriched_records();
+                for (raw_line, val, full_rec, full_final_content) in records {
+                    parse_state.emit_or_hold(raw_line, out_frames);
+                    if let Some(obj) = val.as_object() {
+                        let u = parse_state
+                            .usage_acc
+                            .observe_agy_transcript_record_with_full(
+                                obj,
+                                full_rec.as_ref().and_then(Value::as_object),
                             );
-                        }
+                        parse_state.emit_usage_or_hold(u, out_usage);
                     }
-                    if !record_has_tool_calls(&val) {
-                        if let Some(fc) = full_final_content {
-                            *last_final = Some(fc);
-                        } else if let Some(content) = val.get("content").and_then(Value::as_str)
-                            && !content.is_empty()
+                    if is_user_input_record(&val) {
+                        *last_final = None;
+                        continue;
+                    }
+                    if is_planner_response_record(&val) {
+                        if let Some(thinking) = val
+                            .get("thinking")
+                            .or_else(|| val.get("thought"))
+                            .and_then(Value::as_str)
                         {
-                            *last_final = Some(content.to_owned());
+                            let trimmed = thinking.trim();
+                            if !trimmed.is_empty() {
+                                *thought_seq += 1;
+                                let id = format!("agy-thought-{thought_seq}");
+                                parse_state.emit_status_or_hold(
+                                    Some(make_status_event(
+                                        Some(&id),
+                                        "thought",
+                                        "done",
+                                        "thinking",
+                                        trimmed,
+                                        None,
+                                        None,
+                                    )),
+                                    out_statuses,
+                                );
+                            }
+                        }
+                        if !record_has_tool_calls(&val) {
+                            if let Some(fc) = full_final_content {
+                                *last_final = Some(fc);
+                            } else if let Some(content) = val.get("content").and_then(Value::as_str)
+                                && !content.is_empty()
+                            {
+                                *last_final = Some(content.to_owned());
+                            }
                         }
                     }
                 }
-            }
-        };
+            };
 
         // 7. Main event loop (50ms poll)
         let mut poll_ticks: u32 = 0;
@@ -3551,24 +3634,26 @@ impl AgyWorkerAdapter {
                             let err = python_str_or_empty(ev.payload.get("error"))
                                 .trim()
                                 .to_owned();
-                            stop_outcome = Some(if matches!(
-                                reason.as_str(),
-                                "USER_CANCELED" | "USER_CANCELLED" | "CANCELED" | "CANCELLED"
-                            ) {
-                                StopOutcome::Cancelled(if err.is_empty() {
-                                    "Cancelled by agy".to_owned()
+                            stop_outcome = Some(
+                                if matches!(
+                                    reason.as_str(),
+                                    "USER_CANCELED" | "USER_CANCELLED" | "CANCELED" | "CANCELLED"
+                                ) {
+                                    StopOutcome::Cancelled(if err.is_empty() {
+                                        "Cancelled by agy".to_owned()
+                                    } else {
+                                        err
+                                    })
+                                } else if reason == "ERROR" || !err.is_empty() {
+                                    StopOutcome::Failed(if err.is_empty() {
+                                        "agy stopped with ERROR".to_owned()
+                                    } else {
+                                        err
+                                    })
                                 } else {
-                                    err
-                                })
-                            } else if reason == "ERROR" || !err.is_empty() {
-                                StopOutcome::Failed(if err.is_empty() {
-                                    "agy stopped with ERROR".to_owned()
-                                } else {
-                                    err
-                                })
-                            } else {
-                                StopOutcome::Completed
-                            });
+                                    StopOutcome::Completed
+                                },
+                            );
                         }
                     }
                     _ => {
@@ -3668,7 +3753,10 @@ impl AgyWorkerAdapter {
                         TurnState::Failed,
                         true,
                     );
-                    return TurnResult::failed(summary, ctx.make_binding(&parse_state.observed_sid));
+                    return TurnResult::failed(
+                        summary,
+                        ctx.make_binding(&parse_state.observed_sid),
+                    );
                 }
                 if !retried_enter
                     && !is_agy_blocking_modal(&vis_low)
@@ -3680,8 +3768,7 @@ impl AgyWorkerAdapter {
                 if prompt_sent_at.elapsed() >= prompt_start_timeout {
                     let tail = last_non_empty_screen_line(&vis);
                     let summary = if tail.is_empty() {
-                        "Timed out waiting for agy to start turn after submitting prompt"
-                            .to_owned()
+                        "Timed out waiting for agy to start turn after submitting prompt".to_owned()
                     } else {
                         format!(
                             "Timed out waiting for agy to start turn after submitting prompt (screen: {tail})"
@@ -3693,7 +3780,10 @@ impl AgyWorkerAdapter {
                         TurnState::Failed,
                         true,
                     );
-                    return TurnResult::failed(summary, ctx.make_binding(&parse_state.observed_sid));
+                    return TurnResult::failed(
+                        summary,
+                        ctx.make_binding(&parse_state.observed_sid),
+                    );
                 }
             }
 
@@ -3739,7 +3829,10 @@ impl AgyWorkerAdapter {
                         TurnState::Failed,
                         true,
                     );
-                    return TurnResult::failed(summary, ctx.make_binding(&parse_state.observed_sid));
+                    return TurnResult::failed(
+                        summary,
+                        ctx.make_binding(&parse_state.observed_sid),
+                    );
                 }
                 let tail = last_non_empty_screen_line(&screen);
                 let rc_opt = warm.pty.try_wait().ok().flatten();
@@ -3773,7 +3866,12 @@ impl AgyWorkerAdapter {
                             if saw_stop {
                                 break;
                             }
-                            if warm.pty.visible_text().to_lowercase().contains("interrupted") {
+                            if warm
+                                .pty
+                                .visible_text()
+                                .to_lowercase()
+                                .contains("interrupted")
+                            {
                                 break;
                             }
                             if !warm.pty.is_alive() {
@@ -3868,7 +3966,7 @@ impl AgyWorkerAdapter {
         let mut child_env = self.scrubbed_env_for_child(Some(ctx));
         agent_session.apply_env(&mut child_env);
         if let Some(ref home) = active_slot_home {
-            child_env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+            chobits_core::sandbox::apply_slot_environment(&mut child_env, home, "agy");
         }
         let prompt = ctx.build_prompt();
 
@@ -3924,9 +4022,7 @@ impl AgyWorkerAdapter {
                     .map(PathBuf::from)
             });
         let mut pipe_transcript = AgyTranscriptState::new();
-        if is_resume
-            && let Some(ref home) = effective_home
-        {
+        if is_resume && let Some(ref home) = effective_home {
             let candidate = agy_transcript_path(home, &bound_sid);
             if candidate.is_file() {
                 pipe_transcript.set_path(candidate);
@@ -4427,7 +4523,10 @@ impl AgyWorkerAdapter {
         }
 
         if matches!(res_status.as_str(), "CANCELED" | "CANCELLED")
-            || matches!(fin_reason.as_str(), "cancelled" | "canceled" | "interrupted")
+            || matches!(
+                fin_reason.as_str(),
+                "cancelled" | "canceled" | "interrupted"
+            )
         {
             let summary = if res_err.is_empty() {
                 "Cancelled by agy".to_owned()
@@ -4747,7 +4846,11 @@ mod tests {
     #[test]
     fn config_defaults_and_supports_steer_false() {
         let env = HashMap::new();
-        let expected_state = vec![expand_user("~/.gemini/antigravity-cli").to_string_lossy().into_owned()];
+        let expected_state = vec![
+            expand_user("~/.gemini/antigravity-cli")
+                .to_string_lossy()
+                .into_owned(),
+        ];
         let cfg = load_worker_config_from_env(
             "agy",
             Some(&expected_state),
@@ -4794,7 +4897,10 @@ mod tests {
         assert!(!is_auth_required_message("token expired"));
 
         let mut ssh_env = HashMap::new();
-        ssh_env.insert("SSH_CONNECTION".to_owned(), "127.0.0.1 1 127.0.0.1 22".to_owned());
+        ssh_env.insert(
+            "SSH_CONNECTION".to_owned(),
+            "127.0.0.1 1 127.0.0.1 22".to_owned(),
+        );
         assert!(format_agy_auth_error("", &ssh_env).contains("SSH_CONNECTION"));
         assert!(format_agy_auth_error("not signed in", &HashMap::new()).contains("keyring access"));
 
@@ -4818,14 +4924,26 @@ mod tests {
             }
         }))
         .unwrap();
-        assert_eq!(extract_assistant_text_from_message(&msg_blocks), "Hello world!");
+        assert_eq!(
+            extract_assistant_text_from_message(&msg_blocks),
+            "Hello world!"
+        );
 
         let search_params = json!({"Query": "foo bar"});
-        assert_eq!(summarize_agy_tool_params("search_web", Some(&search_params)), "foo bar");
+        assert_eq!(
+            summarize_agy_tool_params("search_web", Some(&search_params)),
+            "foo bar"
+        );
         let file_params = json!({"Path": "/a/b/c/lib.rs/"});
-        assert_eq!(summarize_agy_tool_params("edit_file", Some(&file_params)), "c/lib.rs");
+        assert_eq!(
+            summarize_agy_tool_params("edit_file", Some(&file_params)),
+            "c/lib.rs"
+        );
         let sub_params = json!({"Role": "reviewer"});
-        assert_eq!(summarize_agy_tool_params("subagent", Some(&sub_params)), "reviewer");
+        assert_eq!(
+            summarize_agy_tool_params("subagent", Some(&sub_params)),
+            "reviewer"
+        );
 
         let mut cfg = WorkerConfig::test_default("agy", "http://127.0.0.1:8787");
         cfg.file_cfg = json!({
@@ -4837,9 +4955,83 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
-        if std::env::var("CHOBITS_AGY_BIN").unwrap_or_default().is_empty() {
+        if std::env::var("CHOBITS_AGY_BIN")
+            .unwrap_or_default()
+            .is_empty()
+        {
             assert_eq!(resolve_agy_binary(&cfg), "/opt/agy/nested");
         }
+    }
+
+    #[test]
+    fn isolated_slots_report_their_own_usage_and_reject_mismatched_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+        let binary = write_fake_agy(
+            &root.join("fake-slots"),
+            r#"
+import json, os, pathlib, sys
+home = pathlib.Path(os.environ["HOME"])
+rt = pathlib.Path(os.environ["XDG_RUNTIME_DIR"])
+assert rt == home / ".run" and rt.is_dir()
+assert not os.environ.get("GOOGLE_API_KEY")
+account = (rt / "identity").read_text()
+if sys.argv[1:] == ["login", "--status"]:
+    print(f"Signed in as {account}@example.test (Google OAuth).")
+elif sys.argv[1:] == ["usage", "--json"]:
+    (home / "queried").touch()
+    print(json.dumps({"groups":[{"name":"Gemini","buckets":[{
+        "window":"5h","remaining_fraction":0.21 if account == "one" else 0.83
+    }]}]}))
+else:
+    (home / "other-command").touch()
+    sys.exit(1)
+"#,
+        );
+        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), binary.to_string_lossy()));
+        for (id, expected) in [("one", 21.0), ("two", 83.0)] {
+            let home = resolve_slot_home(&cfg, "agy", id).unwrap();
+            ensure_slot_home_dir(&home).unwrap();
+            let (_, login) = adapter.build_login_command(&home).unwrap();
+            let runtime = Path::new(&login["XDG_RUNTIME_DIR"]);
+            assert_eq!(runtime, home.join(".run"));
+            fs::create_dir(runtime).unwrap();
+            fs::set_permissions(runtime, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(runtime.join("identity"), id).unwrap();
+            let fp = sha256_hex(&format!("agy:{id}@example.test"));
+            fs::write(
+                home.parent().unwrap().join("identity"),
+                sha256_hex(&format!("{id}:{fp}")),
+            )
+            .unwrap();
+            let info = adapter.verify_and_inspect_slot(&home, id).unwrap();
+            assert_eq!(info.account_fingerprint, fp);
+            assert_eq!(info.balance.remaining_pct, expected);
+        }
+        let home = resolve_slot_home(&cfg, "agy", "one").unwrap();
+        fs::remove_file(home.join("queried")).unwrap();
+        fs::write(home.join(".run/identity"), "two").unwrap();
+        let err = adapter.verify_and_inspect_slot(&home, "one").unwrap_err();
+        assert!(is_auth_expired_error(&err.to_string()));
+        assert!(!home.join("queried").exists());
+        assert!(adapter.discover_models(Some(&home)).is_empty());
+        let mut claimed = default_turn("identity", "", json!({"permission":"full-access"}));
+        claimed.account_slot_id = Some("one".into());
+        let result = execute_claimed_attempt(
+            &cfg,
+            MockWorkerApi::new(),
+            claimed,
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.state, "failed");
+        assert!(!home.join("other-command").exists());
     }
 
     #[test]
@@ -4847,8 +5039,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let expected_flags = [
-            "--input-format", "text", "--output-format", "stream-json",
-            "--disable-slash-commands", "--mode", "auto", "--dangerously-skip-permissions",
+            "--input-format",
+            "text",
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+            "--mode",
+            "auto",
+            "--dangerously-skip-permissions",
         ];
         assert_eq!(pty_flags(), &expected_flags[5..]);
         let cfg = make_pipe_cfg(root, None);
@@ -4874,7 +5072,10 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-{tier
                     record_file = record_file.to_string_lossy(),
                 ),
             );
-            let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake_agy.to_string_lossy()));
+            let adapter = Arc::new(AgyWorkerAdapter::new(
+                cfg.clone(),
+                fake_agy.to_string_lossy(),
+            ));
             let claimed = sample_claimed_turn(
                 &format!("t-{tier}"),
                 &format!("a-{tier}"),
@@ -4904,7 +5105,11 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-{tier
             want_argv.extend(["--model".to_owned(), "gemini-2.5-pro".to_owned()]);
             let got_argv: Vec<String> = serde_json::from_value(rec["argv"].clone()).unwrap();
             assert_eq!(got_argv, want_argv);
-            assert!(!got_argv.join(" ").contains(&format!("Secret prompt body for {tier}")));
+            assert!(
+                !got_argv
+                    .join(" ")
+                    .contains(&format!("Secret prompt body for {tier}"))
+            );
             let stdin_str = rec["stdin"].as_str().unwrap();
             assert!(stdin_str.contains(&format!("Secret prompt body for {tier}")));
             assert!(stdin_str.contains("<context>"));
@@ -4919,7 +5124,10 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-{tier
             .collect();
         assert_eq!(finals.len(), 3);
         assert_eq!(finals[0]["final_text"], "Done full-access");
-        assert_eq!(finals[1]["harness_binding"]["permission"], "workspace-write");
+        assert_eq!(
+            finals[1]["harness_binding"]["permission"],
+            "workspace-write"
+        );
         assert_eq!(finals[2]["harness_binding"]["session_id"], "conv-read-only");
     }
 
@@ -4957,9 +5165,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-{tier
                 .collect();
             assert_eq!(states, vec!["failed"]);
             assert!(
-                st.checkpoints
-                    .last()
-                    .unwrap()["summary"]
+                st.checkpoints.last().unwrap()["summary"]
                     .as_str()
                     .unwrap()
                     .contains("not found")
@@ -4982,7 +5188,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-{tier
             default_turn(
                 "a-bad-eff",
                 "",
-                json!({"permission": "read-only", "reasoning_effort": "turbo"}),
+                json!({"permission": "read-only", "reasoning_effort": "--turbo"}),
             ),
             adapter,
             None,
@@ -5002,12 +5208,10 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-{tier
                 .collect();
             assert_eq!(states, vec!["failed"]);
             assert!(
-                st.checkpoints
-                    .last()
-                    .unwrap()["summary"]
+                st.checkpoints.last().unwrap()["summary"]
                     .as_str()
                     .unwrap()
-                    .contains("Unsupported agy reasoning effort")
+                    .contains("Malformed reasoning effort")
             );
         }
 
@@ -5052,7 +5256,10 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-{tier
                 })
                 .collect();
             assert_eq!(pairs, vec![(0, "running"), (1, "cancelled")]);
-            assert_eq!(st.checkpoints.last().unwrap()["summary"], "Pre-start cancel");
+            assert_eq!(
+                st.checkpoints.last().unwrap()["summary"],
+                "Pre-start cancel"
+            );
         }
 
         // 4. 409 LeaseTerminated on seq=0 -> agy is NEVER spawned
@@ -5103,7 +5310,10 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-ts", 
             &cfg,
             Arc::clone(&api),
             default_turn("a-ts", "", json!({"permission": "read-only"})),
-            Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake_ts.to_string_lossy())),
+            Arc::new(AgyWorkerAdapter::new(
+                cfg.clone(),
+                fake_ts.to_string_lossy(),
+            )),
             None,
             None,
             Duration::from_millis(20),
@@ -5220,7 +5430,11 @@ raise SystemExit(3)
         let res_fail = execute_claimed_attempt(
             &cfg,
             Arc::clone(&api),
-            default_turn("a-auth-err", "conv-existing-2", json!({"permission": "read-only"})),
+            default_turn(
+                "a-auth-err",
+                "conv-existing-2",
+                json!({"permission": "read-only"}),
+            ),
             Arc::new(AgyWorkerAdapter::new(
                 cfg.clone(),
                 fake_auth_err.to_string_lossy(),
@@ -5238,8 +5452,10 @@ raise SystemExit(3)
             assert!(!st.checkpoints.iter().any(|c| c["state"] == "session_lost"));
             let has_diag = st.checkpoints.iter().any(|c| {
                 c["raw_frames"].as_array().is_some_and(|arr| {
-                    arr.iter()
-                        .any(|f| f.as_str().is_some_and(|s| s.contains("authentication failed")))
+                    arr.iter().any(|f| {
+                        f.as_str()
+                            .is_some_and(|s| s.contains("authentication failed"))
+                    })
                 })
             });
             assert!(has_diag);
@@ -5279,7 +5495,10 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-exist
             &cfg,
             Arc::clone(&api),
             claimed_ok,
-            Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake_ok.to_string_lossy())),
+            Arc::new(AgyWorkerAdapter::new(
+                cfg.clone(),
+                fake_ok.to_string_lossy(),
+            )),
             None,
             None,
             Duration::from_millis(10),
@@ -5341,9 +5560,6 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-exist
         )
         .unwrap();
 
-        for eff in ["none", "low", "medium", "high", "xhigh", "max"] {
-            assert!(VALID_AGY_EFFORTS.contains(&eff));
-        }
         assert_eq!(ctx.reasoning_effort_hint().as_deref(), Some("max"));
 
         let cmd = ctx
@@ -5353,7 +5569,10 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-exist
             &cmd[..6],
             &["/usr/bin/bwrap", "--ro-bind", "/", "/", "--tmpfs", "/tmp"]
         );
-        assert!(!cmd.iter().any(|arg| arg == "--unshare-pid" || arg == "--proc"));
+        assert!(
+            !cmd.iter()
+                .any(|arg| arg == "--unshare-pid" || arg == "--proc")
+        );
 
         let canon_agy_state = realpath_best_effort(&root.join("agy-state"))
             .to_string_lossy()
@@ -5370,7 +5589,9 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-exist
         let ws_idx = cmd.iter().position(|a| a == &canon_ws).unwrap();
         assert_eq!(cmd[ws_idx - 1], "--tmpfs");
 
-        let canon_turn = realpath_best_effort(&turn_dir).to_string_lossy().into_owned();
+        let canon_turn = realpath_best_effort(&turn_dir)
+            .to_string_lossy()
+            .into_owned();
         let chdir_idx = cmd.iter().position(|a| a == "--chdir").unwrap();
         assert_eq!(
             &cmd[chdir_idx - 3..chdir_idx],
@@ -5381,13 +5602,22 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-exist
         env.insert("PATH".to_owned(), "/usr/bin".to_owned());
         env.insert("GEMINI_API_KEY".to_owned(), "gem-keep".to_owned());
         env.insert("CHOBITS_WORKER_TOKEN".to_owned(), "secret-wk".to_owned());
-        env.insert("CHOBITS_AUTH_PROXY_TOKEN".to_owned(), "secret-proxy".to_owned());
+        env.insert(
+            "CHOBITS_AUTH_PROXY_TOKEN".to_owned(),
+            "secret-proxy".to_owned(),
+        );
         env.insert("BAO_TOKEN".to_owned(), "secret-bao".to_owned());
-        env.insert("CHOBITS_SPIFFE_SOCKET".to_owned(), "/run/spire/sock".to_owned());
+        env.insert(
+            "CHOBITS_SPIFFE_SOCKET".to_owned(),
+            "/run/spire/sock".to_owned(),
+        );
         let scrubbed = scrub_child_environment(Some(&env));
         assert_eq!(scrubbed.len(), 2);
         assert_eq!(scrubbed.get("PATH").map(String::as_str), Some("/usr/bin"));
-        assert_eq!(scrubbed.get("GEMINI_API_KEY").map(String::as_str), Some("gem-keep"));
+        assert_eq!(
+            scrubbed.get("GEMINI_API_KEY").map(String::as_str),
+            Some("gem-keep")
+        );
     }
 
     #[test]
@@ -5438,7 +5668,10 @@ while True:
         assert_eq!(res.state, "cancelled");
         let pids: Value = serde_json::from_str(&fs::read_to_string(&pid_file).unwrap()).unwrap();
         wait_pids_dead(
-            &[pids["pid"].as_i64().unwrap(), pids["sub_pid"].as_i64().unwrap()],
+            &[
+                pids["pid"].as_i64().unwrap(),
+                pids["sub_pid"].as_i64().unwrap(),
+            ],
             Duration::from_secs(2),
         );
 
@@ -5503,7 +5736,10 @@ while True:
         assert_eq!(res2.state, "cancelled");
         let pids2: Value = serde_json::from_str(&fs::read_to_string(&pid_file2).unwrap()).unwrap();
         wait_pids_dead(
-            &[pids2["pid"].as_i64().unwrap(), pids2["sub_pid"].as_i64().unwrap()],
+            &[
+                pids2["pid"].as_i64().unwrap(),
+                pids2["sub_pid"].as_i64().unwrap(),
+            ],
             Duration::from_secs(2),
         );
     }
@@ -5567,7 +5803,9 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response":
                 _attempt_id: &str,
                 _raw_body: &[u8],
             ) -> Result<CheckpointResponse, WorkerError> {
-                Err(WorkerError::LeaseTerminated("409 conflict on seq=0".to_owned()))
+                Err(WorkerError::LeaseTerminated(
+                    "409 conflict on seq=0".to_owned(),
+                ))
             }
         }
 
@@ -5827,7 +6065,10 @@ print(json.dumps({"event": "result", "result": {"status": "COMPLETED", "response
             &cfg,
             Arc::clone(&api),
             default_turn("a-tools-1", "", json!({})),
-            Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake_tools.to_string_lossy())),
+            Arc::new(AgyWorkerAdapter::new(
+                cfg.clone(),
+                fake_tools.to_string_lossy(),
+            )),
             None,
             None,
             Duration::from_millis(20),
@@ -5887,14 +6128,14 @@ print(json.dumps({{"event": "result", "result": {{"status": "COMPLETED", "conver
                 json!({"wake_mode": "summary_refresh", "reasoning_effort": "high"}),
                 "",
                 "gemini-2.5-pro",
-                Some("low"),
+                None,
             ),
             (
                 "summary_suffixed_family",
                 Some("gemini-4-neon"),
                 json!({"wake_mode": "summary_refresh", "reasoning_effort": "xhigh"}),
                 "",
-                "gemini-4-neon-low",
+                "gemini-4-neon",
                 None,
             ),
             (
@@ -5903,7 +6144,7 @@ print(json.dumps({{"event": "result", "result": {{"status": "COMPLETED", "conver
                 json!({"wake_mode": "next_prompt", "reasoning_effort": "high"}),
                 "",
                 "gemini-2.5-pro",
-                Some("low"),
+                None,
             ),
             (
                 "quote_ask",
@@ -5955,7 +6196,11 @@ print(json.dumps({{"event": "result", "result": {{"status": "COMPLETED", "conver
             let run_ev = inv.iter().find(|x| x.get("args").is_some()).unwrap();
             let run_args: Vec<String> = serde_json::from_value(run_ev["args"].clone()).unwrap();
             assert!(run_args.iter().any(|a| a == "auto"));
-            assert!(run_args.iter().any(|a| a == "--dangerously-skip-permissions"));
+            assert!(
+                run_args
+                    .iter()
+                    .any(|a| a == "--dangerously-skip-permissions")
+            );
             assert!(!run_args.iter().any(|a| a == "--conversation"));
             let model_pos = run_args.iter().position(|a| a == "--model").unwrap();
             assert_eq!(run_args[model_pos + 1], expected_model, "case={label}");
@@ -6063,12 +6308,12 @@ print(json.dumps({{
         assert_eq!(models[0].id, "gemini-4-neon");
         assert_eq!(models[0].display_name.as_deref(), Some("Gemini Neon"));
         assert_eq!(models[0].reasoning_efforts, vec!["xhigh"]);
-        assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(models[0].default_reasoning_effort, None);
         assert_eq!(models[1].id, "gemini-4-carbon");
         assert_eq!(models[1].display_name.as_deref(), Some("Gemini Carbon"));
         assert_eq!(models[1].reasoning_efforts, vec!["high"]);
-        assert_eq!(models[1].default_reasoning_effort.as_deref(), Some("high"));
-        assert!(models[1].is_default);
+        assert_eq!(models[1].default_reasoning_effort, None);
+        assert!(models.iter().all(|m| !m.is_default));
 
         let raw_usage: Value = serde_json::from_str(r#"{"command":{"name":"usage","data":{"groups":[
             {"name":"Gemini Models","buckets":[
@@ -6082,7 +6327,12 @@ print(json.dumps({{
         let parsed = chobits_core::parse_agy_usage_json(&raw_usage).unwrap();
         assert!((parsed.remaining_pct - 5.0).abs() < 0.1);
         assert_eq!(parsed.reset_at.as_deref(), Some("2026-12-27T20:21:26Z"));
-        assert!(parsed.quota_hint.unwrap().contains("Gemini Models (weekly): 5% left"));
+        assert!(
+            parsed
+                .quota_hint
+                .unwrap()
+                .contains("Gemini Models (weekly): 5% left")
+        );
     }
 
     const PY_HOOK_HELPER: &str = r#"
@@ -6142,7 +6392,8 @@ def post_hook(event_name, payload):
 
         let plugin_path = plugin_dir.join("plugin.json");
         let hooks_path = plugin_dir.join("hooks.json");
-        let plugin: Value = serde_json::from_str(&fs::read_to_string(&plugin_path).unwrap()).unwrap();
+        let plugin: Value =
+            serde_json::from_str(&fs::read_to_string(&plugin_path).unwrap()).unwrap();
         assert_eq!(plugin, json!({"name": "chobits-bridge"}));
 
         let hooks: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
@@ -6181,13 +6432,25 @@ def post_hook(event_name, payload):
             .collect();
         assert_eq!(names.len(), 2);
 
-        // Transport selector defaults to "pty" and honors config "pipe".
+        // Transport selector defaults to "acp" and honors config "pipe".
         let cfg_default = WorkerConfig::test_default("agy", "http://127.0.0.1:8787");
-        if std::env::var("CHOBITS_AGY_TRANSPORT").unwrap_or_default().is_empty() {
-            assert_eq!(resolve_agy_transport(&cfg_default), "pty");
+        if std::env::var("CHOBITS_AGY_TRANSPORT")
+            .unwrap_or_default()
+            .is_empty()
+        {
+            assert_eq!(resolve_agy_transport(&cfg_default), "acp");
             let cfg_pipe = make_pipe_cfg(tmp.path(), None);
             assert_eq!(resolve_agy_transport(&cfg_pipe), "pipe");
         }
+    }
+
+    fn make_pty_cfg(root: &Path, bwrap: Option<&str>) -> WorkerConfig {
+        let mut cfg = make_cfg(root, bwrap);
+        cfg.file_cfg = json!({"worker":{"agy":{"transport":"pty"}}})
+            .as_object()
+            .unwrap()
+            .clone();
+        cfg
     }
 
     #[test]
@@ -6196,7 +6459,7 @@ def post_hook(event_name, payload):
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let transcript = root.join("transcript_full.jsonl");
         let fake = write_fake_agy(
@@ -6252,7 +6515,7 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let spawn_log = root.join("spawns.log");
         let transcript = root.join("transcript_full.jsonl");
@@ -6339,7 +6602,11 @@ while True:
             .lines()
             .map(ToOwned::to_owned)
             .collect();
-        assert_eq!(spawns.len(), 1, "expected 1 spawn for 2 turns, got {spawns:?}");
+        assert_eq!(
+            spawns.len(),
+            1,
+            "expected 1 spawn for 2 turns, got {spawns:?}"
+        );
         adapter.shutdown();
     }
 
@@ -6349,7 +6616,7 @@ while True:
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let transcript = root.join("transcript_full.jsonl");
         let fake = write_fake_agy(
@@ -6401,19 +6668,22 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
             .filter_map(|cp| cp.get("status_events").and_then(Value::as_array))
             .flatten()
             .collect();
-        let saw_running = all_status
-            .iter()
-            .any(|ev| ev["id"] == "tc-42" && ev["status"] == "running" && ev["label"] == "run_command");
-        let done_ev = all_status
-            .iter()
-            .find(|ev| ev["id"] == "tc-42" && ev["status"] == "done" && ev["label"] == "run_command");
+        let saw_running = all_status.iter().any(|ev| {
+            ev["id"] == "tc-42" && ev["status"] == "running" && ev["label"] == "run_command"
+        });
+        let done_ev = all_status.iter().find(|ev| {
+            ev["id"] == "tc-42" && ev["status"] == "done" && ev["label"] == "run_command"
+        });
         assert!(saw_running, "expected running tool event: {all_status:?}");
         let done_ev = done_ev.expect("expected PostInvocation to close tool as done");
         let dur = done_ev
             .get("durationMs")
             .or_else(|| done_ev.get("duration_ms"))
             .and_then(Value::as_u64);
-        assert!(dur.is_some(), "expected durationMs on done tool event: {done_ev}");
+        assert!(
+            dur.is_some(),
+            "expected durationMs on done tool event: {done_ev}"
+        );
         adapter.shutdown();
     }
 
@@ -6423,7 +6693,7 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let transcript = root.join("transcript_full.jsonl");
         let fake = write_fake_agy(
@@ -6467,7 +6737,10 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         assert_eq!(res.state, "completed");
 
         let st = lock_unpoisoned(&api.state);
-        assert_eq!(st.checkpoints.last().unwrap()["final_text"], "REAL FINAL RESPONSE");
+        assert_eq!(
+            st.checkpoints.last().unwrap()["final_text"],
+            "REAL FINAL RESPONSE"
+        );
         let thoughts: Vec<&str> = st
             .checkpoints
             .iter()
@@ -6477,7 +6750,10 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
             .filter_map(|ev| ev["detail"].as_str())
             .collect();
         assert!(thoughts.contains(&"Inspecting cache lock"), "{thoughts:?}");
-        assert!(thoughts.contains(&"Formulating final answer"), "{thoughts:?}");
+        assert!(
+            thoughts.contains(&"Formulating final answer"),
+            "{thoughts:?}"
+        );
         adapter.shutdown();
     }
 
@@ -6487,7 +6763,7 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let fake = write_fake_agy(
             &root.join("fake-agy-pty-lost"),
@@ -6521,7 +6797,10 @@ sys.exit(1)
             .map(Vec::len)
             .sum();
         assert_eq!(total_frames, 0);
-        assert_eq!(st.checkpoints.last().unwrap()["lost_session_id"], "agy-sid-001");
+        assert_eq!(
+            st.checkpoints.last().unwrap()["lost_session_id"],
+            "agy-sid-001"
+        );
         adapter.shutdown();
     }
 
@@ -6531,7 +6810,7 @@ sys.exit(1)
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         {
             let mut st = lock_unpoisoned(&api.state);
@@ -6611,7 +6890,7 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         {
             let mut st = lock_unpoisoned(&api.state);
@@ -6667,8 +6946,16 @@ while True:
         .unwrap();
         assert_eq!(res.state, "cancelled");
         assert!(esc_file.exists(), "expected Escape byte to reach PTY child");
-        assert_eq!(adapter.warm_pool.len(), 0, "cancelled PTY must not be pooled");
-        let pid: i64 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        assert_eq!(
+            adapter.warm_pool.len(),
+            0,
+            "cancelled PTY must not be pooled"
+        );
+        let pid: i64 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         wait_pids_dead(&[pid], Duration::from_secs(2));
         adapter.shutdown();
     }
@@ -6676,7 +6963,7 @@ while True:
     #[test]
     fn adapter_shutdown_and_drop_cleanup_staged_host_plugin_dir() {
         let tmp = tempfile::tempdir().unwrap();
-        let cfg = make_cfg(tmp.path(), None);
+        let cfg = make_pty_cfg(tmp.path(), None);
 
         // Verify shutdown() cleans up tracked host plugin dir.
         let home1 = tmp.path().join("host-home-1");
@@ -6685,7 +6972,10 @@ while True:
         let adapter1 = AgyWorkerAdapter::new(cfg.clone(), "agy");
         lock_unpoisoned(&adapter1.staged_host_plugin_dirs).insert(plugin_dir1.clone());
         adapter1.shutdown();
-        assert!(!plugin_dir1.exists(), "shutdown() must remove staged host plugin dir");
+        assert!(
+            !plugin_dir1.exists(),
+            "shutdown() must remove staged host plugin dir"
+        );
 
         // Verify Drop cleans up tracked host plugin dir.
         let home2 = tmp.path().join("host-home-2");
@@ -6695,7 +6985,10 @@ while True:
             let adapter2 = AgyWorkerAdapter::new(cfg, "agy");
             lock_unpoisoned(&adapter2.staged_host_plugin_dirs).insert(plugin_dir2.clone());
         }
-        assert!(!plugin_dir2.exists(), "Drop must remove staged host plugin dir");
+        assert!(
+            !plugin_dir2.exists(),
+            "Drop must remove staged host plugin dir"
+        );
     }
 
     #[test]
@@ -6705,15 +6998,15 @@ while True:
         assert_eq!(models.len(), 4);
         let find = |id: &str| models.iter().find(|m| m.id == id).unwrap();
 
-        assert_eq!(find("gemini-4-neon").display_name.as_deref(), Some("Gemini Neon"));
+        assert_eq!(
+            find("gemini-4-neon").display_name.as_deref(),
+            Some("Gemini Neon")
+        );
         assert_eq!(
             find("gemini-4-neon").reasoning_efforts,
             vec!["low", "medium", "high", "xhigh"]
         );
-        assert_eq!(
-            find("gemini-4-neon").default_reasoning_effort.as_deref(),
-            Some("high")
-        );
+        assert_eq!(find("gemini-4-neon").default_reasoning_effort, None);
         assert_eq!(
             find("claude-opus-5-5").display_name.as_deref(),
             Some("Claude Opus 5.5")
@@ -6722,14 +7015,26 @@ while True:
             find("claude-opus-5-5").reasoning_efforts,
             vec!["low", "medium", "high"]
         );
-        assert_eq!(
-            find("claude-opus-5-5").default_reasoning_effort.as_deref(),
-            Some("high")
+        assert_eq!(find("claude-opus-5-5").default_reasoning_effort, None);
+        assert!(
+            find("gemini-pro-orchestrator-neon")
+                .reasoning_efforts
+                .is_empty()
         );
-        assert!(find("gemini-pro-orchestrator-neon").reasoning_efforts.is_empty());
-        assert_eq!(find("gemini-pro-orchestrator-neon").default_reasoning_effort, None);
+        assert_eq!(
+            find("gemini-pro-orchestrator-neon").default_reasoning_effort,
+            None
+        );
         assert!(find("gemini-pro-orchestrator").reasoning_efforts.is_empty());
-        assert_eq!(find("gemini-pro-orchestrator").default_reasoning_effort, None);
+        assert_eq!(
+            find("gemini-pro-orchestrator").default_reasoning_effort,
+            None
+        );
+        assert!(
+            models
+                .iter()
+                .all(|m| !m.is_default && m.default_reasoning_effort.is_none())
+        );
 
         // Single-variant suffixed model collapses to its base and preserves its single effort.
         let single = r#"{"status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"claude-opus-4-6-high","label":"Claude Opus 4.6 (High)"}]}}}"#;
@@ -6741,10 +7046,7 @@ while True:
             Some("Claude Opus 4.6")
         );
         assert_eq!(single_models[0].reasoning_efforts, vec!["high"]);
-        assert_eq!(
-            single_models[0].default_reasoning_effort.as_deref(),
-            Some("high")
-        );
+        assert_eq!(single_models[0].default_reasoning_effort, None);
 
         // Mixed unsuffixed + suffixed entries merge onto a single entry without duplicates.
         let mixed = r#"{"status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"custom-foo","label":"Custom Foo"},{"id":"custom-foo-high","label":"Custom Foo (High)"}]}}}"#;
@@ -6752,10 +7054,7 @@ while True:
         assert_eq!(mixed_models.len(), 1);
         assert_eq!(mixed_models[0].id, "custom-foo");
         assert_eq!(mixed_models[0].reasoning_efforts, vec!["high"]);
-        assert_eq!(
-            mixed_models[0].default_reasoning_effort.as_deref(),
-            Some("high")
-        );
+        assert_eq!(mixed_models[0].default_reasoning_effort, None);
     }
 
     #[test]
@@ -6769,7 +7068,7 @@ while True:
         );
         assert_eq!(
             resolve_agy_cli_model_and_effort(Some("gemini-4-carbon"), None, &discovered),
-            (Some("gemini-4-carbon-high".to_owned()), None)
+            (Some("gemini-4-carbon".to_owned()), None)
         );
         assert_eq!(
             resolve_agy_cli_model_and_effort(Some("gemini-4-neon-high"), Some("high"), &discovered),
@@ -6788,22 +7087,18 @@ while True:
             (Some("gemini-3-pro".to_owned()), Some("xhigh".to_owned()))
         );
         assert_eq!(
-            resolve_agy_cli_model_and_effort(
-                Some("gemini-pro-orchestrator"),
-                None,
-                &discovered
-            ),
+            resolve_agy_cli_model_and_effort(Some("gemini-pro-orchestrator"), None, &discovered),
             (Some("gemini-pro-orchestrator".to_owned()), None)
         );
-        // Empty discovered map still resolves known collapsed families without --effort.
+        // Empty discovered map never guesses suffixes for unknown model families.
         let empty = HashMap::new();
         assert_eq!(
             resolve_agy_cli_model_and_effort(Some("gemini-4-neon"), None, &empty),
-            (Some("gemini-4-neon-high".to_owned()), None)
+            (Some("gemini-4-neon".to_owned()), None)
         );
         assert_eq!(
             resolve_agy_cli_model_and_effort(Some("gemini-4-neon"), Some("low"), &empty),
-            (Some("gemini-4-neon-low".to_owned()), None)
+            (Some("gemini-4-neon".to_owned()), Some("low".to_owned()))
         );
 
         // Minimized effort resolution selects the lowest supported effort across suffixed and unsuffixed models.
@@ -6833,15 +7128,15 @@ while True:
         );
         assert_eq!(
             resolve_agy_cli_model_and_effort_minimized(Some("gemini-4-neon"), &empty),
-            (Some("gemini-4-neon-low".to_owned()), None)
+            (Some("gemini-4-neon".to_owned()), None)
         );
         assert_eq!(
             resolve_agy_cli_model_and_effort_minimized(Some("gemini-3-pro"), &discovered_with_low),
-            (Some("gemini-3-pro".to_owned()), Some("low".to_owned()))
+            (Some("gemini-3-pro".to_owned()), None)
         );
         assert_eq!(
             resolve_agy_cli_model_and_effort_minimized(None, &discovered_with_low),
-            (None, Some("low".to_owned()))
+            (None, None)
         );
     }
 
@@ -6887,7 +7182,7 @@ while True:
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let transcript = root.join("transcript_full.jsonl");
         let events_log = root.join("modal_keys.log");
@@ -6970,7 +7265,12 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         )
         .unwrap()
         .unwrap();
-        assert_eq!(res.state, "completed", "key_log={:?}", fs::read_to_string(&events_log));
+        assert_eq!(
+            res.state,
+            "completed",
+            "key_log={:?}",
+            fs::read_to_string(&events_log)
+        );
         let st = lock_unpoisoned(&api.state);
         assert_eq!(st.checkpoints.last().unwrap()["final_text"], "onboarded-ok");
         adapter.shutdown();
@@ -6982,7 +7282,7 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let transcript = root.join("transcript_full.jsonl");
         let fake = write_fake_agy(
@@ -7035,7 +7335,10 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         .unwrap();
         assert_eq!(res.state, "completed");
         let st = lock_unpoisoned(&api.state);
-        assert_eq!(st.checkpoints.last().unwrap()["final_text"], "trust-moved-ok");
+        assert_eq!(
+            st.checkpoints.last().unwrap()["final_text"],
+            "trust-moved-ok"
+        );
         adapter.shutdown();
     }
 
@@ -7045,7 +7348,7 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let fake = write_fake_agy(
             &root.join("fake-agy-hang"),
@@ -7111,7 +7414,7 @@ time.sleep(10)
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let argv_log = root.join("cold-resume-argv.json");
         let fake = write_fake_agy(
@@ -7156,7 +7459,10 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": conv, "stat
         let argv: Vec<String> =
             serde_json::from_str(&fs::read_to_string(&argv_log).unwrap()).unwrap();
         assert!(argv.windows(2).any(|w| w == ["--input-format", "text"]));
-        assert!(argv.windows(2).any(|w| w == ["--conversation", "agy-cold-sid-1"]));
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--conversation", "agy-cold-sid-1"])
+        );
         adapter.shutdown();
     }
 
@@ -7212,7 +7518,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": conv, "stat
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let argv_log = root.join("pty-argv.json");
         let env_log = root.join("pty-env.json");
@@ -7328,14 +7634,28 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
 
         let child_env: HashMap<String, String> =
             serde_json::from_str(&fs::read_to_string(&env_log).unwrap()).unwrap();
-        assert_eq!(child_env.get("AGY_CLI_HIDE_LOGO").map(String::as_str), Some("1"));
         assert_eq!(
-            child_env.get("AGY_CLI_DISABLE_AUTO_UPDATE").map(String::as_str),
+            child_env.get("AGY_CLI_HIDE_LOGO").map(String::as_str),
             Some("1")
         );
-        assert_eq!(child_env.get("AGY_CLI_OSC94").map(String::as_str), Some("off"));
-        assert_eq!(child_env.get("AGY_CLI_OSC7501").map(String::as_str), Some("off"));
-        assert_eq!(child_env.get("AGY_CLI_GRAPHICS").map(String::as_str), Some("off"));
+        assert_eq!(
+            child_env
+                .get("AGY_CLI_DISABLE_AUTO_UPDATE")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            child_env.get("AGY_CLI_OSC94").map(String::as_str),
+            Some("off")
+        );
+        assert_eq!(
+            child_env.get("AGY_CLI_OSC7501").map(String::as_str),
+            Some("off")
+        );
+        assert_eq!(
+            child_env.get("AGY_CLI_GRAPHICS").map(String::as_str),
+            Some("off")
+        );
         assert_eq!(
             child_env
                 .get("AGY_CLI_DISABLE_ESCAPE_SEQUENCE_OPTIMIZATIONS")
@@ -7380,7 +7700,7 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         let logs = root.join("logs");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&logs).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let compact_path = logs.join("transcript.jsonl");
         let full_path = logs.join("transcript_full.jsonl");
@@ -7464,7 +7784,11 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
                 (v.get("type").and_then(Value::as_str) == Some("GENERIC")).then_some((raw.len(), v))
             })
             .expect("expected compact GENERIC frame");
-        assert!(generic_frame.0 < 8 * 1024, "GENERIC frame should stay compact: {} bytes", generic_frame.0);
+        assert!(
+            generic_frame.0 < 8 * 1024,
+            "GENERIC frame should stay compact: {} bytes",
+            generic_frame.0
+        );
         assert!(
             generic_frame.1.get("untruncated_content_bytes").is_none(),
             "raw_frames must not be polluted with synthetic byte-count keys"
@@ -7554,7 +7878,7 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         )
         .unwrap();
 
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let fake = write_fake_agy(
             &root.join("fake-agy-cold-resume"),
@@ -7627,5 +7951,1042 @@ print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response
         assert_eq!(tools[0]["calls"], 1);
         assert_eq!(tools[0]["resultBytes"], 18_000);
         adapter.shutdown();
+    }
+    #[test]
+    fn acp_transport_helpers_and_stale_plugin_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_default = WorkerConfig::test_default("agy", "http://127.0.0.1:8787");
+        if std::env::var("CHOBITS_AGY_TRANSPORT")
+            .unwrap_or_default()
+            .is_empty()
+        {
+            assert_eq!(resolve_agy_transport(&cfg_default), "acp");
+            let cfg_pipe = make_pipe_cfg(tmp.path(), None);
+            assert_eq!(resolve_agy_transport(&cfg_pipe), "pipe");
+        }
+
+        assert_eq!(acp_mode_for_permission("full-access", false), "auto");
+        assert_eq!(
+            acp_mode_for_permission("workspace-write", false),
+            "accept-edits"
+        );
+        assert_eq!(acp_mode_for_permission("read-only", false), "plan");
+        assert_eq!(acp_mode_for_permission("full-access", true), "default");
+        assert_eq!(acp_mode_for_permission("workspace-write", true), "default");
+        assert_eq!(acp_mode_for_permission("read-only", true), "plan");
+
+        let opts = vec![
+            json!({"optionId": "allow", "name": "Allow", "kind": "allow_once"}),
+            json!({"optionId": "deny", "name": "Deny", "kind": "reject_once"}),
+        ];
+        assert_eq!(
+            choose_acp_permission_option(&opts, true).as_deref(),
+            Some("allow")
+        );
+        assert_eq!(
+            choose_acp_permission_option(&opts, false).as_deref(),
+            Some("deny")
+        );
+
+        assert_eq!(
+            is_acp_quota_banner(
+                "\n⚠ Individual quota reached. Please upgrade your subscription. Resets in 1h54m25s.\n"
+            )
+            .as_deref(),
+            Some("Individual quota reached. Please upgrade your subscription. Resets in 1h54m25s.")
+        );
+        assert!(is_acp_quota_banner("Here is how to fix quota reached errors.").is_none());
+
+        // Stale chobits-bridge plugin is removed while unrelated plugins remain intact.
+        let home = tmp.path().join("home");
+        let stale = home.join(".gemini/config/plugins/chobits-bridge");
+        let other = home.join(".gemini/config/plugins/user-plugin");
+        fs::create_dir_all(&stale).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(stale.join("hooks.json"), "{}").unwrap();
+        fs::write(other.join("plugin.json"), "{}").unwrap();
+        remove_stale_agy_bridge_plugin(&home);
+        assert!(!stale.exists(), "stale chobits-bridge dir must be removed");
+        assert!(other.exists(), "unrelated plugins must be preserved");
+    }
+
+    fn acp_test_env(home: &Path) -> HashMap<String, String> {
+        let mut env = HashMap::new();
+        env.insert("PATH".to_owned(), std::env::var("PATH").unwrap_or_default());
+        env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+        env
+    }
+
+    #[test]
+    fn acp_session_new_tool_thought_usage_and_warm_pool_reuse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let log_path = root.join("acp-events.jsonl");
+
+        let fake_agy = write_fake_agy(
+            &root.join("fake-agy-acp"),
+            &format!(
+                r#"
+import json, os, sys
+
+log_path = {log_path:?}
+def record(entry):
+    with open(log_path, "a") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+record({{"spawn_pid": os.getpid(), "args": sys.argv[1:]}})
+turn = 0
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    record({{"pid": os.getpid(), "method": method, "params": params}})
+
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "acp-sid-1"}}}})
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    elif method == "session/prompt":
+        turn += 1
+        sid = params["sessionId"]
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "agent_thought_chunk", "messageId": f"t-{{turn}}", "content": {{"type": "text", "text": "Analyzing "}}}}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "agent_thought_chunk", "messageId": f"t-{{turn}}", "content": {{"type": "text", "text": "workspace"}}}}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "tool_call", "toolCallId": f"call-{{turn}}", "name": "run_command", "args": {{"CommandLine": "ls -la"}}, "status": "in_progress"}}
+        }}}})
+        # Duplicate pending/in_progress transitions must not emit duplicate running events.
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "tool_call_update", "toolCallId": f"call-{{turn}}", "name": "run_command", "status": "pending"}}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "tool_call_update", "toolCallId": f"call-{{turn}}", "name": "run_command", "status": "completed"}}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{
+                "sessionUpdate": "usage_update",
+                "used": 12000,
+                "size": 1048576,
+                "_meta": {{"antigravity": {{"turnUsage": {{
+                    "inputTokens": 1000, "outputTokens": 50,
+                    "cachedReadTokens": 400, "cachedWriteTokens": 0,
+                    "thoughtTokens": 25, "totalTokens": 1450
+                }}}}}}
+            }}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "agent_message_chunk", "messageId": "step-1", "content": {{"type": "text", "text": f"part1-{{turn}}"}}}}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "agent_message_chunk", "messageId": "step-2", "content": {{"type": "text", "text": f"part2-{{turn}}"}}}}
+        }}}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{
+            "stopReason": "end_turn",
+            "usage": {{"inputTokens": 1200, "outputTokens": 80, "cachedReadTokens": 500, "cachedWriteTokens": 0, "thoughtTokens": 30}}
+        }}}})
+"#,
+                log_path = log_path.to_string_lossy()
+            ),
+        );
+
+        let adapter = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_agy.to_string_lossy(),
+        ));
+        adapter.set_env_override_for_test(Some(acp_test_env(root)));
+
+        let turn1 = default_turn(
+            "a-acp-1",
+            "",
+            json!({
+                "permission": "full-access",
+                "model": "gemini-4-neon",
+                "reasoning_effort": "low"
+            }),
+        );
+        let res1 = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            turn1,
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res1.state, "completed");
+        assert_eq!(adapter.acp_pool.len(), 1);
+
+        let cps1 = lock_unpoisoned(&api.state).checkpoints.clone();
+        let last1 = cps1.last().unwrap();
+        assert_eq!(last1["final_text"], "part1-1\n\npart2-1");
+        assert_eq!(last1["harness_binding"]["session_id"], "acp-sid-1");
+        let usage = cps1
+            .iter()
+            .rev()
+            .find_map(|cp| cp.get("usage").filter(|u| u.is_object()))
+            .expect("expected usage payload in checkpoints");
+        assert_eq!(usage["inputTokens"], 1200);
+        assert_eq!(usage["cachedInputTokens"], 500);
+        assert_eq!(usage["outputTokens"], 80);
+        assert_eq!(usage["reasoningTokens"], 30);
+        assert_eq!(usage["contextUsedTokens"], 12000);
+        assert_eq!(usage["contextLimitTokens"], 1048576);
+
+        let status_events: Vec<&Value> = cps1
+            .iter()
+            .filter_map(|cp| cp.get("status_events").and_then(Value::as_array))
+            .flatten()
+            .collect();
+        let running_thought_count = status_events
+            .iter()
+            .filter(|e| {
+                e["id"] == "agy-thought-t-1"
+                    && e["kind"] == "thought"
+                    && e["status"] == "running"
+                    && e["label"] == "thinking"
+                    && e["detail"] == "Analyzing"
+            })
+            .count();
+        assert_eq!(
+            running_thought_count, 1,
+            "first non-empty thought chunk should emit exactly one running thinking status event"
+        );
+        assert!(status_events.iter().any(|e| {
+            e["id"] == "agy-thought-t-1"
+                && e["kind"] == "thought"
+                && e["status"] == "done"
+                && e["detail"] == "Analyzing workspace"
+                && e["durationMs"].is_u64()
+        }));
+        let running_tool_count = status_events
+            .iter()
+            .filter(|e| {
+                e["kind"] == "tool" && e["status"] == "running" && e["label"] == "run_command"
+            })
+            .count();
+        assert_eq!(running_tool_count, 1);
+        assert!(status_events.iter().any(|e| {
+            e["kind"] == "tool"
+                && e["status"] == "done"
+                && e["label"] == "run_command"
+                && e["detail"] == "ls -la"
+                && e["durationMs"].is_u64()
+        }));
+
+        // Turn 2 on the same bound session reuses the warm ACP child without re-initializing.
+        api.clear();
+        let turn2 = default_turn(
+            "a-acp-2",
+            "acp-sid-1",
+            json!({
+                "permission": "full-access",
+                "model": "gemini-4-neon",
+                "reasoning_effort": "low"
+            }),
+        );
+        let res2 = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            turn2,
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res2.state, "completed");
+        let last2 = lock_unpoisoned(&api.state)
+            .checkpoints
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(last2["final_text"], "part1-2\n\npart2-2");
+        assert_eq!(adapter.acp_pool.len(), 1);
+
+        let entries: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let spawns: Vec<&Value> = entries
+            .iter()
+            .filter(|e| e.get("spawn_pid").is_some())
+            .collect();
+        assert_eq!(
+            spawns.len(),
+            1,
+            "warm ACP process must be reused: {entries:?}"
+        );
+        let args: Vec<&str> = spawns[0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(args, vec!["acp", "--dangerously-skip-permissions"]);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e["method"] == "initialize")
+                .count(),
+            1
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e["method"] == "session/set_mode")
+                .count(),
+            1
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e["method"] == "session/set_model")
+                .count(),
+            1
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e["method"] == "session/set_config_option")
+                .count(),
+            1
+        );
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn acp_background_task_and_mid_turn_steer_stay_open_and_ack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        {
+            let mut st = lock_unpoisoned(&api.state);
+            st.steer_on_seq = Some((
+                1,
+                TurnSteerDirective {
+                    id: "st-7".to_owned(),
+                    steer_seq: 7,
+                    post_seq: 1,
+                    instruction: "what is 6*7?".to_owned(),
+                    requested_by: "user@site".to_owned(),
+                    created_at: "2026-12-25T16:55:00Z".to_owned(),
+                    input_snapshot: None,
+                },
+            ));
+        }
+
+        let fake_agy = write_fake_agy(
+            &root.join("fake-agy-acp-steer"),
+            r#"
+import json, sys
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+primary_id = None
+sid = "acp-bg-1"
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        if primary_id is None:
+            primary_id = req_id
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "tool_call", "toolCallId": "bg-1", "name": "run_command", "args": {"CommandLine": "sleep 1"}, "status": "in_progress"}
+            }})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "messageId": "m-1", "content": {"type": "text", "text": "started"}}
+            }})
+            # Keep turn open waiting for steer prompt before finishing background task.
+        else:
+            # Steer arrived while background task is still running.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "messageId": "m-2", "content": {"type": "text", "text": "42"}}
+            }})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "tool_call_update", "toolCallId": "bg-1", "name": "run_command", "status": "completed"}
+            }})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "messageId": "m-3", "content": {"type": "text", "text": "\n\nBG-OK"}}
+            }})
+            # Mirror empirical agy 1.6.4 behavior: both prompt results return together at the end.
+            send({"jsonrpc": "2.0", "id": req_id, "result": {
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 400, "outputTokens": 20, "cachedReadTokens": 100, "thoughtTokens": 5}
+            }})
+            send({"jsonrpc": "2.0", "id": primary_id, "result": {
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1000, "outputTokens": 40, "cachedReadTokens": 300, "thoughtTokens": 10}
+            }})
+            primary_id = None
+"#,
+        );
+
+        let adapter = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_agy.to_string_lossy(),
+        ));
+        adapter.set_env_override_for_test(Some(acp_test_env(root)));
+        let res = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-steer", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.state, "completed");
+        let st = lock_unpoisoned(&api.state);
+        let last = st.checkpoints.last().unwrap();
+        assert_eq!(last["final_text"], "started\n\n42\n\nBG-OK");
+        let usage = st
+            .checkpoints
+            .iter()
+            .rev()
+            .find_map(|cp| cp.get("usage").filter(|u| u.is_object()))
+            .expect("expected usage payload in checkpoints");
+        assert_eq!(usage["inputTokens"], 1400);
+        assert_eq!(usage["outputTokens"], 60);
+        assert_eq!(usage["cachedInputTokens"], 400);
+        assert_eq!(usage["reasoningTokens"], 15);
+        assert!(
+            st.checkpoints
+                .iter()
+                .any(|cp| cp.get("acked_steer_seq").and_then(Value::as_u64) == Some(7)),
+            "steer seq 7 must be acknowledged"
+        );
+        assert_eq!(adapter.acp_pool.len(), 1);
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn acp_cold_resume_load_fallback_suppresses_replay_and_session_lost_emits_zero_frames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+
+        let fake_agy = write_fake_agy(
+            &root.join("fake-agy-acp-resume"),
+            r#"
+import json, sys
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1}})
+    elif method == "session/resume":
+        sid = params["sessionId"]
+        send({"jsonrpc": "2.0", "id": req_id, "error": {
+            "code": -32603,
+            "message": f"Failed to read session {sid}; retry, or load it with session/load"
+        }})
+    elif method == "session/load":
+        sid = params["sessionId"]
+        if sid == "sid-missing":
+            send({"jsonrpc": "2.0", "id": req_id, "error": {
+                "code": -32002,
+                "message": f"Session not found: {sid}"
+            }})
+        else:
+            # Replay historical chunks during session/load; must NOT leak into new turn!
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "messageId": "old", "content": {"type": "text", "text": "OLD-HISTORY"}}
+            }})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        text = params["prompt"][0]["text"]
+        if "WARM_LOST" in text:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {
+                "code": -32002,
+                "message": f"Session not found: {sid}"
+            }})
+        else:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "messageId": "new", "content": {"type": "text", "text": "FRESH-REPLY"}}
+            }})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        let adapter = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_agy.to_string_lossy(),
+        ));
+        adapter.set_env_override_for_test(Some(acp_test_env(root)));
+
+        // 1) Cold resume falls back from session/resume (-32603) to session/load without leaking replay.
+        let res_load = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-load", "sid-exists", json!({"permission": "full-access"})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_load.state, "completed");
+        let cps_load = lock_unpoisoned(&api.state).checkpoints.clone();
+        assert_eq!(cps_load.last().unwrap()["final_text"], "FRESH-REPLY");
+        let all_json = serde_json::to_string(&cps_load).unwrap();
+        assert!(
+            !all_json.contains("OLD-HISTORY"),
+            "load replay must not leak"
+        );
+
+        // 2) Warm process returning -32002 on session/prompt commits session_lost with zero frames.
+        api.clear();
+        let mut turn_warm_lost = default_turn(
+            "a-warm-lost",
+            "sid-exists",
+            json!({"permission": "full-access"}),
+        );
+        turn_warm_lost.input_snapshot.payload.text = "WARM_LOST".to_owned();
+        let res_warm_lost = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            turn_warm_lost,
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_warm_lost.state, "session_lost");
+        let cps_wl = lock_unpoisoned(&api.state).checkpoints.clone();
+        assert!(cps_wl.iter().all(|cp| {
+            cp.get("raw_frames")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+        }));
+
+        // 3) Cold resume missing session (-32002 on session/load) commits session_lost with zero frames.
+        api.clear();
+        let res_missing = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn(
+                "a-missing",
+                "sid-missing",
+                json!({"permission": "full-access"}),
+            ),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_missing.state, "session_lost");
+        let cps_m = lock_unpoisoned(&api.state).checkpoints.clone();
+        assert!(cps_m.iter().all(|cp| {
+            cp.get("raw_frames")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+        }));
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn acp_permission_requests_respect_tier_and_require_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let log_path = root.join("perm-seen.jsonl");
+
+        let fake_agy = write_fake_agy(
+            &root.join("fake-agy-acp-perm"),
+            &format!(
+                r#"
+import json, sys
+
+log_path = {log_path:?}
+def record(entry):
+    with open(log_path, "a") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+record({{"args": sys.argv[1:]}})
+pending_prompt_id = None
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "acp-perm-1"}}}})
+    elif method == "session/set_mode":
+        record({{"mode": params.get("modeId")}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    elif method in ("session/set_model", "session/set_config_option"):
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    elif method == "session/prompt":
+        pending_prompt_id = req_id
+        send({{
+            "jsonrpc": "2.0",
+            "id": "perm-1",
+            "method": "session/request_permission",
+            "params": {{
+                "sessionId": params["sessionId"],
+                "toolCall": {{"name": "run_command", "title": "touch x"}},
+                "options": [
+                    {{"optionId": "allow", "name": "Allow", "kind": "allow_once"}},
+                    {{"optionId": "deny", "name": "Deny", "kind": "reject_once"}}
+                ]
+            }}
+        }})
+    elif msg.get("id") == "perm-1":
+        outcome = (msg.get("result") or {{}}).get("outcome") or {{}}
+        record({{"decision": outcome.get("optionId")}})
+        if outcome.get("optionId") == "allow":
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+                "sessionId": "acp-perm-1",
+                "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "allowed"}}}}
+            }}}})
+        send({{"jsonrpc": "2.0", "id": pending_prompt_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+                log_path = log_path.to_string_lossy()
+            ),
+        );
+
+        let adapter = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_agy.to_string_lossy(),
+        ));
+        adapter.set_env_override_for_test(Some(acp_test_env(root)));
+
+        // 1) Read-only -> plan mode, no --dangerously-skip-permissions, denies permission (empty reply ok).
+        let res_ro = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-ro", "", json!({"permission": "read-only"})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_ro.state, "completed");
+
+        // 3) Full-access default -> auto mode, --dangerously-skip-permissions, allows permission.
+        api.clear();
+        let res_fa = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-fa", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_fa.state, "completed");
+        assert_eq!(
+            lock_unpoisoned(&api.state).checkpoints.last().unwrap()["final_text"],
+            "allowed"
+        );
+
+        let entries: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let modes: Vec<&str> = entries
+            .iter()
+            .filter_map(|e| e.get("mode").and_then(Value::as_str))
+            .collect();
+        assert_eq!(modes, vec!["plan", "auto"]);
+        let decisions: Vec<&str> = entries
+            .iter()
+            .filter_map(|e| e.get("decision").and_then(Value::as_str))
+            .collect();
+        assert_eq!(decisions, vec!["deny", "allow"]);
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn acp_cancel_sends_notification_and_terminates_unresponsive_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let cancel_log = root.join("cancel-seen.txt");
+
+        let fake_clean = write_fake_agy(
+            &root.join("fake-agy-acp-cancel-clean"),
+            &format!(
+                r#"
+import json, sys
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+active_prompt = None
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "acp-c-1"}}}})
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    elif method == "session/prompt":
+        active_prompt = req_id
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": "acp-c-1",
+            "update": {{"sessionUpdate": "tool_call", "toolCallId": "tc-1", "name": "run_command", "status": "in_progress"}}
+        }}}})
+    elif method == "session/cancel":
+        with open({cancel_log:?}, "w") as fh:
+            fh.write("cancelled")
+        if active_prompt is not None:
+            send({{"jsonrpc": "2.0", "id": active_prompt, "result": {{"stopReason": "cancelled"}}}})
+"#,
+                cancel_log = cancel_log.to_string_lossy()
+            ),
+        );
+
+        let adapter = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_clean.to_string_lossy(),
+        ));
+        adapter.set_env_override_for_test(Some(acp_test_env(root)));
+        {
+            let mut st = lock_unpoisoned(&api.state);
+            st.cancel_on_seq = Some(2);
+            st.cancel_reason = "User requested stop".to_owned();
+        }
+        let res = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-cancel-1", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.state, "cancelled");
+        assert_eq!(fs::read_to_string(&cancel_log).unwrap(), "cancelled");
+        assert_eq!(adapter.acp_pool.len(), 0);
+
+        // Unresponsive child ignoring session/cancel is killed after cancel grace.
+        let pid_file = root.join("stuck-pid.txt");
+        let fake_stuck = write_fake_agy(
+            &root.join("fake-agy-acp-cancel-stuck"),
+            &format!(
+                r#"
+import json, os, sys, time
+
+with open({pid_file:?}, "w") as fh:
+    fh.write(str(os.getpid()))
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "acp-c-2"}}}})
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    elif method == "session/prompt":
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": "acp-c-2",
+            "update": {{"sessionUpdate": "tool_call", "toolCallId": "tc-2", "name": "run_command", "status": "in_progress"}}
+        }}}})
+        time.sleep(60)
+"#,
+                pid_file = pid_file.to_string_lossy()
+            ),
+        );
+        let api2 = MockWorkerApi::new();
+        {
+            let mut st = lock_unpoisoned(&api2.state);
+            st.cancel_on_seq = Some(2);
+            st.cancel_reason = "Force stop".to_owned();
+        }
+        let adapter2 = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_stuck.to_string_lossy(),
+        ));
+        adapter2.set_env_override_for_test(Some(acp_test_env(root)));
+        adapter2.set_acp_cancel_grace_for_test(Some(Duration::from_millis(150)));
+        let res2 = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api2),
+            default_turn("a-cancel-2", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter2),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res2.state, "cancelled");
+        let stuck_pid: i64 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        wait_pids_dead(&[stuck_pid], Duration::from_secs(5));
+        assert_eq!(adapter2.acp_pool.len(), 0);
+    }
+
+    #[test]
+    fn acp_auth_required_and_quota_banner_fail_and_large_line_parses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+
+        // 1) Auth required (-32000 on session/new) fails fast with SSH hint.
+        let fake_auth = write_fake_agy(
+            &root.join("fake-agy-acp-auth"),
+            r#"
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}}), flush=True)
+    elif msg.get("method") == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": "Authentication required"}}), flush=True)
+"#,
+        );
+        let api_auth = MockWorkerApi::new();
+        let adapter_auth = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_auth.to_string_lossy(),
+        ));
+        let mut ssh_env = HashMap::new();
+        ssh_env.insert("PATH".to_owned(), std::env::var("PATH").unwrap_or_default());
+        ssh_env.insert("HOME".to_owned(), root.to_string_lossy().into_owned());
+        ssh_env.insert(
+            "SSH_CONNECTION".to_owned(),
+            "10.0.0.1 12345 10.0.0.2 22".to_owned(),
+        );
+        adapter_auth.set_env_override_for_test(Some(ssh_env));
+        let res_auth = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api_auth),
+            default_turn("a-auth", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter_auth),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_auth.state, "failed");
+        let summary_auth = lock_unpoisoned(&api_auth.state).checkpoints.last().unwrap()["summary"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(summary_auth.contains("Authentication required"));
+        assert!(summary_auth.contains("SSH session detected"));
+
+        // 2) Quota banner without tool/usage fails turn with stripped message.
+        let fake_quota = write_fake_agy(
+            &root.join("fake-agy-acp-quota"),
+            r#"
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "acp-q-1"}}), flush=True)
+    elif m in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "acp-q-1",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n⚠ Individual quota reached. Resets in 1h54m25s.\n"}}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}}), flush=True)
+"#,
+        );
+        let api_q = MockWorkerApi::new();
+        let adapter_q = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_quota.to_string_lossy(),
+        ));
+        adapter_q.set_env_override_for_test(Some(acp_test_env(root)));
+        let res_q = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api_q),
+            default_turn("a-quota", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter_q),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_q.state, "failed");
+        assert_eq!(
+            lock_unpoisoned(&api_q.state).checkpoints.last().unwrap()["summary"],
+            "Individual quota reached. Resets in 1h54m25s."
+        );
+        assert_eq!(adapter_q.acp_pool.len(), 0);
+
+        // 3) Large >300 KiB ACP JSON-RPC line parses completely while raw_frames stay capped <= 256 KiB.
+        let fake_big = write_fake_agy(
+            &root.join("fake-agy-acp-big"),
+            r#"
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "acp-big-1"}}), flush=True)
+    elif m in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "acp-big-1",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "B" * 330000}}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}}), flush=True)
+"#,
+        );
+        let api_big = MockWorkerApi::new();
+        let adapter_big = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_big.to_string_lossy(),
+        ));
+        adapter_big.set_env_override_for_test(Some(acp_test_env(root)));
+        let res_big = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api_big),
+            default_turn("a-big-acp", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter_big),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_big.state, "completed");
+        let st_big = lock_unpoisoned(&api_big.state);
+        assert_eq!(
+            st_big.checkpoints.last().unwrap()["final_text"]
+                .as_str()
+                .unwrap()
+                .len(),
+            330_000
+        );
+        for cp in &st_big.checkpoints {
+            if let Some(frames) = cp.get("raw_frames").and_then(Value::as_array) {
+                for f in frames {
+                    assert!(
+                        f.as_str().unwrap_or("").len() <= MAX_FRAME_LINE_BYTES,
+                        "ACP raw frame must stay capped at 256 KiB"
+                    );
+                }
+            }
+        }
+        adapter_big.shutdown();
     }
 }
