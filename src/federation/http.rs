@@ -573,6 +573,10 @@ fn peer_only_routes(engine: FederationEngine) -> Router {
         .route("/peer/v1/threads/secret", post(peer_thread_secret).layer(DefaultBodyLimit::max(32 * 1024)))
         .route("/peer/v1/pair/ack", post(peer_pair_ack))
         .route(
+            "/peer/v1/threads/withdraw",
+            post(peer_thread_invite).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
             "/peer/v1/threads/invite",
             post(peer_thread_invite).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
@@ -2477,64 +2481,52 @@ async fn withdraw_thread_invitation(
     Path((thread_id, invitation_id)): Path<(String, String)>,
 ) -> FedResult<Json<Value>> {
     let (_lid, tref) = engine.resolve_thread_ref(&thread_id).await?;
-    let mut conn = engine.db.pool().acquire().await?;
-    let inv_row = sqlx::query(
-        "SELECT inviter_address, invitee_address, thread_title, role, status, expires_at, created_at
-         FROM thread_invitations
+    let mut tx = engine.db.begin_write().await?;
+    let role = engine.get_actor_thread_role_tx(&mut tx, &tref, &actor).await?;
+    if tref.home_site != engine.site_id() {
+        let (mid, _) = role.filter(|(_, r)| r.can_admin())
+            .ok_or_else(|| FedError::Forbidden("Thread admin required".into()))?;
+        let op = super::types::ThreadOpPayload {
+            version: super::types::PROTOCOL_VERSION,
+            operation_id: super::types::new_uuid_v4(),
+            origin_site: engine.site_id().to_owned(),
+            destination_site: tref.home_site.clone(),
+            thread: tref,
+            actor: Some(actor.address),
+            membership_id: Some(super::db::parse_uuid(&mid)?),
+            kind: "invitation_withdraw".into(),
+            issued_at: chrono::Utc::now(),
+            body: json!({ "invitation_id": invitation_id }),
+        };
+        let signed = engine.enqueue_peer_op_tx(&mut tx, "/threads/submit", op).await?;
+        tx.commit().await?;
+        let receipt = engine.send_signed_peer_op("/threads/submit", &signed).await?;
+        if receipt.payload.status != "committed" {
+            return Err(FedError::conflict("Withdrawal not confirmed by home"));
+        }
+        return Ok(Json(json!({ "deleted": true })));
+    }
+    let inviter: String = sqlx::query_scalar(
+        "SELECT inviter_address FROM thread_invitations
          WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND invitation_id = $4",
     )
     .bind(engine.site_id())
     .bind(&tref.home_site)
     .bind(&tref.thread_id)
     .bind(&invitation_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some(inv_row) = inv_row else {
-        return Err(FedError::NotFound(format!("Invitation '{invitation_id}' not found")));
-    };
-    let inviter: String = inv_row.try_get("inviter_address")?;
-    let invitee: String = inv_row.try_get("invitee_address")?;
-    let thread_title: String = inv_row.try_get("thread_title")?;
-    let role: String = inv_row.try_get("role")?;
-    let expires_at: Option<String> = inv_row.try_get("expires_at")?;
-    let created_at: String = inv_row.try_get("created_at")?;
-    let role_opt = engine.get_actor_thread_role_tx(&mut conn, &tref, &actor).await?;
-    drop(conn);
-    let is_admin = engine.is_site_admin_async(&actor).await?;
-    let is_thread_admin = role_opt.is_some_and(|(_, r)| r.can_admin());
-    if !is_admin && !is_thread_admin && !inviter.eq_ignore_ascii_case(&actor.address.as_canonical()) {
-        return Err(FedError::Forbidden(
-            "Only the inviter, a thread admin/creator, or a site admin may withdraw an invitation".into(),
-        ));
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| FedError::NotFound(format!("Invitation '{invitation_id}' not found")))?;
+    if !role.is_some_and(|(_, r)| r.can_admin())
+        && !inviter.eq_ignore_ascii_case(&actor.address.as_canonical())
+        && !engine.is_site_admin_tx(&mut tx, &actor).await?
+    {
+        return Err(FedError::Forbidden("Invitation withdrawal requires admin or inviter authority".into()));
     }
-    let now = chrono::Utc::now().to_rfc3339();
-    let upd = sqlx::query(
-        "UPDATE thread_invitations SET status = 'withdrawn', decided_at = $5, updated_at = $5
-         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-           AND invitation_id = $4 AND status = 'pending'",
-    )
-    .bind(engine.site_id())
-    .bind(&tref.home_site)
-    .bind(&tref.thread_id)
-    .bind(&invitation_id)
-    .bind(&now)
-    .execute(engine.db.pool())
-    .await?;
-    if upd.rows_affected() > 0 {
-        engine.publish_invitation_event(&crate::federation::studio_store::InvitationEventNotice {
-            kind: "invitation_updated",
-            invitation_id,
-            thread: tref,
-            thread_title,
-            inviter,
-            invitee,
-            role,
-            status: "withdrawn".to_owned(),
-            expires_at,
-            created_at,
-            updated_at: Some(now),
-        });
-    }
+    let mut pending = super::post_commit::PostCommitEffects::default();
+    engine.withdraw_invitation_tx(&mut tx, &mut pending, &tref, &invitation_id).await?;
+    pending.commit(&engine, tx).await?;
+    engine.notify_outbox();
     Ok(Json(json!({ "deleted": true })))
 }
 

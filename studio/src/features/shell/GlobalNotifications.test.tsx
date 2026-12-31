@@ -229,6 +229,31 @@ describe('GlobalNotifications and Topbar bell workflow', () => {
     expect(narrow.left + narrow.width).toBeLessThanOrEqual(352);
   });
 
+  it('opens dashboard approvals for a wildcard approver without access to the thread', async () => {
+    const hold = {
+      ...makeHold('private', '2026-12-30T10:05:00Z', 'Approve wake'),
+      approvers: ['alice@laptop~*'],
+    };
+    root = createRoot(container);
+    await act(async () => root!.render(
+      <StudioFeatureFlags>
+        <I18nProvider>
+          <StudioProvider initialBootstrap={{
+            viewer: 'alice@laptop~1', isSiteAdmin: false, sites: INITIAL_SITES,
+            identities: INITIAL_IDENTITIES, projects: [], threads: [], executionHolds: [hold],
+          }}>
+            <Topbar />
+            <StateProbe />
+          </StudioProvider>
+        </I18nProvider>
+      </StudioFeatureFlags>,
+    ));
+    const notification = container.querySelector<HTMLButtonElement>('.cb-global-notif-card-hit');
+    expect(notification).not.toBeNull();
+    await act(async () => notification!.click());
+    expect(container.querySelector('[data-testid="probe-expanded"]')?.textContent).toBe('approvals');
+  });
+
   it('replaces the Earth icon with a Bell icon showing unhandled count and expands the Dashboard module on click', async () => {
     const posts = [makeMentionPost(1, '2026-12-30T10:00:00Z', 'Please review the timing report @alice@laptop')];
     const thread = makeThreadWithMentions(posts);

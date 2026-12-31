@@ -15,6 +15,19 @@ import {
 } from './studioPermissions';
 import { computeWakePlan, parseIdentityAddress } from './wakePlan';
 
+// Mirror Address::matches_acl_pattern for the viewer's actionable count.
+function matchesApprover(viewer: string, pattern: string) {
+  const acl = pattern.trim().toLowerCase();
+  if (acl === '*') return true;
+  const match = /^([^@]+)@([^@~]+)(?:~([^@~]+))?$/.exec(acl);
+  if (!match) return false;
+  const { name, site, uuid } = parseIdentityAddress(viewer.toLowerCase());
+  const [, user, host, id] = match;
+  if (host!.endsWith('*') ? !site.startsWith(host!.slice(0, -1)) : host !== site) return false;
+  if (id && id !== '*') return id === uuid;
+  return Boolean(id) === Boolean(uuid) && (user === '*' || user === name);
+}
+
 export interface ViewerAttentionSummary {
   visiblePendingHolds: { hold: ExecutionGateHold; thread?: Thread }[];
   actionablePendingHolds: { hold: ExecutionGateHold; thread?: Thread }[];
@@ -224,7 +237,7 @@ export function useStudioDerived({
       const out: { hold: ExecutionGateHold; thread?: Thread }[] = [];
       for (const hold of pendingHoldsIndex.pending) {
         if (hold.accountBorrow) {
-          if (targetIsAdmin || hold.approvers?.some((a) => sameIdentity(a, target))) out.push({ hold });
+          if (targetIsAdmin || hold.approvers?.some((a) => matchesApprover(target, a))) out.push({ hold });
           continue;
         }
         const thread = threads.find((t) => matchesThreadIdentity(t, hold));
@@ -238,7 +251,7 @@ export function useStudioDerived({
           ).canRead
         ) {
           out.push({ hold, thread });
-        } else if (targetIsAdmin || hold.approvers?.some((a) => sameIdentity(a, target))) {
+        } else if (targetIsAdmin || hold.approvers?.some((a) => matchesApprover(target, a))) {
           // An agent approver may have no access to the originating thread.
           out.push({ hold });
         }
@@ -267,7 +280,7 @@ export function useStudioDerived({
           return true;
         }
       }
-      if (hold.approvers?.length) return hold.approvers.some((a) => sameIdentity(a, target));
+      if (hold.approvers?.length) return hold.approvers.some((a) => matchesApprover(target, a));
       const thread = threads.find((t) => matchesThreadIdentity(t, hold));
       return Boolean(
         thread &&

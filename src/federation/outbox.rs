@@ -3,6 +3,7 @@
 //! Dispatches signed `ThreadOpPayload` requests to pinned peer sites over SPIFFE mTLS
 //! and verifies signed `ThreadReceiptPayload` responses (`chobits/thread-receipt/v3`).
 
+use super::post_commit::PostCommitEffects;
 use crate::federation::FederationEngine;
 use crate::federation::crypto::{extract_raw_json_member, verify_signed_thread_receipt_verbatim};
 use crate::federation::db::{dt_to_ms, parse_uuid, to_json};
@@ -398,70 +399,25 @@ impl FederationEngine {
                 }
                 OutboxDispatchOutcome::PendingRetry(Some(receipt))
             }
-            Ok(receipt) if receipt.payload.status == "rejected" => {
-                if let Ok(receipt_json) = to_json(&receipt) {
-                    let msg = receipt
-                        .payload
-                        .result
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("rejected by peer")
-                        .to_owned();
-                    if let Ok(mut tx) = self.db.begin_write().await {
-                        let _ = sqlx::query(
-                            "UPDATE peer_outbox
-                             SET status = 'failed_permanent', receipt_json = $2, last_error = $3, updated_at = $4
-                             WHERE id = $1",
-                        )
-                        .bind(item.id.to_string())
-                        .bind(&receipt_json)
-                        .bind(&msg)
-                        .bind(dt_to_ms(Utc::now()))
-                        .execute(&mut *tx)
-                        .await;
-                        let _ = self
-                            .release_outbox_blob_holds_tx(&mut *tx, item.operation_id)
-                            .await;
-                        let (needs_admit, inv_events) = self
-                            .apply_outbox_receipt_tx(&mut *tx, item, &signed.payload, &receipt)
-                            .await
-                            .unwrap_or_default();
-                        if tx.commit().await.is_ok() {
-                            for ev in &inv_events {
-                                self.publish_invitation_event(ev);
-                            }
-                            if needs_admit {
-                                self.notify_wake_admission();
-                            }
-                        }
-                    }
-                }
-                OutboxDispatchOutcome::FailedPermanent(Some(receipt))
-            }
             Ok(receipt) => {
-                if let Ok(receipt_json) = to_json(&receipt)
-                    && let Ok(mut tx) = self.db.begin_write().await
-                {
-                    let _ = self
-                        .mark_outbox_delivered(&mut *tx, item.id, &receipt_json)
-                        .await;
-                    let _ = self
-                        .release_outbox_blob_holds_tx(&mut *tx, item.operation_id)
-                        .await;
-                    let (needs_admit, inv_events) = self
-                        .apply_outbox_receipt_tx(&mut *tx, item, &signed.payload, &receipt)
-                        .await
-                        .unwrap_or_default();
-                    if tx.commit().await.is_ok() {
-                        for ev in &inv_events {
-                            self.publish_invitation_event(ev);
-                        }
-                        if needs_admit {
-                            self.notify_wake_admission();
-                        }
+                if let Err(err) = self.persist_terminal_receipt(item, &signed.payload, &receipt).await {
+                    tracing::warn!(%err, operation_id = %item.operation_id, "failed to persist peer receipt");
+                    let retry = async {
+                        let mut tx = self.db.begin_write().await?;
+                        self.schedule_outbox_retry(&mut tx, item.id, item.attempts, "receipt persistence failed").await?;
+                        tx.commit().await?;
+                        Ok::<_, FedError>(())
+                    }.await;
+                    if let Err(err) = retry {
+                        tracing::warn!(%err, "failed to schedule receipt retry");
                     }
+                    return OutboxDispatchOutcome::PendingRetry(None);
                 }
-                OutboxDispatchOutcome::Delivered(receipt)
+                if receipt.payload.status == "rejected" {
+                    OutboxDispatchOutcome::FailedPermanent(Some(receipt))
+                } else {
+                    OutboxDispatchOutcome::Delivered(receipt)
+                }
             }
             Err(FedError::BadRequest(msg))
             | Err(FedError::Forbidden(msg))
@@ -693,18 +649,53 @@ impl FederationEngine {
         Ok((delivered, retried, failed))
     }
 
-    async fn apply_outbox_receipt_tx(
+    async fn persist_terminal_receipt(
         &self,
-        tx: &mut SqliteConnection,
         item: &OutboxRow,
         op: &ThreadOpPayload,
         receipt: &SignedThreadReceipt,
-    ) -> FedResult<(bool, Vec<crate::federation::studio_store::InvitationEventNotice>)> {
+    ) -> FedResult<()> {
+        let receipt_json = to_json(receipt)?;
+        let mut tx = self.db.begin_write().await?;
+        let mut pending = PostCommitEffects::default();
+        if receipt.payload.status == "rejected" {
+            let msg = receipt.payload.result.get("error").and_then(Value::as_str)
+                .unwrap_or("rejected by peer");
+            sqlx::query(
+                "UPDATE peer_outbox
+                 SET status = 'failed_permanent', receipt_json = $2, last_error = $3, updated_at = $4
+                 WHERE id = $1",
+            )
+            .bind(item.id.to_string())
+            .bind(receipt_json)
+            .bind(msg)
+            .bind(dt_to_ms(Utc::now()))
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            self.mark_outbox_delivered(&mut tx, item.id, &receipt_json).await?;
+        }
+        self.release_outbox_blob_holds_tx(&mut tx, item.operation_id).await?;
+        let admit = self.apply_outbox_receipt_tx(&mut tx, &mut pending, item, op, receipt).await?;
+        pending.commit(self, tx).await?;
+        if admit {
+            self.notify_wake_admission();
+        }
+        Ok(())
+    }
+
+    async fn apply_outbox_receipt_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        pending: &mut PostCommitEffects,
+        item: &OutboxRow,
+        op: &ThreadOpPayload,
+        receipt: &SignedThreadReceipt,
+    ) -> FedResult<bool> {
         let now_str = Utc::now().to_rfc3339();
         let now_ms = dt_to_ms(Utc::now());
         let status = receipt.payload.status.as_str();
         let mut needs_admit = false;
-        let mut inv_events = Vec::new();
 
         if status == "committed" {
             let committed_seq = receipt.payload.result.get("seq").and_then(Value::as_i64);
@@ -758,11 +749,10 @@ impl FederationEngine {
             {
                 let new_st = if decision == "accept" { "accepted" } else { "declined" };
                 let mid = receipt.payload.result.get("membership_id").and_then(Value::as_str);
-                let updated = sqlx::query(
+                for row in sqlx::query(
                     "UPDATE thread_invitations
                      SET status = $5, decided_at = $6, membership_id = COALESCE($7, membership_id), updated_at = $6
-                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND invitation_id = $4
-                     RETURNING thread_title, inviter_address, invitee_address, role, expires_at, created_at",
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND invitation_id = $4 RETURNING *",
                 )
                 .bind(self.site_id())
                 .bind(&item.home_site)
@@ -771,25 +761,10 @@ impl FederationEngine {
                 .bind(new_st)
                 .bind(&now_str)
                 .bind(mid)
-                .fetch_optional(&mut *tx)
-                .await?;
-                if let Some(r) = updated {
-                    inv_events.push(crate::federation::studio_store::InvitationEventNotice {
-                        kind: "invitation_updated",
-                        invitation_id: inv_id.to_owned(),
-                        thread: ThreadRef {
-                            home_site: item.home_site.clone(),
-                            thread_id: item.thread_id.clone(),
-                        },
-                        thread_title: r.try_get("thread_title")?,
-                        inviter: r.try_get("inviter_address")?,
-                        invitee: r.try_get("invitee_address")?,
-                        role: r.try_get("role")?,
-                        status: new_st.to_owned(),
-                        expires_at: r.try_get("expires_at")?,
-                        created_at: r.try_get("created_at")?,
-                        updated_at: Some(now_str.clone()),
-                    });
+                .fetch_all(&mut *tx)
+                .await?
+                {
+                    pending.invitation(row)?;
                 }
             }
 
@@ -1004,7 +979,7 @@ impl FederationEngine {
         {
             let _ = status;
         }
-        Ok((needs_admit, inv_events))
+        Ok(needs_admit)
     }
 
     pub(crate) async fn settle_idempotency_key_tx(

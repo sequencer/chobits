@@ -5,9 +5,9 @@ import { expect, it, vi } from 'vitest';
 import { INITIAL_IDENTITIES, INITIAL_THREADS } from '../__tests__/fixtures';
 import { I18nProvider } from '../i18n';
 import * as api from './httpClient';
-import { useStudioSelector } from './studioContext';
+import { useStudioActions, useStudioSelector } from './studioContext';
 import { StudioProvider } from './studioStore';
-import { normalizeExecutionHold } from './wireAdapters';
+import { normalizeExecutionHold, normalizeRunFromWire } from './wireAdapters';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -60,6 +60,74 @@ it('coalesces hold events and updates global approvals and invitations without r
     });
     expect(container.textContent).toBe('0');
     expect(full).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => root.unmount());
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  }
+});
+
+function Probe() {
+  const decide = useStudioActions().decideExecutionHold;
+  const run = useStudioSelector((s) => s.threads[0]?.items.find((item) => item.type === 'run'));
+  return <>
+    <button onClick={() => void decide('A', 'release')} />
+    <span>{run?.status}/{run?.deliveryStage}</span>
+    <Count />
+  </>;
+}
+
+it.each(['hold', 'invitation', 'run'])('preserves live %s state across delayed responses', async (scenario) => {
+  const viewer = 'alice@laptop';
+  const run = normalizeRunFromWire({ runId: 'r', status: 'queued' });
+  const thread = { ...INITIAL_THREADS[0]!, items: [run] };
+  const bootstrap = {
+    viewer, preferences: { locale: 'en' as const }, sites: [], projects: [],
+    identities: INITIAL_IDENTITIES, threads: [thread], invitations: [],
+    executionHolds: [normalizeExecutionHold({ id: 'A', approvers: [viewer] })],
+  };
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  vi.useFakeTimers();
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json([]));
+  const stream = vi.spyOn(api, 'openStudioEventStream').mockReturnValue(() => {});
+  let finish!: () => void;
+  vi.spyOn(api, 'fetchStudioBootstrap').mockImplementation(() => new Promise((resolve) => {
+    finish = () => resolve({ ...bootstrap, executionHolds: [] });
+  }));
+  vi.spyOn(api, 'apiDecideExecutionHold').mockResolvedValue({
+    hold: normalizeExecutionHold({ id: 'A', status: 'released' }),
+  });
+  vi.spyOn(api, 'apiGetThread').mockResolvedValue(thread);
+  vi.spyOn(api, 'apiListGateHolds').mockResolvedValue([
+    normalizeExecutionHold({ id: 'B', approvers: [viewer] }),
+  ]);
+  try {
+    await act(async () => root.render(
+      <I18nProvider>
+        <StudioProvider session={{ viewer, sessionKey: 'race', isSiteAdmin: false, bootstrap }}>
+          <Probe />
+        </StudioProvider>
+      </I18nProvider>,
+    ));
+    const emit = stream.mock.calls[0]![0];
+    if (scenario === 'run') {
+      for (const status of ['held', 'waiting', 'running']) {
+        await act(async () => emit({ type: 'run_updated', payload: { threadId: thread.id, runId: 'r', status } }));
+        expect(container.querySelector('span')?.textContent).toBe(status === 'running' ? 'running/running' : 'running/queued');
+      }
+      return;
+    }
+    await act(async () => container.querySelector('button')!.click());
+    expect(finish).toBeDefined();
+    await act(async () => {
+      if (scenario === 'hold') emit({ type: 'hold_created', payload: { holdId: 'B' } });
+      else emit({ type: 'invitation_created', payload: { invitationId: 'i', invitee: viewer } });
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(container.querySelector('output')?.textContent).toBe('1');
+    await act(async () => finish());
+    expect(container.querySelector('output')?.textContent).toBe('1');
   } finally {
     await act(async () => root.unmount());
     vi.useRealTimers();

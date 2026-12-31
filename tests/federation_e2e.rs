@@ -991,6 +991,23 @@ async fn e2e_two_site_human_invite_folded_source_attachment_and_isolation() {
     let home_tid = thread["threadId"].as_str().unwrap().to_owned();
     let tref = ThreadRef::new("site-a", &home_tid).unwrap();
 
+    let withdrawn = site_a.create_invitation(&alice, &home_tid, CreateInvitationReq {
+        invitee: bob.address.as_canonical(), role: "talk".into(), expires_at: None,
+        disclose_history_confirmed: true,
+    }).await.unwrap();
+    let id = withdrawn["invitationId"].as_str().unwrap();
+    wait_until(Duration::from_secs(5), || async {
+        site_b.list_invitations_for_actor(&bob).await.unwrap().iter()
+            .any(|inv| inv["invitationId"] == id && inv["status"] == "pending")
+    }).await;
+    reqwest::Client::new().delete(format!("{url_a}/api/v1/threads/{home_tid}/invitations/{id}"))
+        .header("x-auth-issuer", "iss").header("x-auth-subject", "alice")
+        .send().await.unwrap().error_for_status().unwrap();
+    wait_until(Duration::from_secs(5), || async {
+        site_b.list_invitations_for_actor(&bob).await.unwrap().iter()
+            .any(|inv| inv["invitationId"] == id && inv["status"] == "withdrawn")
+    }).await;
+
     // Invite Bob on site-b and accept.
     let (_inv_id, b_local_id) =
         invite_and_accept_remote(&site_a, &alice, &home_tid, &site_b, &bob, "talk").await;

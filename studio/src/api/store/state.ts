@@ -1,3 +1,4 @@
+import { createApprovalWrites } from '../approvalWrites';
 import { useBrowserTheme } from '../../lib/browserPreferences';
 import { useMemo, useReducer, useState } from 'react';
 import type {
@@ -160,8 +161,8 @@ export function useStudioState(seedBootstrap: Partial<StudioBootstrapResponse>, 
     setEditorWordWrapState, setCompareSideBySideState, setComposerAttachmentsByThread, setReplyTargetByThread,
     setComposerQuotesByThread, setComposerQuoteModeByThread, setComposerFocusRequestByThread, setSkippedWakeByThread, setWikiByProject,
     setActiveWikiSlugByProject, setWikiDraftMode, setWikiDraftGroup, setWikiDraftTitle, setWikiDraftBody,
-    setUserPinnedByViewer, setCollapsedProjectsByViewer, setUserThreadDraftsByViewer, setExecutionHolds,
-    setInvitations, setCompletionModel, setExecutionGatePolicy, setIdentityPopoverState, setSiteConsoleOpenState,
+    setUserPinnedByViewer, setCollapsedProjectsByViewer, setUserThreadDraftsByViewer, ...createApprovalWrites(setExecutionHolds, setInvitations),
+    setCompletionModel, setExecutionGatePolicy, setIdentityPopoverState, setSiteConsoleOpenState,
     setNewThreadModalOpen, setNewThreadDefaultProjectId, setSpawnAgentModalOpen, setSpawnAgentOriginThreadId,
     setLastAgentRename, setNewProjectModalOpenState,
   }), []);

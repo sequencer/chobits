@@ -1,4 +1,5 @@
-import { normalizeExecutionHold, normalizeUsage } from './wireAdapters';
+import type { StudioUpdates } from './store/state';
+import { normalizeExecutionHold, normalizeRunState, normalizeUsage } from './wireAdapters';
 import { useCallback, useEffect, useRef, type Dispatch, type SetStateAction } from 'react';
 import type {
   ApprovalHistoryItem,
@@ -41,7 +42,8 @@ export interface UseStudioEventStreamInput {
   session: AuthenticatedSession | undefined;
   shouldLoadInitialWorkspace: boolean;
   initialThreadId: string;
-  applyBootstrap: (data: StudioBootstrapResponse) => void;
+  beginApprovalRead: StudioUpdates['beginApprovalRead'];
+  applyBootstrap: (data: StudioBootstrapResponse, approvals: ReturnType<StudioUpdates['beginApprovalRead']>) => void;
   onSessionSwitch?: (nextBootstrap: StudioBootstrapResponse) => void;
   loadThreadWorkspace: (threadId: string, force?: boolean) => Promise<void>;
   loadThreadRepositories: (threadId: string, force?: boolean) => Promise<void>;
@@ -68,6 +70,7 @@ export function useStudioEventStream({
   session,
   shouldLoadInitialWorkspace,
   initialThreadId,
+  beginApprovalRead,
   applyBootstrap,
   onSessionSwitch,
   loadThreadWorkspace,
@@ -93,24 +96,26 @@ export function useStudioEventStream({
     if (!isLiveSession || !session) return undefined;
     let cancelled = false;
 
-    const handleBootstrapSnapshot = (data: StudioBootstrapResponse) => {
+    const handleBootstrapSnapshot = (data: StudioBootstrapResponse, approvals = beginApprovalRead()) => {
       if (cancelled) return;
       if (data.viewer && !sameIdentity(data.viewer, session.viewer) && onSessionSwitch) {
         onSessionSwitch(data);
         return;
       }
-      applyBootstrap(data);
+      applyBootstrap(data, approvals);
     };
 
     const recovery = createStreamRecovery({
       onRestoring: setStreamReconnecting,
       refreshHolds: async () => {
+        const approvals = beginApprovalRead();
         const holds = await api.apiListGateHolds('pending');
-        if (!cancelled) setExecutionHolds(holds);
+        if (!cancelled) approvals.setExecutionHolds(holds);
       },
       refreshAll: async () => {
+        const approvals = beginApprovalRead();
         const data = await api.fetchStudioBootstrap();
-        handleBootstrapSnapshot(data);
+        handleBootstrapSnapshot(data, approvals);
       },
       refreshThread: async (threadId) => {
         const next = await api.apiGetThread(threadId);
@@ -219,7 +224,7 @@ export function useStudioEventStream({
       }
 
       if (evt.type === 'run_updated' && innerPayload && typeof innerPayload === 'object') {
-        const ru = innerPayload as Partial<ThreadRunItem> & {
+        const raw = innerPayload as Partial<ThreadRunItem> & {
           threadId?: string;
           homeSite?: string;
           streamPreview?: string | null;
@@ -227,6 +232,7 @@ export function useStudioEventStream({
           firstActivitySeq?: number;
           activityDelta?: ThreadRunItem['events'];
         };
+        const ru = raw.status === undefined ? raw : { ...raw, ...normalizeRunState(raw) };
         const targetThreadId = ru.threadId ?? eventThreadId;
         const targetHomeSite = ru.homeSite ?? eventHomeSite;
         const matchedThread = read().threads.find((th) => matchThread(th, targetThreadId, targetHomeSite));
@@ -289,7 +295,7 @@ export function useStudioEventStream({
             }),
           );
         }
-        if (!matchedRun || activityGap || (ru.status !== undefined && ru.status !== 'running') || ru.hopBudgetPaused) {
+        if (!matchedRun || activityGap || (raw.status !== undefined && raw.status !== 'running') || ru.hopBudgetPaused) {
           recovery.refresh(matchedThread?.id);
         }
         return;
@@ -602,6 +608,7 @@ export function useStudioEventStream({
       closeSse();
     };
   }, [
+    beginApprovalRead,
     applyBootstrap,
     initialThreadId,
     isLiveSession,

@@ -30,6 +30,7 @@ pub mod worker_api;
 pub mod workspace_fs;
 
 pub mod gate;
+mod post_commit;
 pub mod grants;
 pub mod http;
 pub mod internal_rpc;
@@ -1947,28 +1948,11 @@ impl FederationEngine {
                 .ok()
                 .flatten()
                 .is_some(),
-            EventAudience::ThreadOrUsers {
-                thread,
-                addresses,
-                include_site_admins,
-            } => {
-                let target_canon = actor.address.as_canonical();
-                if addresses.iter().any(|a| {
-                    a.eq_ignore_ascii_case(&target_canon)
-                        || Address::from_str(a)
-                            .ok()
-                            .is_some_and(|parsed| parsed.same_account_id(&actor.address))
-                }) {
-                    return true;
-                }
-                if *include_site_admins && self.is_site_admin_async(actor).await.unwrap_or(false) {
-                    return true;
-                }
-                self.get_actor_thread_role_pool(thread, actor)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some()
+            EventAudience::Hold { thread, approvers, requester } => {
+                let Ok(requester) = Address::from_str(requester) else { return false };
+                let Ok(mut conn) = self.db.pool().acquire().await else { return false };
+                let admin = self.is_site_admin_tx(&mut conn, actor).await.unwrap_or(false);
+                self.hold_visible_tx(&mut conn, actor, admin, thread, approvers, &requester).await.unwrap_or(false)
             }
             EventAudience::Project(project_id) => self
                 .get_project_permission_pool(project_id, actor)

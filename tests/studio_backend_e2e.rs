@@ -1132,7 +1132,7 @@ async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() 
             access_mode: "mesh".into(),
             allow: vec![alice.address.as_canonical()],
             hold: vec![bob_hold.address.as_canonical()],
-            approvers: vec![admin.address.as_canonical()],
+            approvers: vec!["alice@ctx-site~*".into()],
             sharable: false,
             unmatched_action: "reject".into(),
         })
@@ -1222,7 +1222,7 @@ async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() 
     complete_turn(&worker_client, &c2, "s-ctx-1", "Reviewed.", "Done").await;
 
     // 3. Bob (hold-tier) mentions @helper -> creates pending hold in `execution_holds` -> admin releases!
-    let mut events = studio_stream(&engine, "sub-admin").await;
+    let mut events = studio_stream(&engine, "sub-alice").await;
     engine
         .submit_studio_post(
             &bob_hold,
@@ -1237,7 +1237,7 @@ async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() 
         .await
         .unwrap();
     let pending = engine
-        .list_execution_holds(&admin, Some("pending"))
+        .list_execution_holds(&alice, Some("pending"))
         .await
         .unwrap();
     assert_eq!(pending.len(), 1);
@@ -1285,6 +1285,29 @@ async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() 
         .unwrap()
         .expect("released hold should admit wake");
     complete_turn(&worker_client, &c3, "s-ctx-1", "Done for bob.", "Done").await;
+
+    // A held run expiring also updates thread readers, separately from the hold ACL.
+    let mut events = studio_stream(&engine, "sub-bob").await;
+    engine.submit_studio_post(
+        &bob_hold,
+        &thread_id,
+        SubmitPostReq {
+            body: Some(format!("@{} expires", helper_addr.as_canonical())),
+            ..Default::default()
+        },
+        None,
+        0,
+    ).await.unwrap();
+    let held = next_payload(&mut events, "run_updated").await;
+    assert_eq!(held["status"], "held");
+    sqlx::query("UPDATE execution_holds SET expires_at = 0 WHERE status = 'pending'")
+        .execute(engine.db.pool()).await.unwrap();
+    engine.materialize_due_expirations(chobits::federation::worker_api::ExpiryScope::All)
+        .await.unwrap();
+    let expired = next_payload(&mut events, "run_updated").await;
+    assert_eq!(expired["runId"], held["runId"]);
+    assert_eq!(expired["status"], "expired");
+    drop(events);
 
     // 4. Evicting helper cancels its queued turn cleanly.
     engine

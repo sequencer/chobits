@@ -305,14 +305,7 @@ export function normalizeUsage(raw: unknown): ThreadRunItem['usage'] {
   return usage;
 }
 
-export function normalizeRunFromWire(raw: unknown): ThreadRunItem {
-  const obj = isRecord(raw) ? raw : {};
-  const runId =
-    typeof obj.runId === 'string' && obj.runId
-      ? obj.runId
-      : typeof obj.id === 'string' && obj.id
-        ? obj.id
-        : 'run-unknown';
+export function normalizeRunState(obj: { status?: unknown; deliveryStage?: unknown }) {
   const rawStatus = obj.status;
   const deliveryStage: ThreadRunItem['deliveryStage'] =
     obj.deliveryStage === 'queued' || obj.deliveryStage === 'claimed' || obj.deliveryStage === 'running' || obj.deliveryStage === 'reconciling'
@@ -326,6 +319,18 @@ export function normalizeRunFromWire(raw: unknown): ThreadRunItem {
             : rawStatus === 'running'
               ? 'running'
               : undefined;
+  return { status: normalizeRunStatus(rawStatus), deliveryStage };
+}
+
+export function normalizeRunFromWire(raw: unknown): ThreadRunItem {
+  const obj = isRecord(raw) ? raw : {};
+  const runId =
+    typeof obj.runId === 'string' && obj.runId
+      ? obj.runId
+      : typeof obj.id === 'string' && obj.id
+        ? obj.id
+        : 'run-unknown';
+  const { status, deliveryStage } = normalizeRunState(obj);
   return {
     type: 'run',
     id: typeof obj.id === 'string' && obj.id ? obj.id : runId,
@@ -336,7 +341,7 @@ export function normalizeRunFromWire(raw: unknown): ThreadRunItem {
     ...(typeof obj.hopDepth === 'number' ? { hopDepth: obj.hopDepth } : {}),
     agent: typeof obj.agent === 'string' ? obj.agent : '',
     triggeredBySeq: typeof obj.triggeredBySeq === 'number' ? obj.triggeredBySeq : 0,
-    status: normalizeRunStatus(rawStatus),
+    status,
     ...(deliveryStage ? { deliveryStage } : {}),
     ...(typeof obj.turnStatus === 'string' ? { turnStatus: obj.turnStatus } : {}),
     ...(typeof obj.attemptStatus === 'string' ? { attemptStatus: obj.attemptStatus } : {}),

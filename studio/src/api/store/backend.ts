@@ -169,14 +169,15 @@ export function useStudioBackend(
     }
   }, [connected, observeServiceError, updates]);
 
-  const applyBootstrap = useCallback((data: StudioBootstrapResponse) => {
+  const applyBootstrap = useCallback((data: StudioBootstrapResponse, approvals = updates.beginApprovalRead()) => {
+    const { setExecutionHolds, setInvitations } = approvals;
     const {
       setPeeringEnabled, setAigisOrigin, setBabylonOrigin, setServiceReadiness, setIsSiteAdmin,
       setResourceShares, setApprovalHistory, setWorkerResources,
       setWorkerAccounts, setTeams, setCronjobs, setSecrets, setGitCloneHistory, setThreadRepositoriesByThread, setThemeState, setViewerState, setSites,
       setIdentities, setProjects, setThreads, dispatchNavigation, setActiveThreadId, setFilesByThread,
       setFoldersByThread, setGitByThread, setEditorWordWrapState, setCompareSideBySideState, setWikiByProject,
-      setUserPinnedByViewer, setUserThreadDraftsByViewer, setExecutionHolds, setInvitations,
+      setUserPinnedByViewer, setUserThreadDraftsByViewer,
       setCompletionModel, setExecutionGatePolicy,
     } = updates;
     if (typeof data.peeringEnabled === 'boolean') setPeeringEnabled(data.peeringEnabled);
@@ -270,13 +271,14 @@ export function useStudioBackend(
 
   const refreshBootstrapFromBackend = useCallback(async () => {
     try {
-      applyBootstrap(await api.fetchStudioBootstrap());
+      const approvals = updates.beginApprovalRead();
+      applyBootstrap(await api.fetchStudioBootstrap(), approvals);
     } catch (err) {
       if (!api.parseAuthErrorFromApiError(err)) {
         console.warn('Failed to refresh studio bootstrap:', err);
       }
     }
-  }, [applyBootstrap]);
+  }, [applyBootstrap, updates]);
 
   const reportError = useCallback((message: string) => {
     updates.setActionErrors((prev) => [

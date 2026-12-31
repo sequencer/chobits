@@ -311,7 +311,7 @@ export function collectGlobalNotifications(params: {
       createdAt: hold.createdAt,
       target: thread
         ? { type: 'thread', threadId: thread.id, postSeq: hold.triggerPostSeq }
-        : { type: 'site-console' },
+        : hold.accountBorrow ? { type: 'site-console' } : { type: 'dashboard', pane: 'approvals' },
     });
   }
 

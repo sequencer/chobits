@@ -1,12 +1,12 @@
 //! Multi-account worker slot pool, ephemeral Web CLI-login relay, first-class Teams,
 //! 4-tier local access policy, auto-balancing, and ML-DSA-44 signed federated delegation.
 
+use super::post_commit::PostCommitEffects;
 use crate::federation::FederationEngine;
 use crate::federation::crypto::{
     canonical_hash, extract_raw_json_member, verify_signed_peer_slot_sync_verbatim,
 };
 use crate::federation::db::{dt_to_ms, parse_json, to_json};
-use crate::federation::gate::HoldEventNotice;
 use crate::federation::site_registry::UpsertSiteResource;
 use crate::federation::studio_replay::EventAudience;
 use crate::federation::types::{
@@ -2204,6 +2204,7 @@ impl FederationEngine {
         let now = Utc::now();
         let now_str = dt_to_iso(now);
         let mut tx = self.db.begin_write().await?;
+        let mut pending = PostCommitEffects::default();
         let is_admin = self.is_site_admin_tx(&mut tx, actor).await?;
         let slot = self
             .load_worker_account_row_tx(&mut tx, slot_id)
@@ -2285,21 +2286,19 @@ impl FederationEngine {
 
         // Invalidate pending borrow holds for this slot.
         let slot_res = slot_resource_address(slot_id, self.site_id())?;
-        let inv_rows = sqlx::query(
+        for row in super::post_commit::hold_change!(
             "UPDATE execution_holds
              SET status = 'invalidated', decided_by = $3, decided_at = $4
-             WHERE site_id = $1 AND target_address = $2 AND status = 'pending'
-             RETURNING id, home_site, thread_id, approvers_json, requester_address",
+             WHERE site_id = $1 AND target_address = $2 AND status = 'pending'",
         )
         .bind(self.site_id())
         .bind(slot_res.as_canonical())
         .bind(actor.address.as_canonical())
         .bind(now_ms)
         .fetch_all(&mut *tx)
-        .await?;
-        let mut hold_events = Vec::with_capacity(inv_rows.len());
-        for r in &inv_rows {
-            hold_events.push(HoldEventNotice::invalidated(r)?);
+        .await?
+        {
+            pending.hold(&row)?;
         }
 
         let updated_row = self
@@ -2319,8 +2318,7 @@ impl FederationEngine {
                 now,
             )
             .await?;
-        tx.commit().await?;
-        self.publish_hold_events(&hold_events).await;
+        pending.commit(self, tx).await?;
 
         // Enqueue worker logout command so the worker wipes credentials on disk.
         self.account_pool.enqueue_command(
@@ -2427,6 +2425,7 @@ impl FederationEngine {
         let now = Utc::now();
         let now_ms = dt_to_ms(now);
         let mut tx = self.db.begin_write().await?;
+        let mut pending = PostCommitEffects::default();
         let slot = self
             .load_worker_account_row_tx(&mut tx, slot_id)
             .await?
@@ -2437,7 +2436,7 @@ impl FederationEngine {
             .await?
         {
             SlotAccessDecision::Allow => {
-                tx.commit().await?;
+                pending.commit(self, tx).await?;
                 return Ok(json!({ "status": "already_allowed" }));
             }
             SlotAccessDecision::Reject(reason) => {
@@ -2465,7 +2464,7 @@ impl FederationEngine {
                 && same_account_id(&sender_addr, &actor.address)
             {
                 let existing_id: String = eh.get(0);
-                tx.commit().await?;
+                pending.commit(self, tx).await?;
                 return Ok(json!({
                     "status": "hold_created",
                     "holdId": existing_id,
@@ -2519,7 +2518,7 @@ impl FederationEngine {
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(
+        for row in super::post_commit::hold_change!(
             "INSERT INTO execution_holds (
                 id, site_id, wake_id, home_site, thread_id, trigger_post_seq,
                 target_membership_id, target_address, requester_address,
@@ -2538,25 +2537,13 @@ impl FederationEngine {
         .bind(&hold_reason)
         .bind(&payload_preview)
         .bind(now_ms)
-        .execute(&mut *tx)
-        .await?;
+        .fetch_all(&mut *tx)
+        .await?
+        {
+            pending.hold(&row)?;
+        }
 
-        tx.commit().await?;
-
-        self.publish_studio_event_with_audience(
-            "hold_created",
-            None,
-            None,
-            &json!({
-                "holdId": hold_id,
-                "scope": "account-borrow",
-                "resourceAddress": slot_res_canon,
-            }),
-            EventAudience::users_or_admin(vec![
-                actor.address.as_canonical(),
-                approver.as_canonical(),
-            ]),
-        );
+        pending.commit(self, tx).await?;
 
         Ok(json!({
             "status": "hold_created",
@@ -3968,7 +3955,7 @@ impl FederationEngine {
         let slot_res = slot_resource_address(&payload.slot_id, &payload.origin_site)?;
 
         let mut tx = self.db.begin_write().await?;
-        let mut hold_events: Vec<HoldEventNotice> = Vec::new();
+        let mut pending = PostCommitEffects::default();
         match payload.action.as_str() {
             "revoke" => {
                 sqlx::query(
@@ -3990,19 +3977,18 @@ impl FederationEngine {
                 .execute(&mut *tx)
                 .await?;
 
-                let inv_rows = sqlx::query(
+                for row in super::post_commit::hold_change!(
                     "UPDATE execution_holds
                      SET status = 'invalidated', decided_by = 'peer-revoke', decided_at = $3
-                     WHERE site_id = $1 AND target_address = $2 AND status = 'pending'
-                     RETURNING id, home_site, thread_id, approvers_json, requester_address",
+                     WHERE site_id = $1 AND target_address = $2 AND status = 'pending'",
                 )
                 .bind(self.site_id())
                 .bind(slot_res.as_canonical())
                 .bind(now_ms)
                 .fetch_all(&mut *tx)
-                .await?;
-                for r in &inv_rows {
-                    hold_events.push(HoldEventNotice::invalidated(r)?);
+                .await?
+                {
+                    pending.hold(&row)?;
                 }
             }
             "upsert" => {
@@ -4144,8 +4130,7 @@ impl FederationEngine {
             }
         }
         let has_peer_models = !payload.models.is_empty() || payload.action == "upsert";
-        tx.commit().await?;
-        self.publish_hold_events(&hold_events).await;
+        pending.commit(self, tx).await?;
 
         self.publish_studio_event_with_audience(
             "worker_accounts_updated",

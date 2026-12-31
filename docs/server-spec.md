@@ -552,6 +552,7 @@ authors from any site within their committed records.
 | Path | Sender and operation | Required body or result |
 |---|---|---|
 | `/threads/invite` | Home to invited site | Invitation ID, invitee, inviter, role, title, optional expiry |
+| `/threads/withdraw` | Home to invited site | Signed `invitation_withdraw` with the invitation fields. Persist withdrawn status even if delivery precedes the invitation. A delayed invite cannot reopen a terminal decision. |
 | `/threads/decide` | Invitee site to home | Invitation ID and accept or decline |
 | `/threads/submit` | Member site to home | Proposed post, invitation, membership change, lifecycle change, Fuse action, summary, `reserve_agent`, or run control |
 | `/threads/changes` | Home to member site | Ordered revisions with committed changes, or final revocation for a removed member |
