@@ -140,6 +140,56 @@ describe('PostAttachments inline image, audio, and video rendering', () => {
     expect(document.body.querySelector('.cb-image-lightbox-img')?.getAttribute('src')).toMatch(/^blob:test-media-/);
   });
 
+  it('previews file chips in post order, skips archives and downloads only on confirmation', async () => {
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:preview');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const download = vi.spyOn(httpClient, 'apiDownloadBlob').mockResolvedValue(new Blob(['data']));
+    const save = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const file = (name: string, kind: Attachment['kind'], digit: string): Attachment => ({
+      name, path: name, kind, size: '1 KB', isText: false, sha256: digit.repeat(64), uri: '',
+    });
+    await renderConnected([
+      file('one.png', 'image', '1'),
+      file('archive.zip', 'binary', '2'),
+      file('voice.mp3', 'audio', '3'),
+      file('two.png', 'image', '4'),
+      file('clip.mp4', 'video', '5'),
+    ]);
+
+    const click = async (selector: string) => {
+      await act(async () => {
+        document.querySelector(selector)!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      });
+    };
+    const modal = '.cb-image-lightbox-modal';
+    await click('.cb-att-list > :first-child');
+    expect(document.querySelector(modal + ' img')?.getAttribute('alt')).toBe('one.png');
+    await click('.cb-media-navigation button:first-child');
+    expect(document.querySelector(modal + ' video')).toBeTruthy();
+    await click('.cb-media-navigation button:last-child');
+    await click('.cb-media-navigation button:last-child');
+    expect(document.querySelector(modal + ' audio')).toBeTruthy();
+    await act(async () => {
+      document.querySelector(modal)!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(document.querySelector(modal + ' img')?.getAttribute('alt')).toBe('two.png');
+    expect(save).not.toHaveBeenCalled();
+    await click(modal + ' .cds--modal-footer .cds--btn--primary');
+    expect(download).toHaveBeenLastCalledWith('4'.repeat(64), 'th-42');
+    expect(save).toHaveBeenCalledTimes(1);
+    await click(modal + ' .cds--modal-close');
+
+    await click('.cb-att-list > :nth-child(2)');
+    expect(document.querySelector('.cb-media-navigation')).toBeNull();
+    await click(modal + ' .cds--btn--secondary');
+    expect(download).not.toHaveBeenCalledWith('2'.repeat(64), 'th-42');
+    await click('.cb-att-list > :nth-child(2)');
+    await click(modal + ' .cds--modal-footer .cds--btn--primary');
+    expect(download).toHaveBeenLastCalledWith('2'.repeat(64), 'th-42');
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(document.querySelector(modal)).toBeNull();
+  });
+
   it('defers auto-loading media larger than 32 MiB until the user clicks Load preview', async () => {
     const shaBig = '9'.repeat(64);
     vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:big-video');

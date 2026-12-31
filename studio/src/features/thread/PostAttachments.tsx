@@ -1,7 +1,7 @@
-import { memo, useCallback, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import { memo, useCallback, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Button, InlineLoading, Modal, Tag, Theme } from '@carbon/react';
-import { Code, Download, Image as ImageIcon, Renew, Video, VolumeUp } from '@carbon/icons-react';
+import { ChevronLeft, ChevronRight, Code, Download, Image as ImageIcon, Renew, Video, VolumeUp } from '@carbon/icons-react';
 import { apiDownloadBlob } from '../../api/httpClient';
 import { useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { formatServiceErrorMessage } from '../../api/studioHelpers';
@@ -33,6 +33,7 @@ export interface PostAttachmentsProps {
 }
 
 interface MediaAttachmentEntry {
+  index: number;
   att: Attachment;
   media: SafeMediaInfo;
   blobUrl: string | null;
@@ -43,7 +44,8 @@ interface MediaItemProps {
   entry: MediaAttachmentEntry;
   threadId: string;
   backendConnected: boolean;
-  onOpenLightbox: (att: Attachment, url: string) => void;
+  inModal?: boolean;
+  onOpenLightbox: (index: number) => void;
   onDownload: (att: Attachment) => void;
 }
 
@@ -51,6 +53,7 @@ const MediaAttachmentItem = memo(function MediaAttachmentItem({
   entry,
   threadId,
   backendConnected,
+  inModal,
   onOpenLightbox,
   onDownload,
 }: MediaItemProps) {
@@ -93,6 +96,9 @@ const MediaAttachmentItem = memo(function MediaAttachmentItem({
 
   if (media.kind === 'image') {
     if (status === 'ready' && url) {
+      if (inModal) {
+        return <img ref={containerRef} src={url} alt={att.name} className="cb-image-lightbox-img" onError={onMediaError} />;
+      }
       return (
         <button
           ref={containerRef}
@@ -100,7 +106,7 @@ const MediaAttachmentItem = memo(function MediaAttachmentItem({
           className="cb-image-card"
           title={t('imagePreviewTitle', { name: att.name })}
           aria-label={t('imagePreviewTitle', { name: att.name })}
-          onClick={() => onOpenLightbox(att, url)}
+          onClick={() => onOpenLightbox(entry.index)}
         >
           <img src={url} alt={att.name} className="cb-image-thumb" loading="lazy" onError={onMediaError} />
         </button>
@@ -141,23 +147,25 @@ const MediaAttachmentItem = memo(function MediaAttachmentItem({
         className={`cb-media-card cb-media-card--audio${status === 'error' ? ' is-error' : ''}`}
         data-media-kind="audio"
       >
-        <div className="cb-media-card-bar">
-          <div className="cb-media-card-meta">
-            <VolumeUp size={16} aria-hidden="true" />
-            <span className="cb-att-name" title={att.name}>{att.name}</span>
-            <span className="cb-att-size">{att.size}</span>
+        {!inModal && (
+          <div className="cb-media-card-bar">
+            <div className="cb-media-card-meta">
+              <VolumeUp size={16} aria-hidden="true" />
+              <span className="cb-att-name" title={att.name}>{att.name}</span>
+              <span className="cb-att-size">{att.size}</span>
+            </div>
+            {sha && (
+              <IconButton
+                kind="ghost"
+                size="sm"
+                label={`${t('attachmentDownloadLabel')} ${att.name}`}
+                onClick={() => onDownload(att)}
+              >
+                <Download size={16} />
+              </IconButton>
+            )}
           </div>
-          {sha && (
-            <IconButton
-              kind="ghost"
-              size="sm"
-              label={`${t('attachmentDownloadLabel')} ${att.name}`}
-              onClick={() => onDownload(att)}
-            >
-              <Download size={16} />
-            </IconButton>
-          )}
-        </div>
+        )}
         {status === 'ready' && url ? (
           <audio
             controls
@@ -228,23 +236,25 @@ const MediaAttachmentItem = memo(function MediaAttachmentItem({
       ) : (
         <div className="cb-media-card-state cb-media-card-state--video" />
       )}
-      <div className="cb-media-card-bar">
-        <div className="cb-media-card-meta">
-          <Video size={16} aria-hidden="true" />
-          <span className="cb-att-name" title={att.name}>{att.name}</span>
-          <span className="cb-att-size">{att.size}</span>
+      {!inModal && (
+        <div className="cb-media-card-bar">
+          <div className="cb-media-card-meta">
+            <Video size={16} aria-hidden="true" />
+            <span className="cb-att-name" title={att.name}>{att.name}</span>
+            <span className="cb-att-size">{att.size}</span>
+          </div>
+          {sha && (
+            <IconButton
+              kind="ghost"
+              size="sm"
+              label={`${t('attachmentDownloadLabel')} ${att.name}`}
+              onClick={() => onDownload(att)}
+            >
+              <Download size={16} />
+            </IconButton>
+          )}
         </div>
-        {sha && (
-          <IconButton
-            kind="ghost"
-            size="sm"
-            label={`${t('attachmentDownloadLabel')} ${att.name}`}
-            onClick={() => onDownload(att)}
-          >
-            <Download size={16} />
-          </IconButton>
-        )}
-      </div>
+      )}
     </div>
   );
 });
@@ -266,14 +276,22 @@ export const PostAttachments = memo(function PostAttachments({
   const theme = useStudioSelector((s) => s.theme);
   const { locale, tc } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
-  const [lightbox, setLightbox] = useState<{ threadId: string; att: Attachment; url: string } | null>(null);
-  const activeLightbox = lightbox && lightbox.threadId === threadId ? lightbox : null;
+  const [selection, setSelection] = useState<{ threadId: string; index: number; sha?: string | null } | null>(null);
 
   const triggerDownload = useCallback(
     (att: Attachment) => {
       const sha256 = att.sha256;
       const name = att.name || att.path || 'attachment.bin';
-      if (!backendConnected || !sha256) return;
+      if (!sha256) return;
+      if (!backendConnected) {
+        const url = getBlobDownloadUrl(sha256);
+        if (!url) return;
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = name;
+        link.click();
+        return;
+      }
       void apiDownloadBlob(sha256, threadId)
         .then((blob) => downloadBlobFile(name, blob))
         .catch((err) => {
@@ -286,25 +304,12 @@ export const PostAttachments = memo(function PostAttachments({
     [backendConnected, locale, onError, t, threadId],
   );
 
-  const handleDownloadBlobClick = useCallback(
-    (e: ReactMouseEvent<HTMLAnchorElement>, att: Attachment) => {
-      if (!backendConnected || !att.sha256) return;
-      e.preventDefault();
-      triggerDownload(att);
-    },
-    [backendConnected, triggerDownload],
-  );
+  const openAttachment = useCallback((index: number) => {
+    setSelection({ threadId, index, sha: attachments[index]?.sha256 });
+  }, [attachments, threadId]);
 
-  const handleOpenLightbox = useCallback(
-    (att: Attachment, url: string) => {
-      setLightbox({ threadId, att, url });
-    },
-    [threadId],
-  );
-
-  const { imageEntries, avEntries } = useMemo(() => {
-    const imgs: MediaAttachmentEntry[] = [];
-    const avs: MediaAttachmentEntry[] = [];
+  const mediaEntries = useMemo(() => {
+    const entries: MediaAttachmentEntry[] = [];
     attachments.forEach((att, idx) => {
       const media = resolveSafeMediaInfo(att.name || att.path, att.mediaType);
       if (!media) return;
@@ -312,47 +317,82 @@ export const PostAttachments = memo(function PostAttachments({
       const blobUrl = getBlobDownloadUrl(att.sha256);
       if (!blobUrl && (backendConnected || !att.uri)) return;
       const entry: MediaAttachmentEntry = {
+        index: idx,
         att,
         media,
         blobUrl,
         key: `${media.kind}-${att.sha256 ?? att.uri ?? att.name}-${idx}`,
       };
-      if (media.kind === 'image') imgs.push(entry);
-      else avs.push(entry);
+      entries.push(entry);
     });
-    return { imageEntries: imgs, avEntries: avs };
+    return entries;
   }, [attachments, backendConnected]);
 
   if (attachments.length === 0) return null;
 
-  const canDownloadLightbox = Boolean(activeLightbox && backendConnected && activeLightbox.att.sha256);
-  const lightboxNode = activeLightbox ? (
+  const imageEntries = mediaEntries.filter(({ media }) => media.kind === 'image');
+  const avEntries = mediaEntries.filter(({ media }) => media.kind !== 'image');
+  const selected = selection?.threadId === threadId ? attachments[selection.index] : undefined;
+  const active = selected && selected.sha256 === selection?.sha ? selected : null;
+  const position = mediaEntries.findIndex(({ index }) => index === selection?.index);
+  const preview = mediaEntries[position];
+  const canNavigate = preview && mediaEntries.length > 1;
+  const move = (step: number) => {
+    const next = mediaEntries[(position + step + mediaEntries.length) % mediaEntries.length];
+    if (next) openAttachment(next.index);
+  };
+  const lightboxNode = active ? (
     <Theme theme={theme === 'dark' ? 'g100' : 'g10'}>
-      <Modal
-        open
-        size="lg"
-        className="cb-image-lightbox-modal"
-        passiveModal={!canDownloadLightbox}
-        modalHeading={activeLightbox.att.name}
-        modalLabel={activeLightbox.att.size}
-        closeButtonLabel={tc('close')}
-        onRequestClose={() => setLightbox(null)}
-        {...(canDownloadLightbox
-          ? {
-              primaryButtonText: t('attachmentDownloadLabel'),
-              secondaryButtonText: tc('close'),
-              onRequestSubmit: () => triggerDownload(activeLightbox.att),
-            }
-          : {})}
-      >
-        <div className="cb-image-lightbox-stage">
-          <img
-            src={activeLightbox.url}
-            alt={activeLightbox.att.name}
-            className="cb-image-lightbox-img"
-          />
-        </div>
-      </Modal>
+      <div onKeyDown={(event) => {
+        if (!canNavigate || event.altKey || event.ctrlKey || event.metaKey) return;
+        if (event.target instanceof HTMLMediaElement) return;
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+        event.preventDefault();
+        event.stopPropagation();
+        move(event.key === 'ArrowLeft' ? -1 : 1);
+      }}>
+        <Modal
+          open
+          size={preview ? 'lg' : 'sm'}
+          className="cb-image-lightbox-modal"
+          passiveModal={!active.sha256}
+          modalHeading={active.name || active.path}
+          modalLabel={active.size}
+          closeButtonLabel={tc('close')}
+          onRequestClose={() => setSelection(null)}
+          primaryButtonText={t('attachmentDownloadLabel')}
+          secondaryButtonText={preview ? tc('close') : tc('cancel')}
+          onRequestSubmit={() => {
+            triggerDownload(active);
+            if (!preview) setSelection(null);
+          }}
+        >
+          {canNavigate && (
+            <div className="cb-media-navigation">
+              <IconButton kind="ghost" size="sm" label={t('previousMedia')} onClick={() => move(-1)}>
+                <ChevronLeft size={16} />
+              </IconButton>
+              <span aria-live="polite">{position + 1} / {mediaEntries.length}</span>
+              <IconButton kind="ghost" size="sm" label={t('nextMedia')} onClick={() => move(1)}>
+                <ChevronRight size={16} />
+              </IconButton>
+            </div>
+          )}
+          {preview ? (
+            <div className="cb-image-lightbox-stage">
+              <MediaAttachmentItem
+                key={preview.key}
+                entry={preview}
+                threadId={threadId}
+                backendConnected={backendConnected}
+                inModal
+                onOpenLightbox={openAttachment}
+                onDownload={triggerDownload}
+              />
+            </div>
+          ) : <p>{t('confirmAttachmentDownload')}</p>}
+        </Modal>
+      </div>
     </Theme>
   ) : null;
 
@@ -366,7 +406,7 @@ export const PostAttachments = memo(function PostAttachments({
               entry={entry}
               threadId={threadId}
               backendConnected={backendConnected}
-              onOpenLightbox={handleOpenLightbox}
+              onOpenLightbox={openAttachment}
               onDownload={triggerDownload}
             />
           ))}
@@ -380,7 +420,7 @@ export const PostAttachments = memo(function PostAttachments({
               entry={entry}
               threadId={threadId}
               backendConnected={backendConnected}
-              onOpenLightbox={handleOpenLightbox}
+              onOpenLightbox={openAttachment}
               onDownload={triggerDownload}
             />
           ))}
@@ -409,13 +449,14 @@ export const PostAttachments = memo(function PostAttachments({
               <a
                 key={key}
                 href={blobUrl}
-                target="_blank"
-                rel="noreferrer"
-                download={att.name}
+                aria-haspopup="dialog"
                 className="gl-att-chip"
                 title={isSnapshot ? `${att.name} (${att.format ?? 'archive'})` : att.name}
                 data-blob-download={att.sha256 ?? blobUrl}
-                onClick={(e) => handleDownloadBlobClick(e, att)}
+                onClick={(event) => {
+                  event.preventDefault();
+                  openAttachment(idx);
+                }}
               >
                 {renderAttachmentIcon(att.kind)}{label}
               </a>

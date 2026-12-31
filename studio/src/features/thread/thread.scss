@@ -584,6 +584,13 @@
 }
 .cb-media-error-text { @include type.type-style('helper-text-01'); color: var(--cds-text-error); }
 .cb-image-lightbox-modal.cb-image-lightbox-modal { z-index: 9400; }
+.cb-media-navigation {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: $spacing-04;
+  @include type.type-style("body-compact-01");
+}
 .cb-image-lightbox-stage {
   display: flex;
   align-items: center;
