@@ -47,6 +47,14 @@ function renderGfm(text: string, mode?: 'static' | 'streaming'): string {
 }
 
 describe('MarkdownBody Streamdown GFM rendering', () => {
+  it.each(['static', 'streaming'] as const)('preserves single newlines only in messages (%s)', (mode) => {
+    const text = '第一行\n第二行\n\n下一段';
+    const html = renderBody(text, { mode });
+    expect(html).toMatch(/第一行<br\s*\/?>(?:\n)?第二行/);
+    expect(html.match(/<p\b/g)).toHaveLength(2);
+    expect(renderGfm(text, mode)).not.toContain('<br');
+  });
+
   it('renders headings, ordered lists, task lists, tables, and external links without turning #42 into a heading', () => {
     const md = [
       '# Section Title',

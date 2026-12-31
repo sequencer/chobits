@@ -23,7 +23,7 @@ buildNpmPackage {
     ];
   };
 
-  npmDepsHash = "sha256-1E7XumVXc1N/NNYylwUCGH1cSJc/2zYqyK52i/i0pcc=";
+  npmDepsHash = "sha256-zJ3RvJhsdG1Psdv9FMtn98j54aJSRUWVbI8tNgVsXYY=";
   npmBuildScript = "build";
 
   doCheck = true;

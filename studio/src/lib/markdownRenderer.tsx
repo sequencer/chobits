@@ -13,6 +13,7 @@ import {
 } from 'react';
 import { Locked } from '@carbon/icons-react';
 import { durationModerate01 } from '@carbon/motion';
+import remarkBreaks from 'remark-breaks';
 import 'streamdown/styles.css';
 import { Streamdown, StreamdownContext, defaultComponents, type Components } from 'streamdown/core';
 import { StudioStoreContext, useOptionalStudioSelector } from '../api/studioContext';
@@ -79,7 +80,7 @@ const FULL_ENRICH_RE = new RegExp(
 );
 
 const GFM_ENRICH_RE = new RegExp([...SECRET_PARTS, ...MENTION_PARTS].join('|'), 'g');
-const MARKDOWN_REMARK_PLUGINS = buildChobitsRemarkPlugins({ enableStructuredQuotes: true });
+const MARKDOWN_REMARK_PLUGINS = [...buildChobitsRemarkPlugins({ enableStructuredQuotes: true }), remarkBreaks];
 
 interface MarkdownCallbacks {
   onOpenFile?: (path: string) => void;
