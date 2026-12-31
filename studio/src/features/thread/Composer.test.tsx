@@ -15,6 +15,7 @@ import { StudioProvider } from '../../api/studioStore';
 import { I18nProvider } from '../../i18n';
 import { SiteConsoleModal } from '../../components/SiteConsoleModal';
 import { Composer } from './Composer';
+import { ComposerAttachments } from './ComposerAttachments';
 import { ThreadTimeline } from './ThreadTimeline';
 import { NewThreadModal } from '../modals/NewThreadModal';
 
@@ -572,6 +573,35 @@ it('renders inline image thumbnails and lightbox previews in Composer for staged
   });
   expect(container.querySelectorAll('img.cb-composer-image-thumb')).toHaveLength(1);
   expect(container.querySelector('img.cb-composer-image-thumb')?.getAttribute('src')).toBe('https://cdn.example.com/ui-mock.png');
+});
+
+it('releases the parent overlay when the previewed image disappears from the draft', async () => {
+  const onOpenChange = vi.fn();
+  root = createRoot(container);
+  const render = (draftText: string) => act(async () => root.render(
+    <I18nProvider>
+      <StudioProvider initialBootstrap={{ viewer: 'alice@laptop', identities: INITIAL_IDENTITIES }}>
+        <ComposerAttachments
+          attachments={[]}
+          draftText={draftText}
+          threadId={null}
+          onRemoveAttachment={() => {}}
+          onLightboxOpenChange={onOpenChange}
+        />
+      </StudioProvider>
+    </I18nProvider>,
+  ));
+
+  const draft = '![Preview](https://example.org/preview.png)';
+  await render(draft);
+  await click('.cb-composer-image-card');
+  expect(onOpenChange).toHaveBeenCalledWith(true);
+  await render('');
+  expect(document.querySelector('.cb-image-lightbox-modal')).toBeNull();
+  expect(onOpenChange.mock.calls).toEqual([[true], [false]]);
+
+  await render(draft);
+  expect(document.querySelector('.cb-image-lightbox-modal')).toBeNull();
 });
 
 it('renders inline image previews and stacked lightbox inside NewThreadModal without closing the modal', async () => {

@@ -538,6 +538,12 @@
   overflow: hidden;
 }
 .cb-media-card--video { padding: 0; gap: 0; }
+.cb-media-card--expanded {
+  width: 100%;
+  height: 100%;
+  justify-content: center;
+  .cb-video-player { max-height: 100%; }
+}
 .cb-media-card-bar {
   @include row($spacing-02);
   justify-content: space-between;

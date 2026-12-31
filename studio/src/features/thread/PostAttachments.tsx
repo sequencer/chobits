@@ -11,7 +11,7 @@ import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { getBlobDownloadUrl } from '../../lib/blobUri';
 import { resolveSafeMediaInfo } from '../../lib/mediaPreview';
-import { AttachmentImage, ImagePlaceholder, useAttachmentMedia, type AttachmentMediaEntry } from './AttachmentMedia';
+import { attachmentGalleryItem, AttachmentImage, ImagePlaceholder, useAttachmentMedia, type AttachmentMediaEntry } from './AttachmentMedia';
 import { MediaGallery } from '../../components/MediaGallery';
 import type { Attachment } from '../../types/models';
 import { downloadBlobFile } from '../editor/editorUtils';
@@ -138,7 +138,7 @@ const MediaAttachmentItem = memo(function MediaAttachmentItem({
   return (
     <div
       ref={containerRef}
-      className={`cb-media-card cb-media-card--video${status === 'error' ? ' is-error' : ''}`}
+      className={`cb-media-card cb-media-card--video${inModal ? ' cb-media-card--expanded' : ''}${status === 'error' ? ' is-error' : ''}`}
       data-media-kind="video"
     >
       {status === 'ready' && url ? (
@@ -275,21 +275,14 @@ export const PostAttachments = memo(function PostAttachments({
     <Theme theme={theme === 'dark' ? 'g100' : 'g10'}>
       {preview ? (
         <MediaGallery
-          items={mediaEntries.map((entry) => ({
-            key: entry.key,
-            name: entry.att.name || entry.att.path,
-            size: entry.att.size,
-            thumbnail: entry.media.kind === 'image'
-              ? <AttachmentImage thumbnail entry={entry} threadId={threadId} backendConnected={backendConnected} />
-              : renderAttachmentIcon(entry.media.kind),
-          }))}
+          items={mediaEntries.map((entry) => attachmentGalleryItem(entry, threadId, backendConnected))}
           index={position}
           onSelect={(index) => openAttachment(mediaEntries[index]!.index)}
           onClose={() => setSelection(null)}
           onDownload={active.sha256 ? () => triggerDownload(active) : undefined}
         >
-          {preview.media.kind === 'image' ? (
-            <AttachmentImage entry={preview} threadId={threadId} backendConnected={backendConnected} />
+          {(zoom) => preview.media.kind === 'image' ? (
+            <AttachmentImage zoom={zoom} entry={preview} threadId={threadId} backendConnected={backendConnected} />
           ) : (
             <MediaAttachmentItem
               entry={preview}

@@ -237,6 +237,28 @@ describe('PostAttachments inline image, audio, and video rendering', () => {
     expect(current()).toBe('1.png');
   });
 
+  it('reuses a manually loaded large image in the gallery without fetching other large images', async () => {
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:large-image');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const download = vi.spyOn(httpClient, 'apiDownloadBlob').mockResolvedValue(new Blob(['png']));
+
+    await renderConnected(['1', '2'].map((digit) => ({
+      name: digit + '.png', path: digit + '.png', uri: '', kind: 'image', size: '40 MB',
+      isText: false, sha256: digit.repeat(64), sizeBytes: AUTO_INLINE_MEDIA_MAX_BYTES + 1,
+    })));
+    expect(download).not.toHaveBeenCalled();
+    await act(async () => { container.querySelector<HTMLButtonElement>('.cb-media-placeholder button')!.click(); });
+    await act(async () => { container.querySelector<HTMLButtonElement>('.cb-image-card')!.click(); });
+    const gallery = document.querySelector('.cb-gallery')!;
+    expect(gallery.querySelector('.cb-image-lightbox-img')?.getAttribute('src')).toBe('blob:large-image');
+
+    await act(async () => { gallery.querySelector<HTMLButtonElement>('.cb-media-navigation button:last-child')!.click(); });
+    expect(gallery.querySelector('.cb-media-placeholder button')).toBeTruthy();
+    expect(gallery.querySelector('.cb-gallery-zoom')).toBeNull();
+    expect(download).toHaveBeenCalledTimes(1);
+    expect(download).toHaveBeenCalledWith('1'.repeat(64), 'th-42');
+  });
+
   it('defers auto-loading media larger than 32 MiB until the user clicks Load preview', async () => {
     const shaBig = '9'.repeat(64);
     vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:big-video');

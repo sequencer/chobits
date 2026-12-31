@@ -337,13 +337,17 @@ export function useMediaObjectUrl({
   const isOversized =
     typeof sizeBytes === 'number' && sizeBytes > AUTO_INLINE_MEDIA_MAX_BYTES;
   const userRequested = Boolean(cacheKey && manualLoadKey === cacheKey);
-  const shouldFetch = Boolean(
-    !useSwStreaming && enabled && cacheKey && mimeType && (userRequested || (!isOversized && isVisible)),
+  const cacheOnly = isOversized && !userRequested;
+  const shouldAcquire = Boolean(
+    !useSwStreaming && enabled && cacheKey && mimeType && (userRequested || isVisible),
   );
   const requestKey = cacheKey ? `${cacheKey}::${retryCount}` : null;
 
   useEffect(() => {
-    if (!shouldFetch || !cacheKey || !mimeType || !requestKey) return undefined;
+    if (!shouldAcquire || !cacheKey || !mimeType || !requestKey) return undefined;
+    // A second view may share an already loaded large file. Check immediately
+    // before acquiring its own reference so a cache miss never starts a download.
+    if (cacheOnly && !mediaUrlCache.get(cacheKey)?.url) return undefined;
     let cancelled = false;
 
     const { promise, release } = acquireMediaObjectUrl(cacheKey, mimeType, () =>
@@ -370,7 +374,7 @@ export function useMediaObjectUrl({
       cancelled = true;
       release();
     };
-  }, [shouldFetch, cacheKey, mimeType, requestKey]);
+  }, [shouldAcquire, cacheOnly, cacheKey, mimeType, requestKey]);
 
   const loadNow = useCallback(() => {
     if (cacheKey) setManualLoadKey(cacheKey);
@@ -442,7 +446,7 @@ export function useMediaObjectUrl({
     };
   }
 
-  if (isOversized && !userRequested) {
+  if (cacheOnly && state.requestKey !== requestKey) {
     return {
       status: 'deferred',
       url: null,
@@ -454,7 +458,7 @@ export function useMediaObjectUrl({
     };
   }
 
-  if (!shouldFetch) {
+  if (!shouldAcquire) {
     return {
       status: 'idle',
       url: null,

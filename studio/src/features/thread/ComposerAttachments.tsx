@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useEffectEvent, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Button, DismissibleTag, InlineLoading, Theme } from '@carbon/react';
 import { Close, Image as ImageIcon, Renew } from '@carbon/icons-react';
@@ -11,7 +11,10 @@ import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { getBlobDownloadUrl } from '../../lib/blobUri';
 import { extractMarkdownImageEmbeds, type MarkdownImageEmbed } from '../../lib/markdownImages';
 import { resolveSafeMediaInfo, getStagedMediaBlob } from '../../lib/mediaPreview';
-import { AttachmentImage, useAttachmentMedia, type AttachmentMediaEntry } from './AttachmentMedia';
+import {
+  AttachmentImage, attachmentGalleryItem, useAttachmentMedia,
+  type AttachmentGalleryItem, type AttachmentMediaEntry,
+} from './AttachmentMedia';
 import { MediaGallery, GalleryImage } from '../../components/MediaGallery';
 import type { Attachment } from '../../types/models';
 import { downloadBlobFile } from '../editor/editorUtils';
@@ -208,39 +211,7 @@ export const ComposerAttachments = memo(function ComposerAttachments({
   const scopeKey = threadId ?? '__new_thread__';
   const activeLightbox = lightbox && lightbox.scopeKey === scopeKey ? lightbox.key : null;
 
-  const lightboxOpenRef = useRef(false);
-  const onLightboxOpenChangeRef = useRef(onLightboxOpenChange);
-  useEffect(() => {
-    onLightboxOpenChangeRef.current = onLightboxOpenChange;
-  });
-  useEffect(
-    () => () => {
-      if (lightboxOpenRef.current) {
-        lightboxOpenRef.current = false;
-        onLightboxOpenChangeRef.current?.(false);
-      }
-    },
-    [],
-  );
-
-  const openLightbox = useCallback(
-    (key: string) => {
-      setLightbox({ scopeKey, key });
-      if (!lightboxOpenRef.current) {
-        lightboxOpenRef.current = true;
-        onLightboxOpenChangeRef.current?.(true);
-      }
-    },
-    [scopeKey],
-  );
-
-  const closeLightbox = useCallback(() => {
-    setLightbox(null);
-    if (lightboxOpenRef.current) {
-      lightboxOpenRef.current = false;
-      onLightboxOpenChangeRef.current?.(false);
-    }
-  }, []);
+  const openLightbox = useCallback((key: string) => setLightbox({ scopeKey, key }), [scopeKey]);
 
   const triggerDownload = useCallback(
     (att: Attachment) => {
@@ -298,44 +269,49 @@ export const ComposerAttachments = memo(function ComposerAttachments({
     [draftText, showImagePreviews],
   );
 
-  if (imageEntries.length === 0 && markdownEmbeds.length === 0 && tagAttachments.length === 0) {
-    return null;
-  }
-
-  const galleryItems = activeLightbox ? [
-    ...imageEntries.map((entry) => ({
-      key: entry.key,
-      name: entry.att.name || entry.att.path,
-      size: entry.att.size,
-      thumbnail: <AttachmentImage thumbnail entry={entry} threadId={threadId} backendConnected={backendConnected} />,
-    })),
-    ...markdownEmbeds.map((embed) => ({
+  const galleryItems: AttachmentGalleryItem[] = activeLightbox ? [
+    ...imageEntries.map((entry) => attachmentGalleryItem(entry, threadId, backendConnected)),
+    ...markdownEmbeds.map((embed): AttachmentGalleryItem => ({
+      source: 'markdown',
+      embed,
       key: embed.src,
       name: embed.label,
       thumbnail: <img src={embed.src} alt="" loading="lazy" referrerPolicy="no-referrer" />,
     })),
   ] : [];
   const position = galleryItems.findIndex((item) => item.key === activeLightbox);
-  const entry = imageEntries[position];
-  const embed = markdownEmbeds[position - imageEntries.length];
-  const downloadable = entry?.att.sha256 && (backendConnected || getStagedMediaBlob(entry.att.sha256));
-  const lightboxNode = entry || embed ? (
+  const current = galleryItems[position];
+  const isOpen = Boolean(current);
+  const notifyOpenChange = useEffectEvent((open: boolean) => onLightboxOpenChange?.(open));
+  useEffect(() => {
+    if (!isOpen) return;
+    notifyOpenChange(true);
+    return () => notifyOpenChange(false);
+  }, [isOpen]);
+
+  // Forget invalid selections so restoring a draft cannot reopen a dismissed preview.
+  if (lightbox && !current) setLightbox(null);
+  const hasImages = imageEntries.length > 0 || markdownEmbeds.length > 0;
+  if (!hasImages && tagAttachments.length === 0) return null;
+
+  const att = current?.source === 'attachment' ? current.entry.att : null;
+  const lightboxNode = current ? (
     <Theme theme={theme === 'dark' ? 'g100' : 'g10'}>
       <MediaGallery
         items={galleryItems}
         index={position}
         onSelect={(index) => openLightbox(galleryItems[index]!.key)}
-        onClose={closeLightbox}
-        onDownload={downloadable ? () => triggerDownload(entry.att) : undefined}
+        onClose={() => setLightbox(null)}
+        onDownload={att?.sha256 && (backendConnected || getStagedMediaBlob(att.sha256))
+          ? () => triggerDownload(att)
+          : undefined}
       >
-        {entry
-          ? <AttachmentImage entry={entry} threadId={threadId} backendConnected={backendConnected} />
-          : embed && <GalleryImage src={embed.src} alt={embed.label} referrerPolicy="no-referrer" />}
+        {(zoom) => current.source === 'attachment'
+          ? <AttachmentImage zoom={zoom} entry={current.entry} threadId={threadId} backendConnected={backendConnected} />
+          : <GalleryImage zoom={zoom} src={current.embed.src} alt={current.embed.label} referrerPolicy="no-referrer" />}
       </MediaGallery>
     </Theme>
   ) : null;
-
-  const hasImages = imageEntries.length > 0 || markdownEmbeds.length > 0;
 
   return (
     <div className={className} data-testid={testId}>

@@ -1,5 +1,4 @@
-import { createPortal } from 'react-dom';
-import { createContext, useContext, useEffect, useRef, useState, type ImgHTMLAttributes, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ImgHTMLAttributes, type ReactNode } from 'react';
 import { Modal } from '@carbon/react';
 import { ChevronLeft, ChevronRight, Download, ZoomIn, ZoomOut, ZoomReset } from '@carbon/icons-react';
 import { FastIconButton as IconButton } from './FastCarbon';
@@ -7,9 +6,6 @@ import { useI18n, useSliceT } from '../i18n';
 import { GALLERY_MESSAGES } from '../i18n/galleryMessages';
 import '../styles/carbon-modal.scss';
 import './MediaGallery.scss';
-
-// Keep zoom state local to the active image while placing its controls in the shared footer.
-const GalleryControls = createContext<HTMLDivElement | null>(null);
 
 export interface GalleryItem {
   key: string;
@@ -25,7 +21,7 @@ export interface MediaGalleryProps {
   onClose: () => void;
   onDownload?: () => void;
   /** Render the active media only. Use GalleryImage for zoom and pan. */
-  children: ReactNode;
+  children: (zoom: ImageZoom) => ReactNode;
 }
 
 export function MediaGallery({ items, index, onSelect, onClose, onDownload, children }: MediaGalleryProps) {
@@ -33,7 +29,7 @@ export function MediaGallery({ items, index, onSelect, onClose, onDownload, chil
   const t = useSliceT(GALLERY_MESSAGES);
   const current = items[index];
   const multiple = items.length > 1;
-  const [controls, setControls] = useState<HTMLDivElement | null>(null);
+  const zoom = useImageZoom();
   const stage = useRef<HTMLDivElement>(null);
   const selected = useRef<HTMLButtonElement>(null);
   const swipe = useRef<{ id: number; x: number; y: number } | null>(null);
@@ -89,7 +85,7 @@ export function MediaGallery({ items, index, onSelect, onClose, onDownload, chil
               if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(event.clientY - start.y)) move(dx < 0 ? 1 : -1);
             }}
           >
-            <GalleryControls.Provider value={controls}>{children}</GalleryControls.Provider>
+            {children(zoom)}
           </div>
         </div>
         {multiple && (
@@ -109,88 +105,119 @@ export function MediaGallery({ items, index, onSelect, onClose, onDownload, chil
             ))}
           </div>
         )}
-        <div className="cb-gallery-toolbar" role="group" aria-label={t('galleryControls')}>
-          {multiple && (
-            <div className="cb-media-navigation">
-              <IconButton kind="ghost" size="md" label={t('previousMedia')} onClick={() => move(-1)}>
-                <ChevronLeft size={20} />
-              </IconButton>
-              <span aria-live="polite">{index + 1} / {items.length}</span>
-              <IconButton kind="ghost" size="md" label={t('nextMedia')} onClick={() => move(1)}>
-                <ChevronRight size={20} />
-              </IconButton>
-            </div>
-          )}
-          <div className="cb-gallery-tools" ref={setControls} />
-          {onDownload && (
-            <IconButton className="cb-gallery-download" kind="ghost" size="md" label={t('download')} onClick={onDownload}>
-              <Download size={20} />
-            </IconButton>
-          )}
-        </div>
+        {(multiple || zoom.active || onDownload) && (
+          <div className="cb-gallery-toolbar" role="group" aria-label={t('galleryControls')}>
+            {multiple && (
+              <div className="cb-media-navigation">
+                <IconButton kind="ghost" size="md" label={t('previousMedia')} onClick={() => move(-1)}>
+                  <ChevronLeft size={20} />
+                </IconButton>
+                <span aria-live="polite">{index + 1} / {items.length}</span>
+                <IconButton kind="ghost" size="md" label={t('nextMedia')} onClick={() => move(1)}>
+                  <ChevronRight size={20} />
+                </IconButton>
+              </div>
+            )}
+            {zoom.active && <ZoomControls zoom={zoom} />}
+            {onDownload && (
+              <div>
+                <IconButton className="cb-gallery-download" kind="ghost" size="md" label={t('download')} onClick={onDownload}>
+                  <Download size={20} />
+                </IconButton>
+              </div>
+            )}
+          </div>
+        )}
       </Modal>
     </div>
   );
 }
 
-const origin = { x: 0, y: 0 };
+export interface ImageZoom {
+  active: boolean;
+  bindViewport: (node: HTMLDivElement | null) => void;
+  scale: number;
+  zoomIn: () => void;
+  zoomOut: () => void;
+  reset: () => void;
+}
 
-export function GalleryImage(props: ImgHTMLAttributes<HTMLImageElement>) {
-  const t = useSliceT(GALLERY_MESSAGES);
-  const controls = useContext(GalleryControls);
+const maxScale = 8;
+
+function useImageZoom(): ImageZoom {
+  const [active, setActive] = useState(false);
   const [scale, setScale] = useState(1);
-  const [offset, setOffset] = useState(origin);
+  // A keyed slide mounts the viewport only when the image is available.
+  const bindViewport = useCallback((node: HTMLDivElement | null) => {
+    setActive(node !== null);
+    if (!node) setScale(1);
+  }, []);
+  return {
+    active,
+    bindViewport,
+    scale,
+    zoomIn: () => setScale((value) => Math.min(maxScale, value * 2)),
+    zoomOut: () => setScale((value) => Math.max(1, value / 2)),
+    reset: () => setScale(1),
+  };
+}
+
+function ZoomControls({ zoom }: { zoom: ImageZoom }) {
+  const t = useSliceT(GALLERY_MESSAGES);
+  return (
+    <div className="cb-gallery-zoom">
+      <IconButton kind="ghost" size="md" label={t('galleryZoomOut')} disabled={zoom.scale === 1} onClick={zoom.zoomOut}>
+        <ZoomOut size={20} />
+      </IconButton>
+      <IconButton kind="ghost" size="md" label={t('galleryReset')} disabled={zoom.scale === 1} onClick={zoom.reset}>
+        <ZoomReset size={20} />
+      </IconButton>
+      <IconButton kind="ghost" size="md" label={t('galleryZoomIn')} disabled={zoom.scale === maxScale} onClick={zoom.zoomIn}>
+        <ZoomIn size={20} />
+      </IconButton>
+    </div>
+  );
+}
+
+type GalleryImageProps = ImgHTMLAttributes<HTMLImageElement> & { zoom: ImageZoom };
+
+export function GalleryImage({ zoom, ...props }: GalleryImageProps) {
+  const { scale, bindViewport, reset, zoomIn } = zoom;
+  const [offset, setOffset] = useState({ scale, x: 0, y: 0 });
+  // Recenter without reloading the image on each zoom change.
+  if (offset.scale !== scale) setOffset({ scale, x: 0, y: 0 });
   const drag = useRef<{ id: number; x: number; y: number } | null>(null);
   const image = useRef<HTMLImageElement>(null);
-  function zoom(next: number) {
-    drag.current = null;
-    setOffset(origin);
-    setScale(next);
-  }
   return (
-    <>
-      <div
-        className={`cb-gallery-viewport${scale > 1 ? ' is-zoomed' : ''}`}
-        onDoubleClick={() => zoom(scale > 1 ? 1 : 2)}
-        onPointerDown={(event) => {
-          if (scale === 1 || !event.isPrimary || event.button !== 0) return;
-          event.stopPropagation();
-          event.currentTarget.setPointerCapture(event.pointerId);
-          drag.current = { id: event.pointerId, x: event.clientX - offset.x, y: event.clientY - offset.y };
-        }}
-        onLostPointerCapture={() => { drag.current = null; }}
-        onPointerMove={(event) => {
-          const start = drag.current;
-          const img = image.current;
-          if (!img || start?.id !== event.pointerId) return;
-          const bounds = event.currentTarget;
-          const limit = (value: number, overflow: number) => {
-            const max = Math.max(0, overflow / 2);
-            return Math.max(-max, Math.min(value, max));
-          };
-          setOffset({
-            x: limit(event.clientX - start.x, img.clientWidth * scale - bounds.clientWidth),
-            y: limit(event.clientY - start.y, img.clientHeight * scale - bounds.clientHeight),
-          });
-        }}
-      >
-        <img {...props} ref={image} draggable={false} className="cb-image-lightbox-img"
-          style={{ transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})` }} />
-      </div>
-      {controls && createPortal(
-        <div className="cb-gallery-zoom">
-          <IconButton kind="ghost" size="md" label={t('galleryZoomOut')} disabled={scale === 1} onClick={() => zoom(scale / 2)}>
-            <ZoomOut size={20} />
-          </IconButton>
-          <IconButton kind="ghost" size="md" label={t('galleryReset')} disabled={scale === 1} onClick={() => zoom(1)}>
-            <ZoomReset size={20} />
-          </IconButton>
-          <IconButton kind="ghost" size="md" label={t('galleryZoomIn')} disabled={scale === 8} onClick={() => zoom(scale * 2)}>
-            <ZoomIn size={20} />
-          </IconButton>
-        </div>,
-        controls,
-      )}
-    </>
+    <div
+      ref={bindViewport}
+      className={`cb-gallery-viewport${scale > 1 ? ' is-zoomed' : ''}`}
+      onDoubleClick={scale > 1 ? reset : zoomIn}
+      onPointerDown={(event) => {
+        if (scale === 1 || !event.isPrimary || event.button !== 0) return;
+        event.stopPropagation();
+        event.currentTarget.setPointerCapture(event.pointerId);
+        drag.current = { id: event.pointerId, x: event.clientX - offset.x, y: event.clientY - offset.y };
+      }}
+      onLostPointerCapture={() => { drag.current = null; }}
+      onPointerMove={(event) => {
+        const start = drag.current;
+        const img = image.current;
+        if (!img || start?.id !== event.pointerId) return;
+        const bounds = event.currentTarget;
+        const limit = (value: number, overflow: number) => {
+          const max = Math.max(0, overflow / 2);
+          return Math.max(-max, Math.min(value, max));
+        };
+        setOffset({
+          scale,
+          x: limit(event.clientX - start.x, img.clientWidth * scale - bounds.clientWidth),
+          y: limit(event.clientY - start.y, img.clientHeight * scale - bounds.clientHeight),
+        });
+      }}
+    >
+      <img {...props} ref={image} draggable={false} className="cb-image-lightbox-img"
+        style={{ transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})` }} />
+    </div>
   );
 }

@@ -1,9 +1,10 @@
 import { useCallback, useMemo } from 'react';
 import { Button, InlineLoading } from '@carbon/react';
-import { Image as ImageIcon, Renew } from '@carbon/icons-react';
+import { Image as ImageIcon, Renew, Video, VolumeUp } from '@carbon/icons-react';
 import { apiDownloadBlob } from '../../api/httpClient';
 import { formatServiceErrorMessage } from '../../api/studioHelpers';
-import { GalleryImage } from '../../components/MediaGallery';
+import type { MarkdownImageEmbed } from '../../lib/markdownImages';
+import { GalleryImage, type GalleryItem, type ImageZoom } from '../../components/MediaGallery';
 import { useI18n, useSliceT } from '../../i18n';
 import { REPOSITORY_MESSAGES } from '../../i18n/repositoryMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
@@ -66,17 +67,43 @@ export function useAttachmentMedia({ entry, threadId, backendConnected }: Source
   });
 }
 
-export function AttachmentImage({ thumbnail, ...source }: SourceProps & { thumbnail?: boolean }) {
+export type AttachmentGalleryItem = GalleryItem & (
+  | { source: 'attachment'; entry: AttachmentMediaEntry }
+  | { source: 'markdown'; embed: MarkdownImageEmbed }
+);
+
+export function attachmentGalleryItem(
+  entry: AttachmentMediaEntry,
+  threadId: string | null,
+  backendConnected: boolean,
+): AttachmentGalleryItem {
+  const { key, att, media } = entry;
+  const Icon = media.kind === 'audio' ? VolumeUp : Video;
+  return {
+    source: 'attachment',
+    entry,
+    key,
+    name: att.name || att.path,
+    size: att.size,
+    thumbnail: media.kind === 'image'
+      ? <AttachmentThumbnail entry={entry} threadId={threadId} backendConnected={backendConnected} />
+      : <Icon size={14} aria-hidden="true" />,
+  };
+}
+
+function AttachmentThumbnail(source: SourceProps) {
+  const { status, url, containerRef, onMediaError } = useAttachmentMedia(source);
+  return status === 'ready' && url
+    ? <img ref={containerRef} src={url} alt="" loading="lazy" onError={onMediaError} />
+    : <span ref={containerRef}><ImageIcon size={20} /></span>;
+}
+
+export function AttachmentImage({ zoom, ...source }: SourceProps & { zoom: ImageZoom }) {
   const state = useAttachmentMedia(source);
-  const { status, url, containerRef, onMediaError } = state;
+  const { status, url, onMediaError } = state;
   const { att } = source.entry;
-  if (thumbnail) {
-    return status === 'ready' && url
-      ? <img ref={containerRef} src={url} alt="" loading="lazy" onError={onMediaError} />
-      : <span ref={containerRef}><ImageIcon size={20} /></span>;
-  }
   if (status === 'ready' && url) {
-    return <GalleryImage src={url} alt={att.name || att.path} onError={onMediaError} />;
+    return <GalleryImage zoom={zoom} src={url} alt={att.name || att.path} onError={onMediaError} />;
   }
   return <ImagePlaceholder state={state} att={att} />;
 }
