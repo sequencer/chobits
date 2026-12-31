@@ -1,0 +1,34 @@
+@use '@carbon/react/scss/spacing' as *;
+@use '@carbon/react/scss/type';
+
+.cb-run-problem {
+  @include type.type-style('body-compact-01');
+  display: grid;
+  gap: $spacing-02;
+  min-width: 0;
+  padding: $spacing-03 $spacing-04;
+  border-inline-start: $spacing-02 solid var(--cds-support-error);
+  color: var(--cds-text-primary);
+  background: var(--cds-layer-accent-01);
+  overflow-wrap: anywhere;
+  user-select: text;
+
+  &[data-warning='true'] { border-inline-start-color: var(--cds-support-warning); }
+  code { @include type.type-style('code-01'); white-space: normal; }
+  &[data-detailed='false'] .cb-run-problem-message {
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+}
+
+.cb-run-problem-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: $spacing-02 $spacing-03;
+  strong { @include type.type-style('heading-compact-01'); }
+}
+.cb-run-problem-message { white-space: pre-wrap; }
+.cb-run-problem-id { color: var(--cds-text-secondary); }

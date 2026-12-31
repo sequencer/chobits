@@ -363,6 +363,15 @@ export function normalizeRunFromWire(raw: unknown): ThreadRunItem {
     ...(typeof obj.lastFrameSeq === 'number' ? { lastFrameSeq: obj.lastFrameSeq } : {}),
     ...(Array.isArray(obj.rawFrames) ? { rawFrames: obj.rawFrames as ThreadRunItem['rawFrames'] } : {}),
     ...(isRecord(obj.usage) ? { usage: normalizeUsage(obj.usage) } : {}),
+    ...(isRecord(obj.failureInfo)
+      ? {
+          failureInfo: {
+            ...(typeof obj.failureInfo.code === 'string' ? { code: obj.failureInfo.code } : {}),
+            ...(typeof obj.failureInfo.willRetry === 'boolean' ? { willRetry: obj.failureInfo.willRetry } : {}),
+            ...(typeof obj.failureInfo.providerTurnId === 'string' ? { providerTurnId: obj.failureInfo.providerTurnId } : {}),
+          },
+        }
+      : {}),
   };
 }
 

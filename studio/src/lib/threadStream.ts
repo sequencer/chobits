@@ -1,6 +1,7 @@
 import { threadActivity } from './threadActivity';
 import { buildReplyTree, countReplyChains, postIndex, treeChildren, type ReplyTree } from './replyTree';
 import { matchesThreadIdentity, type ExecutionGateHold, type Thread, type ThreadEventItem, type ThreadPostItem, type ThreadRunItem } from '../types/models';
+import { hasRunProblem } from './runStatus';
 import { formatVisibleAddress, prettifyPlainTextMentions } from './identityPrettifier';
 
 export const DEFAULT_VISIBLE_TAIL_TURNS = 8;
@@ -464,7 +465,7 @@ export function buildThreadStreamData(
   for (const [seq, runs] of runsBySeq) {
     if (activeSeqSet.has(seq)) continue;
     if (foldedSeqSet.has(seq)) {
-      for (const r of runs) if (r.status === 'running') orphanRuns.push(r);
+      for (const r of runs) if (r.status === 'running' || hasRunProblem(r)) orphanRuns.push(r);
     } else {
       orphanRuns.push(...runs);
     }
@@ -716,7 +717,7 @@ export function buildStreamUnits(data: ThreadStreamData, options: BuildStreamUni
     const prevHadSub = Boolean(
       prevEntry && (prevEntry.holds.length > 0 || (includeAllActivity
         ? prevEntry.runs.length > 0 || prevEntry.events.length > 0
-        : prevEntry.runs.some((r) => r.status === 'running'))),
+        : prevEntry.runs.some((r) => r.status === 'running' || hasRunProblem(r)))),
     );
     const isRef = referenceRows.length > 0;
     const isAdj = prevEntry !== null && !isRef && post.inReplyTo === prevEntry.post.seq;

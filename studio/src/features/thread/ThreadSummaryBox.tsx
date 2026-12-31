@@ -8,7 +8,8 @@ import { useI18n, useSliceT } from '../../i18n/index';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { formatVisibleAddress, formatVisibleName, prettifyComposerChange, prettifyComposerText, stripAddressUuids } from '../../lib/identityPrettifier';
 import { formatLocalTime } from '../../lib/localTime';
-import { summarizeRunActivity } from '../../lib/runStatus';
+import { RunProblem } from '../../components/RunProblem';
+import { latestSummaryProblem, summarizeRunActivity } from '../../lib/runStatus';
 import { threadActivity } from '../../lib/threadActivity';
 import { MarkdownBody, extractSiteFromAddress } from '../../lib/markdownRenderer';
 import {
@@ -107,6 +108,7 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
     );
   }, [identities, thread.hostSite, thread.id]);
   const { summaryRun } = threadActivity(thread.items);
+  const summaryProblem = useMemo(() => latestSummaryProblem(thread.items), [thread.items]);
   const isRefreshing = summaryRun !== null;
   const activity = summaryRun && summarizeRunActivity(summaryRun);
   const eventTime = formatLocalTime(activity?.activeStep?.time || summaryRun?.startedAt);
@@ -265,6 +267,15 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
         <div className="cb-summary-progress" role="status">
           <InlineLoading description={t('summaryRefreshing')} />
           <span>{eventTime && `${eventTime} · `}{stripAddressUuids(currentEvent)}</span>
+        </div>
+      )}
+
+      {summaryProblem && !isRefreshing && (
+        <div className="cb-summary-body">
+          <RunProblem run={summaryProblem} />
+          <Button kind="ghost" size="sm" onClick={() => actions.openRunInspector(summaryProblem.runId, thread.id)}>
+            {t('inspectRun')}
+          </Button>
         </div>
       )}
 

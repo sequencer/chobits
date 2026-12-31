@@ -275,6 +275,7 @@ export function useStudioEventStream({
                   leaseExpiresAt: ru.leaseExpiresAt ?? item.leaseExpiresAt,
                   cancelRequestedAt: ru.cancelRequestedAt ?? item.cancelRequestedAt,
                   summary: ru.summary !== undefined ? ru.summary : item.summary,
+                  failureInfo: ru.failureInfo !== undefined ? ru.failureInfo : item.failureInfo,
                   streamPreview:
                     ru.streamPreview === null || (ru.status && ru.status !== 'running' && ru.streamPreview === undefined)
                       ? undefined
