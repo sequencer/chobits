@@ -28,6 +28,7 @@ import { BrowserNotifications } from './features/shell/BrowserNotifications';
 import { LeftSidebar } from './features/sidebar/LeftSidebar';
 import {
   computeEffectiveShellWidths,
+  getSessionRailWidth,
   isMobileViewport,
   isPhoneViewport,
   PANEL_SIZE_BOUNDS,
@@ -277,6 +278,7 @@ function StudioWorkspaceShell(): JSX.Element {
     hasRail: isThreadView,
     isLeftRail,
   });
+  const railWidth = getSessionRailWidth(viewportWidth);
 
   const leftBounds = PANEL_SIZE_BOUNDS.leftWidth;
   const rightSizeKey = hasRightWide ? 'rightWideWidth' : 'rightNarrowWidth';
@@ -327,6 +329,7 @@ function StudioWorkspaceShell(): JSX.Element {
   const shellStyle = {
     '--gl-left-width': `${leftWidth}px`,
     '--gl-right-width': `${rightWidth}px`,
+    '--rail-width': `${railWidth}px`,
   } as CSSProperties;
 
   const mobileSheetTitle = isProjectWikiView
@@ -348,11 +351,6 @@ function StudioWorkspaceShell(): JSX.Element {
     <div className="gl-mobile-sheet-bar">
       <span className="gl-mobile-sheet-title">{mobileSheetTitle}</span>
       <div className="gl-mobile-sheet-bar-actions">
-        {isPhone && isThreadView && activeThread && (
-          <Suspense fallback={null}>
-            <RightRailSwitcher previewAvailable={previewAvailable} thread={activeThread} variant="bar" />
-          </Suspense>
-        )}
         <IconButton kind="ghost" size="sm" label={ts('topbarClosePanel')} onClick={closeMobilePanels}>
           <Close size={16} />
         </IconButton>
@@ -367,13 +365,9 @@ function StudioWorkspaceShell(): JSX.Element {
     setPanel(mobileNavOpen ? null : { ...panelRoute, kind: 'navigation', closingRight: hasThreadRightOpen });
   };
 
-  const handleToggleMobileRight = () => {
-    if (isThreadView && activeThread) {
-      setPanel(null);
-      toggleRightPanelMode(rightPanelMode, activeThread.id);
-    } else if (isProjectWikiView) {
-      setPanel(mobileAuxRightOpen ? null : { ...panelRoute, kind: 'wiki-toc' });
-    }
+  const handleToggleMobileWikiToc = () => {
+    if (!isProjectWikiView) return;
+    setPanel(mobileAuxRightOpen ? null : { ...panelRoute, kind: 'wiki-toc' });
   };
 
   const shellRef = useRef<HTMLDivElement | null>(null);
@@ -402,12 +396,6 @@ function StudioWorkspaceShell(): JSX.Element {
 
   const visibleErrors = actionErrors.length > 0 ? actionErrors : actionError ? [actionError] : [];
 
-  const effectiveRightPaneWidth = isPhone
-    ? Math.max(240, viewportWidth)
-    : isMobile
-      ? Math.min(440, Math.max(240, viewportWidth - (isThreadView ? 44 : 0)))
-      : rightWidth;
-
   return (
     <GlobalTheme theme={carbonTheme}>
       <div ref={shellWrapperRef} className={isOfflineBlocked ? 'cb-shell-frame cb-shell-blurred' : 'cb-shell-frame'}>
@@ -415,9 +403,9 @@ function StudioWorkspaceShell(): JSX.Element {
         mobileNavAvailable={isMobile}
         mobileNavOpen={isMobile && mobileNavOpen}
         onToggleMobileNav={handleToggleMobileNav}
-        mobileRightAvailable={isMobile && ((isThreadView && Boolean(activeThread)) || isProjectWikiView)}
+        mobileRightAvailable={isMobile && isProjectWikiView}
         mobileRightOpen={isMobile && isMobileRightOpen}
-        onToggleMobileRight={handleToggleMobileRight}
+        onToggleMobileRight={handleToggleMobileWikiToc}
         onScrollToTop={handleScrollToTop}
       />
       <Content className="cb-shell-content">
@@ -533,8 +521,9 @@ function StudioWorkspaceShell(): JSX.Element {
                     <StudioEditorPane
                       key={activeThread.id}
                       thread={activeThread}
+                      compact={isMobile}
                       fileBrowserWidth={sizes.fileBrowserWidth}
-                      rightPaneWidth={effectiveRightPaneWidth}
+                      rightPaneWidth={isMobile ? undefined : rightWidth}
                       onFileBrowserWidthChange={(next) => setPanelSize('fileBrowserWidth', next)}
                     />
                   ) : rightPanelMode === 'devtools' ? (
@@ -566,7 +555,7 @@ function StudioWorkspaceShell(): JSX.Element {
             </aside>
           )}
 
-          {isThreadView && activeThread && !isPhone && (
+          {isThreadView && activeThread && (
             <Suspense fallback={null}>
               <RightRailSwitcher previewAvailable={previewAvailable} thread={activeThread} />
             </Suspense>

@@ -5,13 +5,16 @@ import {
   computeEffectiveShellWidths,
   computeVisualViewportState,
   DEFAULT_PANEL_SIZES,
+  getSessionRailWidth,
   isEditableElement,
   isMobileViewport,
   isPhoneViewport,
   LEFT_RAIL_WIDTH_PX,
   MOBILE_BREAKPOINT_PX,
   PHONE_BREAKPOINT_PX,
+  PHONE_RAIL_WIDTH_PX,
   PANEL_SIZE_BOUNDS,
+  RAIL_WIDTH_PX,
   sanitizePanelSizes,
 } from './panelSizing';
 
@@ -82,6 +85,13 @@ describe('panelSizing helpers', () => {
     expect(isPhoneViewport(PHONE_BREAKPOINT_PX)).toBe(true);
     expect(isPhoneViewport(PHONE_BREAKPOINT_PX + 1)).toBe(false);
     expect(isPhoneViewport(Number.NaN)).toBe(false);
+
+    expect(PHONE_RAIL_WIDTH_PX).toBe(36);
+    expect(RAIL_WIDTH_PX).toBe(44);
+    expect(getSessionRailWidth(360)).toBe(PHONE_RAIL_WIDTH_PX);
+    expect(getSessionRailWidth(PHONE_BREAKPOINT_PX)).toBe(PHONE_RAIL_WIDTH_PX);
+    expect(getSessionRailWidth(PHONE_BREAKPOINT_PX + 1)).toBe(RAIL_WIDTH_PX);
+    expect(getSessionRailWidth(1440)).toBe(RAIL_WIDTH_PX);
   });
 
   it('classifies editable elements accurately', () => {

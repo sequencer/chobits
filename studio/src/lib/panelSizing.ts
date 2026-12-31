@@ -24,14 +24,19 @@ export const PANEL_SIZES_STORAGE_KEY = 'chobits.panelSizes.v1';
 export const MOBILE_BREAKPOINT_PX = 920;
 export const PHONE_BREAKPOINT_PX = 540;
 export const LEFT_RAIL_WIDTH_PX = 48;
+export const RAIL_WIDTH_PX = 44;
+export const PHONE_RAIL_WIDTH_PX = 36;
 
-const RAIL_WIDTH_PX = 44, MIN_CENTER_PX = 280, MIN_EDITOR_SURFACE_PX = 200, MIN_EFFECTIVE_BROWSER_PX = 150;
+const MIN_CENTER_PX = 280, MIN_EDITOR_SURFACE_PX = 200, MIN_EFFECTIVE_BROWSER_PX = 150;
 
 export const isMobileViewport = (viewportWidth: number): boolean =>
   Number.isFinite(viewportWidth) && viewportWidth <= MOBILE_BREAKPOINT_PX;
 
 export const isPhoneViewport = (viewportWidth: number): boolean =>
   Number.isFinite(viewportWidth) && viewportWidth <= PHONE_BREAKPOINT_PX;
+
+export const getSessionRailWidth = (viewportWidth: number): number =>
+  isPhoneViewport(viewportWidth) ? PHONE_RAIL_WIDTH_PX : RAIL_WIDTH_PX;
 
 export const clampPanelSize = (val: number, min: number, max: number): number =>
   !Number.isFinite(val) ? min : val < min ? min : val > max ? max : val;

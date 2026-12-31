@@ -886,6 +886,7 @@
     transform $duration-moderate-01 motion(entrance, expressive),
     opacity $duration-fast-02 motion(entrance, productive),
     visibility 0ms linear 0ms;
+  @container gl-center (max-width: 24rem) { padding-inline: $spacing-03; }
   @container gl-center (min-width: 34rem) { padding: $spacing-04 $spacing-06 $spacing-05; }
   @container gl-center (min-width: 48rem) { padding: $spacing-04 clamp(2rem, 5cqi, 4rem) $spacing-05; }
 }
@@ -1244,6 +1245,11 @@
   .cb-composer-textarea, .cb-composer-ghost-mirror { @include type.type-style('body-02'); }
   .cb-composer-bottom-bar .cds--btn--icon-only { min-inline-size: 2.5rem; min-block-size: 2.5rem; }
   .cb-composer-image-remove { inline-size: $spacing-07; block-size: $spacing-07; }
+}
+
+@container gl-center (max-width: 24rem) {
+  .cb-composer-bottom-bar { gap: $spacing-01; }
+  .cb-composer-bottom-bar .cds--btn--icon-only { min-inline-size: 2.25rem; }
 }
 
 @media (max-width: 41.99rem) {

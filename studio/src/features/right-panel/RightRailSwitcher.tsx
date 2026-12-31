@@ -13,12 +13,11 @@ const EMPTY_REPOS: ThreadManagedRepository[] = [];
 export interface RightRailSwitcherProps {
   thread: Thread;
   previewAvailable?: boolean;
-  variant?: 'rail' | 'bar';
 }
 
 export const RightRailSwitcher = memo(function RightRailSwitcher({
   thread,
-  variant = 'rail', previewAvailable,
+  previewAvailable,
 }: RightRailSwitcherProps) {
   const t = useSliceT(PANEL_MESSAGES);
   const actions = useStudioActions();
@@ -51,7 +50,6 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({
   const gitBadgeNum = cloningRepoCount > 0 ? cloningRepoCount : gitChangeCount;
 
   useEffect(() => {
-    if (variant !== 'rail') return undefined;
     const onKeyDown = (e: KeyboardEvent) => {
       if (!e.repeat && (e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'Period') {
         e.preventDefault();
@@ -60,15 +58,14 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [actions, thread.id, variant]);
+  }, [actions, thread.id]);
 
   const selectMode = (mode: RightPanelMode) => {
-    if (variant === 'bar' && rightPanelOpen && rightPanelMode === mode) return;
     actions.toggleRightPanelMode(mode, thread.id);
   };
 
-  const buttons = (
-    <>
+  return (
+    <aside className="session-rail" aria-label={t('rightPanelModeAria')}>
       <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'info'} aria-label={t('tabThreadInfo')} title={t('railInspectorTitle')} onClick={() => selectMode('info')}>
         <SettingsAdjust size={18} aria-hidden="true" />
       </button>
@@ -86,7 +83,7 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({
         )}
       </button>
 
-      {variant === 'rail' && <span className="session-rail-divider" aria-hidden="true" />}
+      <span className="session-rail-divider" aria-hidden="true" />
 
       <button type="button" className="session-rail-btn" aria-pressed={gitActive} aria-label={gitBadgeNum > 0 ? `${t('tabGit')} (${gitBadgeNum})` : t('tabGit')} title={t('railGitTitle')} data-testid="rail-git-btn" onClick={() => selectMode('git')}>
         <Branch size={18} aria-hidden="true" />
@@ -109,32 +106,12 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({
         </button>
       )}
 
-      {variant === 'rail' ? (
-        <div className="session-rail-bottom">
-          <span className="session-rail-divider" aria-hidden="true" />
-          <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'devtools'} aria-label={t('tabDevtools')} title={t('railDevtoolsTitle')} data-testid="rail-devtools-btn" onClick={() => selectMode('devtools')}>
-            <Debug size={18} aria-hidden="true" />
-          </button>
-        </div>
-      ) : (
+      <div className="session-rail-bottom">
+        <span className="session-rail-divider" aria-hidden="true" />
         <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'devtools'} aria-label={t('tabDevtools')} title={t('railDevtoolsTitle')} data-testid="rail-devtools-btn" onClick={() => selectMode('devtools')}>
           <Debug size={18} aria-hidden="true" />
         </button>
-      )}
-    </>
-  );
-
-  if (variant === 'bar') {
-    return (
-      <div className="cb-mobile-sheet-tabs" role="toolbar" aria-label={t('rightPanelModeAria')}>
-        {buttons}
       </div>
-    );
-  }
-
-  return (
-    <aside className="session-rail" aria-label={t('rightPanelModeAria')}>
-      {buttons}
     </aside>
   );
 });

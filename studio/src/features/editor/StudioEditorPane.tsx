@@ -251,13 +251,13 @@ function loadSavedFontSize(): number {
 }
 
 export interface StudioEditorPaneProps {
-  thread: Thread; fileBrowserWidth?: number; rightPaneWidth?: number;
-  onFileBrowserWidthChange?: (next: number) => void;
+  thread: Thread; compact?: boolean; fileBrowserWidth?: number; rightPaneWidth?: number;
+  onFileBrowserWidthChange?: (nextWidth: number) => void;
 }
 
 /** Read-only Carbon Monaco viewer + Shiki + Diff Compare + Markdown Split/Preview + FileBrowser workbench. */
 export const StudioEditorPane = memo(function StudioEditorPane({
-  thread, fileBrowserWidth, rightPaneWidth, onFileBrowserWidthChange,
+  thread, compact = false, fileBrowserWidth, rightPaneWidth, onFileBrowserWidthChange,
 }: StudioEditorPaneProps) {
   const { locale, tc } = useI18n();
   const t = useSliceT(PANEL_MESSAGES);
@@ -437,7 +437,7 @@ export const StudioEditorPane = memo(function StudioEditorPane({
   const activeByteSize = activeFile?.sizeBytes ?? utf8ByteLength(activeText);
   const apple = appleKeyboard();
   const resolvedRightPaneWidth = rightPaneWidth ?? PANEL_SIZE_BOUNDS.rightWideWidth.defaultValue;
-  const isCompactPane = resolvedRightPaneWidth <= 480;
+  const isCompactPane = compact || resolvedRightPaneWidth <= 480;
   const [compactBrowserOpen, setCompactBrowserOpen] = useState(() => !activePath);
   const prevActivePathRef = useRef(activePath);
   useEffect(() => {
