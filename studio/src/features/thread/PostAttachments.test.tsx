@@ -164,6 +164,11 @@ describe('PostAttachments inline image, audio, and video rendering', () => {
     const modal = '.cb-image-lightbox-modal';
     await click('.cb-att-list > :first-child');
     expect(document.querySelector(modal + ' img')?.getAttribute('alt')).toBe('one.png');
+    const toolbar = document.querySelector('.cb-gallery-toolbar')!;
+    expect(toolbar.querySelectorAll('.cb-media-navigation button')).toHaveLength(2);
+    expect(toolbar.querySelectorAll('.cb-gallery-zoom button')).toHaveLength(3);
+    expect(toolbar.querySelector('.cb-gallery-download')).toBeTruthy();
+    expect(document.querySelector('.cb-gallery-stage button')).toBeNull();
     expect(document.querySelectorAll('.cb-gallery-strip button')).toHaveLength(4);
     expect(document.querySelector('.cb-gallery-strip [aria-current]')?.getAttribute('aria-label')).toBe('one.png');
     await click('.cb-gallery-zoom button:last-child');
@@ -174,6 +179,8 @@ describe('PostAttachments inline image, audio, and video rendering', () => {
     await click('.cb-gallery-strip button:first-child');
     await click('.cb-media-navigation button:first-child');
     expect(document.querySelector(modal + ' video')).toBeTruthy();
+    expect(toolbar.querySelector('.cb-gallery-zoom')).toBeNull();
+    expect(toolbar.querySelector('.cb-gallery-download')).toBeTruthy();
     await click('.cb-media-navigation button:last-child');
     await click('.cb-media-navigation button:last-child');
     expect(document.querySelector(modal + ' audio')).toBeTruthy();

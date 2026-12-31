@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type ImgHTMLAttributes, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import { createContext, useContext, useEffect, useRef, useState, type ImgHTMLAttributes, type ReactNode } from 'react';
 import { Modal } from '@carbon/react';
 import { ChevronLeft, ChevronRight, Download, ZoomIn, ZoomOut, ZoomReset } from '@carbon/icons-react';
 import { FastIconButton as IconButton } from './FastCarbon';
@@ -6,6 +7,9 @@ import { useI18n, useSliceT } from '../i18n';
 import { GALLERY_MESSAGES } from '../i18n/galleryMessages';
 import '../styles/carbon-modal.scss';
 import './MediaGallery.scss';
+
+// Keep zoom state local to the active image while placing its controls in the shared footer.
+const GalleryControls = createContext<HTMLDivElement | null>(null);
 
 export interface GalleryItem {
   key: string;
@@ -29,6 +33,7 @@ export function MediaGallery({ items, index, onSelect, onClose, onDownload, chil
   const t = useSliceT(GALLERY_MESSAGES);
   const current = items[index];
   const multiple = items.length > 1;
+  const [controls, setControls] = useState<HTMLDivElement | null>(null);
   const stage = useRef<HTMLDivElement>(null);
   const selected = useRef<HTMLButtonElement>(null);
   const swipe = useRef<{ id: number; x: number; y: number } | null>(null);
@@ -46,7 +51,7 @@ export function MediaGallery({ items, index, onSelect, onClose, onDownload, chil
       event.preventDefault();
       event.stopPropagation();
       // The current slide's controls unmount when switching with the keyboard.
-      if ((event.target as Element).closest('.cb-gallery-content')) stage.current?.focus();
+      if ((event.target as Element).closest('.cb-gallery-content, .cb-gallery-zoom')) stage.current?.focus();
       move(event.key === 'ArrowLeft' ? -1 : 1);
     }}>
       <Modal
@@ -56,29 +61,15 @@ export function MediaGallery({ items, index, onSelect, onClose, onDownload, chil
         className="cb-image-lightbox-modal cb-gallery"
         selectorPrimaryFocus=".cb-gallery-stage"
         modalHeading={
-          <>
-            <span aria-live="polite" title={current.name}>{current.name}</span>
-            {onDownload && (
-              <IconButton className="cb-gallery-download" kind="ghost" label={t('download')} onClick={onDownload}>
-                <Download size={20} />
-              </IconButton>
-            )}
-          </>
+          <span className="cb-gallery-title" aria-live="polite">
+            <span title={current.name}>{current.name}</span>
+            {current.size && <span className="cb-gallery-size">{current.size}</span>}
+          </span>
         }
         closeButtonLabel={tc('close')}
         onRequestClose={onClose}
       >
         <div ref={stage} className="cb-gallery-stage" tabIndex={-1}>
-          {multiple && (
-            <div className="cb-media-navigation">
-              <IconButton kind="ghost" label={t('previousMedia')} onClick={() => move(-1)}>
-                <ChevronLeft size={24} />
-              </IconButton>
-              <IconButton kind="ghost" label={t('nextMedia')} onClick={() => move(1)}>
-                <ChevronRight size={24} />
-              </IconButton>
-            </div>
-          )}
           <div
             className="cb-gallery-content"
             key={current.key}
@@ -98,11 +89,8 @@ export function MediaGallery({ items, index, onSelect, onClose, onDownload, chil
               if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(event.clientY - start.y)) move(dx < 0 ? 1 : -1);
             }}
           >
-            {children}
+            <GalleryControls.Provider value={controls}>{children}</GalleryControls.Provider>
           </div>
-        </div>
-        <div className="cb-gallery-meta" aria-live="polite">
-          {[multiple && `${index + 1} / ${items.length}`, current.size].filter(Boolean).join(' · ')}
         </div>
         {multiple && (
           <div className="cb-gallery-strip">
@@ -121,6 +109,25 @@ export function MediaGallery({ items, index, onSelect, onClose, onDownload, chil
             ))}
           </div>
         )}
+        <div className="cb-gallery-toolbar" role="group" aria-label={t('galleryControls')}>
+          {multiple && (
+            <div className="cb-media-navigation">
+              <IconButton kind="ghost" size="md" label={t('previousMedia')} onClick={() => move(-1)}>
+                <ChevronLeft size={20} />
+              </IconButton>
+              <span aria-live="polite">{index + 1} / {items.length}</span>
+              <IconButton kind="ghost" size="md" label={t('nextMedia')} onClick={() => move(1)}>
+                <ChevronRight size={20} />
+              </IconButton>
+            </div>
+          )}
+          <div className="cb-gallery-tools" ref={setControls} />
+          {onDownload && (
+            <IconButton className="cb-gallery-download" kind="ghost" size="md" label={t('download')} onClick={onDownload}>
+              <Download size={20} />
+            </IconButton>
+          )}
+        </div>
       </Modal>
     </div>
   );
@@ -130,6 +137,7 @@ const origin = { x: 0, y: 0 };
 
 export function GalleryImage(props: ImgHTMLAttributes<HTMLImageElement>) {
   const t = useSliceT(GALLERY_MESSAGES);
+  const controls = useContext(GalleryControls);
   const [scale, setScale] = useState(1);
   const [offset, setOffset] = useState(origin);
   const drag = useRef<{ id: number; x: number; y: number } | null>(null);
@@ -169,17 +177,20 @@ export function GalleryImage(props: ImgHTMLAttributes<HTMLImageElement>) {
         <img {...props} ref={image} draggable={false} className="cb-image-lightbox-img"
           style={{ transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})` }} />
       </div>
-      <div className="cb-gallery-zoom">
-        <IconButton kind="ghost" size="md" label={t('galleryZoomOut')} disabled={scale === 1} onClick={() => zoom(scale / 2)}>
-          <ZoomOut size={20} />
-        </IconButton>
-        <IconButton kind="ghost" size="md" label={t('galleryReset')} disabled={scale === 1} onClick={() => zoom(1)}>
-          <ZoomReset size={20} />
-        </IconButton>
-        <IconButton kind="ghost" size="md" label={t('galleryZoomIn')} disabled={scale === 8} onClick={() => zoom(scale * 2)}>
-          <ZoomIn size={20} />
-        </IconButton>
-      </div>
+      {controls && createPortal(
+        <div className="cb-gallery-zoom">
+          <IconButton kind="ghost" size="md" label={t('galleryZoomOut')} disabled={scale === 1} onClick={() => zoom(scale / 2)}>
+            <ZoomOut size={20} />
+          </IconButton>
+          <IconButton kind="ghost" size="md" label={t('galleryReset')} disabled={scale === 1} onClick={() => zoom(1)}>
+            <ZoomReset size={20} />
+          </IconButton>
+          <IconButton kind="ghost" size="md" label={t('galleryZoomIn')} disabled={scale === 8} onClick={() => zoom(scale * 2)}>
+            <ZoomIn size={20} />
+          </IconButton>
+        </div>,
+        controls,
+      )}
     </>
   );
 }
