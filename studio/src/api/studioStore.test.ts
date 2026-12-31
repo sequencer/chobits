@@ -579,7 +579,7 @@ describe('project & thread access helpers', () => {
     // Deleting a project moves all its threads and buffered draft into Uncategorized (projectId = null) and clears project pins
     const aliceDrafts = [
       {
-        id: 'draft-alice-01',
+        id: 'draft-alice-01', version: 1,
         title: 'SPIFFE Draft',
         prompt: 'Draft prompt',
         projectId: 'proj-fed',
@@ -629,7 +629,7 @@ describe('project & thread access helpers', () => {
     expect(INITIAL_USER_THREAD_DRAFTS).toEqual({});
 
     const first = {
-      id: 'draft-1',
+      id: 'draft-1', version: 1,
       title: 'Draft One',
       prompt: 'Prompt one',
       projectId: 'proj-axi',
@@ -637,7 +637,7 @@ describe('project & thread access helpers', () => {
       updatedAt: '10:00:00',
     };
     const second = {
-      id: 'draft-2',
+      id: 'draft-2', version: 1,
       title: 'Draft Two',
       prompt: 'Prompt two',
       projectId: 'proj-fed',
@@ -653,7 +653,8 @@ describe('project & thread access helpers', () => {
     expect(list2[0]?.id).toBe('draft-2');
     expect(list2[0]?.prompt).toBe('Prompt two');
 
-    const afterAbandon = deleteThreadDraftHelper(list2, 'draft-2');
+    expect(deleteThreadDraftHelper(list2, 'draft-2', 0)).toEqual(list2);
+    const afterAbandon = deleteThreadDraftHelper(list2, 'draft-2', 1);
     expect(afterAbandon).toEqual([]);
   });
 });

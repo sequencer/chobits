@@ -1628,12 +1628,18 @@ async fn update_thread_draft(
     Ok(Json(engine.upsert_thread_draft(&actor, Some(&draft_id), req).await?))
 }
 
+#[derive(Deserialize)]
+struct DraftVersionQuery {
+    version: i64,
+}
+
 async fn delete_thread_draft(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
     Path(draft_id): Path<String>,
+    Query(query): Query<DraftVersionQuery>,
 ) -> FedResult<Json<Value>> {
-    Ok(Json(engine.delete_thread_draft(&actor, &draft_id).await?))
+    Ok(Json(engine.delete_thread_draft(&actor, &draft_id, query.version).await?))
 }
 
 #[derive(Deserialize)]

@@ -6,6 +6,7 @@ import {
   apiCreatePost,
   apiCreateThread,
   apiCreateThreadDraft,
+  apiUpdateThreadDraft,
   apiDecideExecutionHold,
   apiDeleteProject,
   apiDeleteThreadDraft,
@@ -341,18 +342,21 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
       projectId: 'proj-fed',
       summaryAgent: null,
     });
-    const d2 = await apiCreateThreadDraft({
+    const d2 = await apiUpdateThreadDraft(d1.id, {
+      version: d1.version,
       title: 'Second Draft',
       prompt: 'Second prompt',
       projectId: null,
       summaryAgent: null,
     });
-    expect(d1.id).not.toBe(d2.id);
+    expect(d1.id).toBe(d2.id);
+    expect(d2.version).toBe(d1.version + 1);
+    await apiDeleteThreadDraft(d1.id, d1.version);
     const withDraft = await fetchStudioBootstrap();
     expect(withDraft.userThreadDrafts).toHaveLength(1);
     expect(withDraft.userThreadDrafts?.[0]?.prompt).toBe('Second prompt');
 
-    await apiDeleteThreadDraft(d2.id);
+    await apiDeleteThreadDraft(d2.id, d2.version);
     const afterDiscard = await fetchStudioBootstrap();
     expect(afterDiscard.userThreadDrafts).toEqual([]);
 
@@ -364,7 +368,7 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
     expect(restored?.attachments?.[0]).toMatchObject({ sha256: image.sha256, kind: 'image', sizeBytes: 3 });
     const published = await apiCreateThread({
       title: 'Image', prompt: '', projectId: null, summaryAgent: null,
-      draftId: imageDraft.id, attachments: restored?.attachments,
+      draftId: imageDraft.id, draftVersion: imageDraft.version, attachments: restored?.attachments,
     });
     expect(published.thread.items[0]).toMatchObject({ attachments: [{ sha256: image.sha256 }] });
     expect((await fetchStudioBootstrap()).userThreadDrafts).toEqual([]);

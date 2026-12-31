@@ -727,8 +727,13 @@ export class DemoVirtualServer {
       return this.persistNoContent();
     }
     if (sub[0] === 'thread-drafts') {
+      const current = this.state.userThreadDraftsByViewer[viewer]?.[0];
       if ((method === 'POST' && sub.length === 1) || (method === 'PUT' && sub[1])) {
+        if (method === 'POST' ? current : !current || current.id !== sub[1] || current.version !== body.version) {
+          return err(409, 'Draft changed in another editor');
+        }
         const draft: NewThreadDraft = {
+          version: (current?.version ?? 0) + 1,
           attachments: Array.isArray(body.attachments) ? body.attachments.map(normalizeAttachmentFromWire) : [],
           ...(Array.isArray(body.repositories) ? { repositories: body.repositories as NewThreadDraft['repositories'] } : {}),
           spawnAgent: body.spawnAgent as NewThreadDraft['spawnAgent'],
@@ -737,7 +742,10 @@ export class DemoVirtualServer {
         };
         this.state.userThreadDraftsByViewer[viewer] = [draft]; return this.persistOk(draft);
       }
-      if (method === 'DELETE' && sub[1]) { this.state.userThreadDraftsByViewer[viewer] = []; return this.persistNoContent(); }
+      if (method === 'DELETE' && sub[1]) {
+        if (current?.id === sub[1] && current.version === Number(query?.get('version'))) this.state.userThreadDraftsByViewer[viewer] = [];
+        return this.persistNoContent();
+      }
     }
     if (sub[0] === 'secrets' || sub[0] === 'secret-leases') return this.handleDemoSecretsRoute(method, sub, body);
     return ok();
@@ -1564,7 +1572,7 @@ export class DemoVirtualServer {
     }
     if (body.draftId) {
       const viewer = this.state.viewer;
-      this.state.userThreadDraftsByViewer[viewer] = (this.state.userThreadDraftsByViewer[viewer] ?? []).filter((d) => d.id !== body.draftId);
+      this.state.userThreadDraftsByViewer[viewer] = (this.state.userThreadDraftsByViewer[viewer] ?? []).filter((d) => d.id !== body.draftId || d.version !== body.draftVersion);
     }
     this.state.threads.unshift(thread); this.state.filesByThread[threadId] = files; this.state.foldersByThread[threadId] = []; this.state.gitByThread[threadId] = git;
     if (Array.isArray(body.repositories) && body.repositories.length > 0) {

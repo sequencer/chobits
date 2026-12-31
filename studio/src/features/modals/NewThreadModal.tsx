@@ -82,7 +82,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   const actions = useStudioActions();
   const {
     theme, viewer, completionModel, projects, identities, defaultProjectId,
-    savedDraft, lastAgentRename, canTalkInProject, gitCloneHistory, secrets,
+    savedDraft: initialDraft, lastAgentRename, canTalkInProject, gitCloneHistory, secrets,
   } = useStudioSelector(
     (s) => ({
       theme: s.theme, viewer: s.viewer, completionModel: s.completionModel, projects: s.projects,
@@ -99,6 +99,8 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     () => projects.filter((p) => p.status !== 'archived' && canTalkInProject(p)),
     [canTalkInProject, projects],
   );
+  // Keep the content and its version together across bootstrap refreshes.
+  const [savedDraft] = useState(initialDraft);
   const [prompt, setPrompt] = useState(() => savedDraft?.prompt ?? '');
   const [agentDraft, setAgentDraft] = useState<SpawnAgentInput | null>(savedDraft?.spawnAgent ?? null);
   const spawnAgent = selectedThreadAgent(prompt, agentDraft);
@@ -258,14 +260,14 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   const deleteEmptySavedDraftAndClose = useCallback(async (draftId: string) => {
     setDraftActionBusy(true);
     setSubmitError(null);
-    const res = await actions.deleteThreadDraft(draftId);
+    const res = await actions.deleteThreadDraft(draftId, savedDraft?.version);
     setDraftActionBusy(false);
     if (res.error) {
       setSubmitError(res.error);
       return;
     }
     actions.closeNewThreadModal();
-  }, [actions]);
+  }, [actions, savedDraft]);
 
   const requestExit = useCallback((): boolean => {
     if (submitting || draftActionBusy) return false;
@@ -384,6 +386,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
       summaryAgent: null,
       spawnAgent,
       draftId: savedDraft?.id,
+      draftVersion: savedDraft?.version,
       ...(attachedCopies.length > 0 ? { attachments: attachedCopies } : {}),
     });
     if (res.error) {
@@ -404,7 +407,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     if (draftActionBusy) return;
     setDraftActionBusy(true);
     setDraftError(null);
-    const res = await actions.deleteThreadDraft(savedDraft?.id);
+    const res = await actions.deleteThreadDraft(savedDraft?.id, savedDraft?.version);
     setDraftActionBusy(false);
     if (res.error) {
       setDraftError(res.error);
@@ -422,6 +425,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
       attachments: attachedCopies,
       ...(repositories.length > 0 ? { repositories } : {}),
       id: savedDraft?.id ?? null,
+      version: savedDraft?.version,
       title: '',
       prompt,
       projectId: resolvedProjectId,

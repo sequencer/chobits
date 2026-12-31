@@ -299,8 +299,8 @@ export function upsertThreadDraftHelper(_current: readonly NewThreadDraft[], dra
   return [draft];
 }
 
-export function deleteThreadDraftHelper(_current: readonly NewThreadDraft[], _draftId?: string): NewThreadDraft[] {
-  return [];
+export function deleteThreadDraftHelper(current: readonly NewThreadDraft[], id?: string, version?: number): NewThreadDraft[] {
+  return current.filter((d) => d.id !== id || d.version !== version);
 }
 
 export function getThreadWorkspaceSlugHelper(thread: Thread): string {

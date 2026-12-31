@@ -467,9 +467,19 @@ color. Omitting the field preserves it. A saved new-thread draft can carry
 the same optional `spawnAgent` settings as thread creation. Saving the draft
 does not provision an agent. Validate the settings when creating the thread.
 Drafts preserve structured `attachments` from the author's private pre-thread
-stages. Return these manifests on save and bootstrap. When a thread creation
-request includes `draftId`, consume that author's matching draft in the same
-transaction as the new thread. A failed creation leaves the draft intact.
+stages. Return these manifests and the draft `version` on save and bootstrap.
+
+Each viewer has one active new-thread draft per site. POST creates version 1.
+PUT supplies the current version and increments it. Concurrent first saves
+and stale updates return 409. DELETE uses the `version` query parameter and
+leaves a newer draft intact. Migration archives older duplicates in place,
+including their attachment references. Only the newest remains active.
+
+Capture the draft ID and version when opening the editor. Thread creation
+accepts `draftId` and `draftVersion` together and consumes the matching version
+in the creation transaction. A stale editor may publish its own content while
+preserving newer edits. Failed creation preserves the draft. Include attachment
+manifests in the idempotency check even when creating without a draft.
 
 For `GET /api/v1/studio/events`, sample `bootId` and `currentSeq` before the
 first bootstrap read. Connect with `?after=<bootId>:<currentSeq>`. On reconnect

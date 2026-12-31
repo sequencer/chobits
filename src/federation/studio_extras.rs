@@ -2899,23 +2899,25 @@ impl FederationEngine {
     ) -> FedResult<Value> {
         let did = id
             .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("dr-{}", &new_uuid_v4().simple().to_string()[..10]));
+            .unwrap_or_else(|| format!("dr-{}", new_uuid_v4().simple()));
         let viewer_lc = actor.address.as_canonical().to_ascii_lowercase();
         let now = now_iso();
         let mut tx = self.db.begin_write().await?;
-        if let Some(existing_owner) = sqlx::query_scalar::<_, String>(
-            "SELECT viewer_address FROM user_thread_drafts WHERE id = $1 AND site_id = $2",
+        // BEGIN IMMEDIATE serializes the comparison and write, including first saves.
+        let current: Option<(String, i64)> = sqlx::query_as(
+            "SELECT id, version FROM user_thread_drafts
+             WHERE site_id = $1 AND lower(viewer_address) = $2 AND archived = 0",
         )
-        .bind(&did)
         .bind(self.site_id())
+        .bind(&viewer_lc)
         .fetch_optional(&mut *tx)
-        .await?
-            && !existing_owner.eq_ignore_ascii_case(&viewer_lc)
-        {
-            return Err(FedError::Forbidden(
-                "Cannot overwrite another user's draft".into(),
-            ));
-        }
+        .await?;
+        let version = match (current, id, req.version) {
+            (None, None, None) => 1,
+            (Some((active, version)), Some(expected), Some(v))
+                if active == expected && version == v => version + 1,
+            _ => return Err(FedError::conflict("Draft changed in another editor")),
+        };
         let attachments = self
             .validate_and_resolve_attachments_tx(
                 &mut tx,
@@ -2926,16 +2928,17 @@ impl FederationEngine {
             )
             .await?;
         let repos_json = to_json(&req.repositories)?;
-        sqlx::query(
-            "INSERT INTO user_thread_drafts (id, site_id, viewer_address, title, prompt, project_id, summary_agent, updated_at, spawn_agent_json, repositories_json, attachments_json)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        let saved = sqlx::query(
+            "INSERT INTO user_thread_drafts (id, site_id, viewer_address, title, prompt, project_id, summary_agent, updated_at, spawn_agent_json, repositories_json, attachments_json, version)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              ON CONFLICT (id) DO UPDATE SET
-                title = excluded.title, prompt = excluded.prompt,
+                version = excluded.version, title = excluded.title, prompt = excluded.prompt,
                 project_id = excluded.project_id, summary_agent = excluded.summary_agent,
                 updated_at = excluded.updated_at, spawn_agent_json = excluded.spawn_agent_json,
                 repositories_json = excluded.repositories_json, attachments_json = excluded.attachments_json
              WHERE user_thread_drafts.site_id = excluded.site_id
-               AND LOWER(user_thread_drafts.viewer_address) = LOWER(excluded.viewer_address)",
+               AND LOWER(user_thread_drafts.viewer_address) = LOWER(excluded.viewer_address)
+               AND user_thread_drafts.archived = 0 AND user_thread_drafts.version = excluded.version - 1",
         )
         .bind(&did)
         .bind(self.site_id())
@@ -2948,11 +2951,16 @@ impl FederationEngine {
         .bind(req.spawn_agent.as_ref().map(to_json).transpose()?)
         .bind(&repos_json)
         .bind(to_json(&attachments)?)
+        .bind(version)
         .execute(&mut *tx)
         .await?;
+        if saved.rows_affected() != 1 {
+            return Err(FedError::conflict("Draft changed in another editor"));
+        }
         tx.commit().await?;
         Ok(json!({
             "id": did,
+            "version": version,
             "title": req.title,
             "prompt": req.prompt,
             "projectId": req.project_id,
@@ -3645,16 +3653,17 @@ impl FederationEngine {
         Ok(out)
     }
 
-    pub async fn delete_thread_draft(&self, actor: &Actor, draft_id: &str) -> FedResult<Value> {
-        sqlx::query(
-            "DELETE FROM user_thread_drafts WHERE site_id = $1 AND viewer_address = $2 AND id = $3",
+    pub async fn delete_thread_draft(&self, actor: &Actor, draft_id: &str, version: i64) -> FedResult<Value> {
+        let result = sqlx::query(
+            "DELETE FROM user_thread_drafts WHERE site_id = $1 AND lower(viewer_address) = lower($2) AND id = $3 AND version = $4 AND archived = 0",
         )
         .bind(self.site_id())
         .bind(actor.address.as_canonical())
         .bind(draft_id)
+        .bind(version)
         .execute(self.db.pool())
         .await?;
-        Ok(json!({ "deleted": true }))
+        Ok(json!({ "deleted": result.rows_affected() == 1 }))
     }
 
     pub async fn set_user_thread_pin(&self, actor: &Actor, route_id: &str, pinned: bool) -> FedResult<Value> {

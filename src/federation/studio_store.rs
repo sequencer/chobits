@@ -125,6 +125,8 @@ pub struct CreateThreadReq {
     #[serde(default)]
     pub draft_id: Option<String>,
     #[serde(default)]
+    pub draft_version: Option<i64>,
+    #[serde(default)]
     pub auto_title: bool,
     pub title: String,
     #[serde(default)]
@@ -443,6 +445,8 @@ pub struct UpdatePreferencesReq {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpsertDraftReq {
+    #[serde(default)]
+    pub version: Option<i64>,
     #[serde(default)]
     pub attachments: Vec<AttachmentManifest>,
     #[serde(default)]
@@ -1126,8 +1130,16 @@ impl FederationEngine {
             sha256_hex(to_json(&(intent_hash, &req.secret_lease_ids))?.as_bytes())
         };
 
+        if req.draft_id.is_some() != req.draft_version.is_some() {
+            return Err(FedError::BadRequest("draftId and draftVersion must be supplied together".into()));
+        }
+        let intent_hash = if req.attachments.is_empty() {
+            intent_hash
+        } else {
+            sha256_hex(to_json(&(intent_hash, &req.attachments))?.as_bytes())
+        };
         let intent_hash = if let Some(id) = &req.draft_id {
-            sha256_hex(to_json(&(intent_hash, id, &req.attachments))?.as_bytes())
+            sha256_hex(to_json(&(intent_hash, id, req.draft_version))?.as_bytes())
         } else {
             intent_hash
         };
@@ -1392,14 +1404,16 @@ impl FederationEngine {
         };
 
         // Validate while the draft still protects its stages. Roll back on any creation error.
+        // A newer draft in another editor must survive this publication.
         if let Some(id) = &req.draft_id {
             sqlx::query(
                 "DELETE FROM user_thread_drafts
-                 WHERE site_id = $1 AND lower(viewer_address) = lower($2) AND id = $3",
+                 WHERE site_id = $1 AND lower(viewer_address) = lower($2) AND id = $3 AND version = $4 AND archived = 0",
             )
             .bind(self.site_id())
             .bind(&actor_canon)
             .bind(id)
+            .bind(req.draft_version)
             .execute(&mut *tx)
             .await?;
         }
@@ -7914,10 +7928,9 @@ impl FederationEngine {
         .unwrap_or_default();
         let user_pinned_threads: Vec<String> = pin_rows.into_iter().map(|r| r.get::<String, _>(0)).collect();
         let draft_rows = sqlx::query(
-            "SELECT id, title, prompt, project_id, summary_agent, updated_at, spawn_agent_json, attachments_json, repositories_json
+            "SELECT id, title, prompt, project_id, summary_agent, updated_at, spawn_agent_json, attachments_json, repositories_json, version
              FROM user_thread_drafts
-             WHERE site_id = $1 AND LOWER(viewer_address) = $2
-             ORDER BY updated_at DESC",
+             WHERE site_id = $1 AND LOWER(viewer_address) = $2 AND archived = 0",
         )
         .bind(self.site_id())
         .bind(&viewer_lc)
@@ -7937,6 +7950,7 @@ impl FederationEngine {
                     "updatedAt": r.get::<String, _>(5),
                     "repositories": repositories,
                     "attachments": parse_json(r.get("attachments_json"))?,
+                    "version": r.get::<i64, _>("version"),
                     "spawnAgent": r.get::<Option<&str>, _>(6).map(parse_json).transpose()?,
                 }))
             })

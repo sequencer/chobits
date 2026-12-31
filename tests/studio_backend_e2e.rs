@@ -269,7 +269,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     assert_eq!(fresh["userThreadDrafts"][0]["repositories"][0]["baseRef"], "feature/test");
     assert_eq!(fresh["userThreadDrafts"][0]["spawnAgent"]["model"], "test-model");
     assert_eq!(fresh["userThreadDrafts"][0]["spawnAgent"], draft["spawnAgent"]);
-    http.delete(format!("{url}/api/v1/me/thread-drafts/{draft_id}"))
+    http.delete(format!("{url}/api/v1/me/thread-drafts/{draft_id}?version=1"))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -6700,6 +6700,7 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
             chobits::federation::studio_store::UpsertDraftReq {
                 repositories: Vec::new(),
                 attachments: Vec::new(),
+                version: None,
                 title: "Alice private".into(),
                 prompt: "secret".into(),
                 project_id: None,
@@ -6716,6 +6717,7 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
             chobits::federation::studio_store::UpsertDraftReq {
                 repositories: Vec::new(),
                 attachments: Vec::new(),
+                version: Some(1),
                 title: "Hijacked".into(),
                 prompt: "evil".into(),
                 project_id: None,
@@ -8620,7 +8622,7 @@ async fn saved_draft_retains_private_image_until_publish() {
     assert!(engine.share.exists(sha.clone()).await.unwrap());
 
     let mut publish: CreateThreadReq = serde_json::from_value(json!({
-        "title": "Image", "draftId": draft["id"], "attachments": draft["attachments"],
+        "title": "Image", "draftId": draft["id"], "draftVersion": draft["version"], "attachments": draft["attachments"],
         "secretLeaseIds": ["missing"]
     })).unwrap();
     assert!(engine.create_studio_thread(&alice, publish.clone()).await.is_err());
@@ -8629,6 +8631,94 @@ async fn saved_draft_retains_private_image_until_publish() {
     publish.secret_lease_ids.clear();
     engine.create_studio_thread(&alice, publish).await.unwrap();
     assert_eq!(engine.get_studio_bootstrap(&alice).await.unwrap()["userThreadDrafts"], json!([]));
+    for handle in handles {
+        handle.abort();
+    }
+}
+
+#[tokio::test]
+async fn stale_draft_publish_preserves_concurrent_edits() {
+    use chobits::federation::studio_store::UpsertDraftReq;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, _, handles) = spawn_local_site(tmp.path(), "draft-race", |_| {}).await;
+    let alice = engine.ensure_human_user("idp", "alice", "alice", "Alice").await.unwrap();
+    let first = UpsertDraftReq { prompt: "first".into(), ..Default::default() };
+    let (a, b) = tokio::join!(
+        engine.upsert_thread_draft(&alice, None, first.clone()),
+        engine.upsert_thread_draft(&alice, None, first.clone()),
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let draft = a.or(b).unwrap();
+    let id = draft["id"].as_str().unwrap();
+    let update = UpsertDraftReq {
+        prompt: "second".into(), version: Some(1), ..Default::default()
+    };
+    let newer = engine.upsert_thread_draft(&alice, Some(id), update.clone()).await.unwrap();
+    assert_eq!(newer["version"], 2);
+    assert_eq!(engine.upsert_thread_draft(&alice, Some(id), update).await.unwrap_err().status_code(), 409);
+    let mut publish = CreateThreadReq {
+        title: "First".into(), prompt: Some(first.prompt),
+        draft_id: Some(id.into()), draft_version: Some(1), ..Default::default()
+    };
+    engine.create_studio_thread(&alice, publish.clone()).await.unwrap();
+    engine.delete_thread_draft(&alice, id, 1).await.unwrap();
+    let restored = engine.get_studio_bootstrap(&alice).await.unwrap();
+    assert_eq!(restored["userThreadDrafts"][0]["prompt"], "second");
+    publish.draft_version = Some(2);
+    publish.prompt = Some("second".into());
+    engine.create_studio_thread(&alice, publish).await.unwrap();
+    assert_eq!(engine.get_studio_bootstrap(&alice).await.unwrap()["userThreadDrafts"], json!([]));
+    for handle in handles {
+        handle.abort();
+    }
+}
+
+#[tokio::test]
+async fn duplicate_draft_migration_archives_without_resurrection() {
+    use chobits::federation::db::{FedDb, open_sqlite_pool};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("old.db");
+    let url = path.to_str().unwrap();
+    let pool = open_sqlite_pool(url).await.unwrap();
+    sqlx::raw_sql(include_str!("../sql/001_chobits_v3.sql")).execute(&pool).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO user_thread_drafts(id, site_id, viewer_address, prompt, updated_at) VALUES
+         ('old','s','Alice','keep me','2026-01-01'),
+         ('new','s','alice','current','2026-01-02'),
+         ('other','t','alice','independent','2026-01-01');",
+    ).execute(&pool).await.unwrap();
+    pool.close().await;
+    let db = FedDb::open(url).await.unwrap();
+    let active: Vec<String> = sqlx::query_scalar("SELECT id FROM user_thread_drafts WHERE archived = 0 ORDER BY id")
+        .fetch_all(db.pool()).await.unwrap();
+    assert_eq!(active, ["new", "other"]);
+    assert!(sqlx::query("UPDATE user_thread_drafts SET archived = 0 WHERE id = 'old'")
+        .execute(db.pool()).await.is_err());
+    sqlx::query("DELETE FROM user_thread_drafts WHERE id = 'new'").execute(db.pool()).await.unwrap();
+    db.pool().close().await;
+    let db = FedDb::open(url).await.unwrap();
+    let preserved: (String, i64) = sqlx::query_as("SELECT prompt, archived FROM user_thread_drafts WHERE site_id = 's'")
+        .fetch_one(db.pool()).await.unwrap();
+    assert_eq!(preserved, ("keep me".into(), 1));
+}
+
+#[tokio::test]
+async fn no_draft_attachment_idempotency() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, _, handles) = spawn_local_site(tmp.path(), "attachment-key", |_| {}).await;
+    let alice = engine.ensure_human_user("idp", "alice", "alice", "Alice").await.unwrap();
+    let mut req = CreateThreadReq { title: "Same".into(), ..Default::default() };
+    let key = Some("same-request");
+    let created = engine.create_studio_thread_idempotent(&alice, req.clone(), key).await.unwrap();
+    let retry = engine.create_studio_thread_idempotent(&alice, req.clone(), key).await.unwrap();
+    assert_eq!(created["id"], retry["id"]);
+    req.attachments = serde_json::from_value(json!([{
+        "name": "image.png", "media_type": "image/png", "size_bytes": 3, "sha256": "a".repeat(64)
+    }])).unwrap();
+    let err = engine.create_studio_thread_idempotent(&alice, req, key).await.unwrap_err();
+    assert_eq!(err.status_code(), 409);
     for handle in handles {
         handle.abort();
     }

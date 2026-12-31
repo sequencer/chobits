@@ -62,6 +62,7 @@ export const STORE_MESSAGES = definePairs({
   evCancelledRun: ['取消了运行 {runId} ({agent})', 'Cancelled run {runId} ({agent})'],
   defaultPauseReason: ['人工暂停外发', 'Outbound paused manually'],
   actionErrorTitle: ['操作失败', 'Action failed'],
+  draftConflict: ['另一处已更改草稿，本次未保存。请复制当前内容后重新打开。', 'The draft changed elsewhere. Copy your edits before reopening it.'],
   actionErrorFallback: ['无法保存更改，已同步最新状态。', 'Could not save changes; synced latest state.'],
   workspaceVersionChanged: ['{path} 的文件版本已更改。你的编辑已保留，请检查后重试。', 'The file version of {path} has changed. Your edits are retained. Review them before retrying.'],
   workspaceUnavailableError: [

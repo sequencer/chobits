@@ -65,8 +65,8 @@ export interface StudioApi {
   setSidebarSearch(query: string): void;
   setTimelineFilter(filter: TimelineFilter): void; setIdentityPopover(popover: IdentityPopoverState): void;
   setSiteConsoleOpen(open: boolean): void; openNewThreadModal(defaultProjectId?: string | null): void; closeNewThreadModal(): void;
-  saveThreadDraft(input: { attachments?: Attachment[]; repositories?: ThreadRepositoryInput[]; spawnAgent?: SpawnAgentInput; id?: string | null; title: string; prompt: string; projectId: string | null; summaryAgent: string | null }): Promise<{ draftId?: string; error?: string }>;
-  deleteThreadDraft(draftId?: string): Promise<{ error?: string }>; setNewProjectModalOpen(open: boolean): void;
+  saveThreadDraft(input: { version?: number; attachments?: Attachment[]; repositories?: ThreadRepositoryInput[]; spawnAgent?: SpawnAgentInput; id?: string | null; title: string; prompt: string; projectId: string | null; summaryAgent: string | null }): Promise<{ draftId?: string; error?: string }>;
+  deleteThreadDraft(draftId?: string, version?: number): Promise<{ error?: string }>; setNewProjectModalOpen(open: boolean): void;
   selectThreadRun(threadId: string, runId: string | null): void; openRunInspector(runId: string, threadId?: string): void;
   markMentionHandled(threadId: string, postSeq: number): void; markAllMentionsHandled(watermarks?: Record<string, number>): void;
   markThreadRead(threadId: string, observedSeq?: number): void; markAllThreadsRead(): void;
@@ -84,7 +84,7 @@ export interface StudioApi {
   saveProjectWikiPage(projectId: string, input: { originalSlug?: string; group?: string; title: string; body: string }): Promise<{ slug?: string; error?: string }>;
   deleteProjectWikiPage(projectId: string, slug: string): Promise<{ error?: string }>; moveThreadToProject(threadId: string, projectId: string | null): Promise<{ error?: string }>;
   toggleThreadPinned(threadId: string): void; toggleUserThreadPinned(threadId: string): void;
-  createThread(input: { repositories?: ThreadRepositoryInput[]; draftId?: string; title: string; prompt: string; projectId: string | null; summaryAgent: string | null; spawnAgent?: SpawnAgentInput; attachments?: Attachment[] }): Promise<{ threadId?: string; error?: string }>;
+  createThread(input: { repositories?: ThreadRepositoryInput[]; draftId?: string; draftVersion?: number; title: string; prompt: string; projectId: string | null; summaryAgent: string | null; spawnAgent?: SpawnAgentInput; attachments?: Attachment[] }): Promise<{ threadId?: string; error?: string }>;
   setThreadStatus(threadId: string, status: Thread['status']): Promise<{ error?: string }>;
   setThreadSummaryAgent(threadId: string, agentAddress: string | null): Promise<{ error?: string }>;
   refreshThreadSummary(threadId: string): Promise<{ error?: string }>; updateThreadSummaryManual(threadId: string, summary: string): Promise<{ error?: string }>;

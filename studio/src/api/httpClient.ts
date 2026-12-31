@@ -528,6 +528,7 @@ export const apiDeleteWikiPage = (projectId: string, slug: string) =>
 // Threads, Posts, Agents & Runs
 export const apiCreateThread = async (input: {
   draftId?: string;
+  draftVersion?: number;
   autoTitle?: boolean;
   repositories?: ThreadRepositoryInput[];
   title: string;
@@ -542,7 +543,7 @@ export const apiCreateThread = async (input: {
   const { attachments } = toWireAttachments(input.attachments);
   const body = {
     title: input.title,
-    ...(input.draftId ? { draftId: input.draftId } : {}),
+    ...(input.draftId ? { draftId: input.draftId, draftVersion: input.draftVersion } : {}),
     ...(input.autoTitle ? { autoTitle: true } : {}),
     prompt: input.prompt,
     ...(input.repositories?.length ? { repositories: input.repositories } : {}),
@@ -845,7 +846,7 @@ export const apiHandleAllMentions = (watermarks?: Record<string, number>) =>
 export const apiPinUserThread = (threadId: string) => put<void>(`/api/v1/me/pinned-threads/${enc(threadId)}`);
 export const apiUnpinUserThread = (threadId: string) => del<void>(`/api/v1/me/pinned-threads/${enc(threadId)}`);
 
-type ThreadDraftInput = Omit<NewThreadDraft, 'id' | 'updatedAt'>;
+type ThreadDraftInput = Omit<NewThreadDraft, 'id' | 'updatedAt' | 'version'> & { version?: number };
 
 export const apiCreateThreadDraft = (input: ThreadDraftInput) =>
   post<NewThreadDraft>('/api/v1/me/thread-drafts', { ...input, ...toWireAttachments(input.attachments) }).then(normalizeThreadDraft);
@@ -853,7 +854,7 @@ export const apiCreateThreadDraft = (input: ThreadDraftInput) =>
 export const apiUpdateThreadDraft = (draftId: string, input: ThreadDraftInput) =>
   put<NewThreadDraft>(`/api/v1/me/thread-drafts/${enc(draftId)}`, { ...input, ...toWireAttachments(input.attachments) }).then(normalizeThreadDraft);
 
-export const apiDeleteThreadDraft = (draftId: string) => del<void>(`/api/v1/me/thread-drafts/${enc(draftId)}`);
+export const apiDeleteThreadDraft = (draftId: string, version: number) => del<void>(`/api/v1/me/thread-drafts/${enc(draftId)}?version=${version}`);
 
 // Execution Gate Policy & Holds
 export const apiListGateHolds = (status?: string) =>

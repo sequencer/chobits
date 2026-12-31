@@ -354,6 +354,25 @@ impl FedDb {
                 .execute(&mut *tx)
                 .await?;
         }
+        if !draft_columns.iter().any(|name| name == "version") {
+            // Keep older copies (including their protected attachments) for manual recovery.
+            sqlx::raw_sql(
+                "ALTER TABLE user_thread_drafts ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+                 ALTER TABLE user_thread_drafts ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+                 WITH ranked AS (
+                     SELECT id, row_number() OVER (
+                         PARTITION BY site_id, lower(viewer_address)
+                         ORDER BY updated_at DESC, rowid DESC
+                     ) AS position FROM user_thread_drafts
+                 )
+                 UPDATE user_thread_drafts SET archived = 1
+                 WHERE id IN (SELECT id FROM ranked WHERE position > 1);
+                 CREATE UNIQUE INDEX one_active_thread_draft
+                 ON user_thread_drafts(site_id, lower(viewer_address)) WHERE archived = 0;",
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
         // Only the owner's pre-thread stage is retained, even when users share a digest.
         sqlx::query(
             "CREATE VIEW IF NOT EXISTS draft_blob_stages AS

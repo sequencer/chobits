@@ -30,15 +30,20 @@ export function createThreadActions({
   return {
     async saveThreadDraft(input) {
       const cur = read();
-      const existingId = input.id || cur.userThreadDraftsByViewer[cur.viewer]?.[0]?.id || null;
+      const existingId = input.id;
       const id = existingId || `draft-${shortHex(6)}`;
       const payload = {
+        version: input.version,
         attachments: input.attachments ?? [],
         ...(input.repositories?.length ? { repositories: input.repositories } : {}),
         title: input.title, prompt: input.prompt, projectId: input.projectId, summaryAgent: input.summaryAgent, spawnAgent: input.spawnAgent,
       };
-      const draft: NewThreadDraft = { id, ...payload, updatedAt: nowTime() };
+      const draft: NewThreadDraft = { id, ...payload, version: (input.version ?? 0) + 1, updatedAt: nowTime() };
       if (!connected) {
+        const current = cur.userThreadDraftsByViewer[cur.viewer]?.[0];
+        if (current?.id !== (existingId ?? undefined) || current?.version !== input.version) {
+          return { error: tStore(loc(), 'draftConflict') };
+        }
         setUserThreadDraftsByViewer((p) => ({ ...p, [cur.viewer]: upsertThreadDraftHelper(p[cur.viewer] ?? [], draft) }));
         return { draftId: id };
       }
@@ -50,22 +55,25 @@ export function createThreadActions({
         setUserThreadDraftsByViewer((p) => ({ ...p, [cur.viewer]: upsertThreadDraftHelper(p[cur.viewer] ?? [], saved) }));
         return { draftId: saved.id };
       } catch (err) {
+        if (err instanceof api.ApiError && err.status === 409) {
+          void refreshBootstrapFromBackend();
+          return { error: tStore(loc(), 'draftConflict') };
+        }
         return { error: formatActionError(err) };
       }
     },
-    async deleteThreadDraft(draftId) {
+    async deleteThreadDraft(draftId, version) {
       const cur = read();
-      const existingIds = (cur.userThreadDraftsByViewer[cur.viewer] ?? []).map((d) => d.id);
-      const targets = draftId ? Array.from(new Set([draftId, ...existingIds])) : existingIds;
-      if (connected && targets.length > 0) {
+      if (connected && draftId && version !== undefined) {
         try {
-          await Promise.all(targets.map((tid) => api.apiDeleteThreadDraft(tid)));
+          await api.apiDeleteThreadDraft(draftId, version);
+          void refreshBootstrapFromBackend();
         } catch (err) {
           return { error: formatActionError(err) };
         }
       }
       discardDraftSecretLeases(null);
-      setUserThreadDraftsByViewer((p) => ({ ...p, [cur.viewer]: deleteThreadDraftHelper(p[cur.viewer] ?? [], draftId) }));
+      setUserThreadDraftsByViewer((p) => ({ ...p, [cur.viewer]: deleteThreadDraftHelper(p[cur.viewer] ?? [], draftId, version) }));
       return {};
     },
     async createThread(input) {
@@ -78,7 +86,7 @@ export function createThreadActions({
       const clearPublishedDraft = () => {
         if (!input.draftId) return;
         setUserThreadDraftsByViewer((prev) => ({
-          ...prev, [cur.viewer]: (prev[cur.viewer] ?? []).filter((draft) => draft.id !== input.draftId),
+          ...prev, [cur.viewer]: deleteThreadDraftHelper(prev[cur.viewer] ?? [], input.draftId, input.draftVersion),
         }));
       };
       const currentLoc = loc();
@@ -112,6 +120,7 @@ export function createThreadActions({
       try {
         const res = await api.apiCreateThread({
           draftId: input.draftId,
+          draftVersion: input.draftVersion,
           autoTitle: !input.title.trim(),
           ...payload,
           ...(input.repositories?.length ? { repositories: input.repositories } : {}),
@@ -135,7 +144,7 @@ export function createThreadActions({
         clearPublishedDraft();
         showThread(srv.id);
         setNewThreadModalOpen(false);
-        if (input.spawnAgent) void refreshBootstrapFromBackend();
+        if (input.spawnAgent || input.draftId) void refreshBootstrapFromBackend();
         return { threadId: srv.id };
       } catch (err) {
         restoreGrants?.();
