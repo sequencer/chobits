@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import termios
+import time
 import tty
 import urllib.request
 
@@ -308,6 +309,86 @@ def _run_interactive_pty(args: list[str]) -> int:
             old_termios = None
 
     try:
+        if not resume_sid and os.environ.get("FAKE_CLAUDE_STARTUP_MODALS") == "1":
+            fd = sys.stdin.fileno()
+
+            def _read_enter_only() -> None:
+                buf = bytearray()
+                while b"\r" not in buf and b"\n" not in buf:
+                    chunk = os.read(fd, 64)
+                    if not chunk:
+                        raise RuntimeError("EOF during fake Claude onboarding modal")
+                    buf.extend(chunk)
+                if b"\x1b[B" in buf:
+                    raise RuntimeError(f"Expected Enter without Down for modal, got {bytes(buf)!r}")
+
+            def _run_yes_no_modal(title: str, accept_label: str, bounce_once: bool) -> None:
+                selected = 0
+                bounced = False
+
+                def _draw() -> None:
+                    sys.stdout.write(f"\x1b[2J\x1b[H{title}\r\n")
+                    if selected == 0:
+                        sys.stdout.write(f"❯ No, exit\r\n  {accept_label}\r\n")
+                    else:
+                        sys.stdout.write(f"  No, exit\r\n❯ {accept_label}\r\n")
+                    sys.stdout.flush()
+
+                _draw()
+                buf = bytearray()
+                while True:
+                    chunk = os.read(fd, 64)
+                    if not chunk:
+                        raise RuntimeError(f"EOF during modal {title!r}")
+                    buf.extend(chunk)
+                    while buf:
+                        if buf.startswith(b"\x1b[B"):
+                            del buf[:3]
+                            selected = 1
+                            _draw()
+                            if bounce_once and not bounced:
+                                bounced = True
+                                time.sleep(0.05)
+                                selected = 0
+                                _draw()
+                        elif buf[0] in (13, 10):
+                            del buf[:1]
+                            if selected != 1:
+                                sys.stdout.write(
+                                    "\r\nClaude Code didn't start because this folder isn't trusted.\r\n"
+                                    "Run claude again and choose Yes, or run it in another folder.\r\n"
+                                )
+                                sys.stdout.flush()
+                                sys.exit(1)
+                            return
+                        else:
+                            del buf[:1]
+
+            sys.stdout.write(
+                "Welcome to Claude Code v2.1.358\r\n"
+                "Choose the text style that looks best with your terminal\r\n"
+                "To change this later, run /theme\r\n"
+                "❯ ✔ Auto (match terminal)\r\n"
+                "  Dark mode\r\n"
+            )
+            sys.stdout.flush()
+            _read_enter_only()
+
+            sys.stdout.write(
+                "\x1b[2J\x1b[H"
+                "Security notes:\r\n"
+                " 1. Claude can make mistakes.\r\n"
+                " 2. Due to prompt injection risks, only use it with code you trust.\r\n"
+                "Press Enter to continue\r\n"
+            )
+            sys.stdout.flush()
+            _read_enter_only()
+
+            _run_yes_no_modal("Trust this folder?", "Yes, I trust this folder", bounce_once=True)
+            _run_yes_no_modal("Bypass Permissions mode", "Yes, I accept", bounce_once=True)
+            sys.stdout.write("\x1b[2J\x1b[H")
+            sys.stdout.flush()
+
         _fire_hook(
             "SessionStart",
             {
