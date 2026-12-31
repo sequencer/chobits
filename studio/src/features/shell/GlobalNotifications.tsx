@@ -1,5 +1,7 @@
 import {
-  memo,
+  createContext,
+  useContext,
+  type ReactNode,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -9,42 +11,95 @@ import {
   type RefObject,
 } from 'react';
 import { ToastNotification } from '@carbon/react';
-import { ChevronDown, ChevronUp, Close } from '@carbon/icons-react';
-import { shallowEqual, useStudioSelector } from '../../api/studioContext';
+import { ChevronUp, Close, Notification } from '@carbon/icons-react';
+import { FastHeaderGlobalAction as HeaderGlobalAction } from '../../components/FastCarbon';
+import { useStudioSelector } from '../../api/studioContext';
 import { useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import {
   computeNotificationAnchorPosition,
   type NotificationAnchorPosition,
 } from './globalNotificationsModel';
-import { useGlobalNotifications } from './useGlobalNotifications';
+import { useGlobalNotifications, type GlobalNotificationQueueViewModel } from './useGlobalNotifications';
 import './global-notifications.scss';
 
-type ExpandTriggerSource = 'expand-btn' | 'front-card';
-
-export interface GlobalNotificationsProps {
+interface BellState {
   anchorRef: RefObject<HTMLButtonElement | null>;
+  count: number;
+  urgent: boolean;
+  open: boolean;
+  toggle: () => void;
 }
 
-export const GlobalNotifications = memo(function GlobalNotifications({ anchorRef }: GlobalNotificationsProps) {
-  const { viewer, isOfflineBlocked } = useStudioSelector(
-    (s) => ({ viewer: s.viewer, isOfflineBlocked: s.isOfflineBlocked }),
-    shallowEqual,
-  );
-  if (!viewer || isOfflineBlocked) return null;
-  return <GlobalNotificationsTray key={viewer} viewer={viewer} anchorRef={anchorRef} />;
-});
+const BellContext = createContext<BellState | null>(null);
 
-function GlobalNotificationsTray({
-  viewer,
-  anchorRef,
-}: {
-  viewer: string;
+export function NotificationBell() {
+  const t = useSliceT(SHELL_MESSAGES);
+  const bell = useContext(BellContext);
+  if (!bell) return null;
+  const { anchorRef, count, urgent, open, toggle } = bell;
+  const bellLabel = count > 0 ? t('topbarNotificationsCount', { count }) : t('topbarNotificationsEmpty');
+  return (
+    <HeaderGlobalAction
+      ref={anchorRef}
+      className="cb-header-bell"
+      aria-label={bellLabel}
+      isActive={open}
+      aria-expanded={open}
+      onClick={toggle}
+      tooltipAlignment="center"
+      data-testid="topbar-notifications-btn"
+    >
+      <span className="cb-header-bell-icon-wrap">
+        <Notification size={20} aria-hidden="true" />
+        {count > 0 && (
+          <span
+            className={`cb-header-bell-badge${urgent ? ' is-urgent' : ''}`}
+            aria-hidden="true"
+            data-testid="topbar-notifications-badge"
+          >
+            {count > 99 ? '99+' : count}
+          </span>
+        )}
+      </span>
+    </HeaderGlobalAction>
+  );
+}
+
+// Keep the tray outside the header's fixed dark theme while sharing its queue with the bell.
+export function GlobalNotifications({ viewer, children }: { viewer: string; children: ReactNode }) {
+  const blocked = useStudioSelector((s) => s.isOfflineBlocked);
+  const anchorRef = useRef<HTMLButtonElement | null>(null);
+  const [bellOpen, setBellOpen] = useState(false);
+  const queue = useGlobalNotifications(viewer, bellOpen, setBellOpen);
+  const enabled = Boolean(viewer) && !blocked;
+  const bell = {
+    anchorRef,
+    count: enabled ? queue.count : 0,
+    urgent: queue.urgent,
+    open: enabled && bellOpen,
+    toggle: () => { if (enabled && queue.count) setBellOpen(!bellOpen); },
+  };
+  return (
+    <BellContext.Provider value={bell}>
+      {children}
+      {enabled && (
+        <GlobalNotificationsTray queue={queue} anchorRef={anchorRef} bellOpen={bellOpen} setBellOpen={setBellOpen} />
+      )}
+    </BellContext.Provider>
+  );
+}
+
+function GlobalNotificationsTray({ queue, anchorRef, bellOpen, setBellOpen }: {
+  queue: GlobalNotificationQueueViewModel;
   anchorRef: RefObject<HTMLButtonElement | null>;
+  bellOpen: boolean;
+  setBellOpen: (open: boolean) => void;
 }) {
   const t = useSliceT(SHELL_MESSAGES);
   const {
-    items,
+    groups,
+    setPaused,
     isStacked,
     isExpanded,
     exitingIds,
@@ -52,47 +107,16 @@ function GlobalNotificationsTray({
     dismissOne,
     clearAll,
     activateNotification,
-    expandStack,
-    collapseStack,
-  } = useGlobalNotifications(viewer);
+    toggleStack,
+  } = queue;
 
   const [anchorPos, setAnchorPos] = useState<NotificationAnchorPosition | null>(null);
-  const expandBtnRef = useRef<HTMLButtonElement | null>(null);
-  const collapseBtnRef = useRef<HTMLButtonElement | null>(null);
-  const frontHitRef = useRef<HTMLButtonElement | null>(null);
-  const expandTriggerSourceRef = useRef<ExpandTriggerSource | null>(null);
-  const pendingFocusRestoreRef = useRef(false);
-
-  const handleExpandFrom = useCallback(
-    (source: ExpandTriggerSource) => {
-      expandTriggerSourceRef.current = source;
-      expandStack();
-    },
-    [expandStack],
-  );
-
-  const handleCollapseWithFocus = useCallback(() => {
-    pendingFocusRestoreRef.current = true;
-    collapseStack();
-  }, [collapseStack]);
-
-  // Move focus cleanly into the expanded list when opened, and restore focus to the opener when collapsed.
-  useLayoutEffect(() => {
-    if (isExpanded && expandTriggerSourceRef.current) {
-      collapseBtnRef.current?.focus();
-    } else if (isStacked && pendingFocusRestoreRef.current) {
-      pendingFocusRestoreRef.current = false;
-      const target =
-        expandTriggerSourceRef.current === 'front-card'
-          ? (frontHitRef.current ?? expandBtnRef.current)
-          : (expandBtnRef.current ?? frontHitRef.current);
-      expandTriggerSourceRef.current = null;
-      target?.focus();
-    } else if (!isExpanded && !isStacked) {
-      pendingFocusRestoreRef.current = false;
-      expandTriggerSourceRef.current = null;
-    }
-  }, [isExpanded, isStacked]);
+  const focusedKeyRef = useRef<string | null>(null);
+  const pendingFocusRef = useRef<string | null>(null);
+  const handleToggle = useCallback((key: string) => {
+    pendingFocusRef.current = key;
+    toggleStack(key);
+  }, [toggleStack]);
 
   // Intercept Escape in capture phase while expanded so underlying Dashboard panes do not collapse first.
   useEffect(() => {
@@ -103,13 +127,20 @@ function GlobalNotificationsTray({
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
-      handleCollapseWithFocus();
+      const focused = groups.find((group) => group.key === focusedKeyRef.current && group.expanded);
+      const target = focused ?? (!bellOpen && groups.find((group) => group.expanded));
+      if (target) {
+        handleToggle(target.key);
+      } else if (bellOpen) {
+        setBellOpen(false);
+        anchorRef.current?.focus();
+      }
     };
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [handleCollapseWithFocus, isExpanded]);
+  }, [anchorRef, bellOpen, groups, isExpanded, setBellOpen, handleToggle]);
 
-  const visibleCount = items.length;
+  const visibleCount = groups.reduce((count, group) => count + group.items.length, 0);
   useLayoutEffect(() => {
     if (visibleCount === 0) return undefined;
     const updatePosition = () => {
@@ -164,106 +195,33 @@ function GlobalNotificationsTray({
     <aside
       className={`cb-global-notif-tray${isStacked ? ' is-stacked' : ''}${isExpanded ? ' is-expanded' : ''}${clearingAll ? ' is-clearing' : ''}`}
       style={trayStyle}
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={(event) => setPaused(event.currentTarget.contains(document.activeElement))}
+      onFocus={() => setPaused(true)}
+      onBlur={(event) => setPaused(event.currentTarget.matches(':hover'))}
       aria-label={t('globalNotifRegionAria')}
       data-testid="global-notifications-tray"
       data-stacked={isStacked ? 'true' : 'false'}
       data-expanded={isExpanded ? 'true' : 'false'}
       data-count={visibleCount}
     >
-      {isExpanded && (
-        <button
-          ref={collapseBtnRef}
-          type="button"
-          className="cb-global-notif-stack-toggle is-collapse"
-          aria-expanded
-          onClick={handleCollapseWithFocus}
-          data-testid="global-notif-collapse-btn"
-        >
-          <span>{t('globalNotifCollapseStack', { count: visibleCount })}</span>
-          <ChevronUp size={14} aria-hidden="true" />
-        </button>
-      )}
-
       <div
-        className={`cb-global-notif-list${isStacked ? ' is-stacked' : ''}${isExpanded ? ' is-expanded' : ''}`}
+        className="cb-global-notif-list"
         data-testid="global-notifications-list"
-        onClick={isStacked ? () => handleExpandFrom('front-card') : undefined}
       >
-        {items.map((item, idx) => {
-          const stackDepth = isStacked ? Math.min(idx, 4) : 0;
-          const isExiting = exitingIds.has(item.id);
-          const isInteractiveCard = !isStacked || idx === 0;
-          const hitAriaLabel = isStacked
-            ? t('globalNotifExpandStack', { count: visibleCount })
-            : item.subtitle
-              ? `${item.title} — ${item.subtitle}`
-              : item.title;
-
-          return (
-            <div
-              key={item.id}
-              className={`cb-global-notif-slot${isExiting ? ' is-exiting' : ''}`}
-              data-notification-id={item.id}
-              data-notification-kind={item.kind}
-              data-stack-depth={isStacked ? String(stackDepth) : undefined}
-              aria-hidden={isStacked && idx > 0 ? true : undefined}
-            >
-              <div className="cb-global-notif-slot-clip">
-                <div className="cb-global-notif-card">
-                  {isInteractiveCard && (
-                    <button
-                      ref={idx === 0 ? frontHitRef : undefined}
-                      type="button"
-                      className="cb-global-notif-card-hit"
-                      aria-label={hitAriaLabel}
-                      aria-expanded={isStacked ? false : undefined}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (isStacked) handleExpandFrom('front-card');
-                        else activateNotification(item);
-                      }}
-                    />
-                  )}
-                  <ToastNotification
-                    kind={item.carbonKind}
-                    lowContrast
-                    role="status"
-                    hideCloseButton={isStacked}
-                    aria-label={t('globalNotifCloseAria')}
-                    statusIconDescription={
-                      item.carbonKind === 'warning' ? t('globalNotifStatusWarning') : t('globalNotifStatusInfo')
-                    }
-                    title={item.title}
-                    subtitle={item.subtitle}
-                    caption={item.caption}
-                    onCloseButtonClick={(e) => {
-                      e.stopPropagation();
-                    }}
-                    onClose={() => {
-                      dismissOne(item.id);
-                      return false;
-                    }}
-                  />
-                </div>
-              </div>
-            </div>
-          );
-        })}
+        {groups.map((group) => (
+          <NotificationGroup
+            key={group.key}
+            group={group}
+            exitingIds={exitingIds}
+            dismissOne={dismissOne}
+            activateNotification={activateNotification}
+            onToggle={handleToggle}
+            focusedKeyRef={focusedKeyRef}
+            pendingFocusRef={pendingFocusRef}
+          />
+        ))}
       </div>
-
-      {isStacked && (
-        <button
-          ref={expandBtnRef}
-          type="button"
-          className="cb-global-notif-stack-toggle is-expand"
-          aria-expanded={false}
-          onClick={() => handleExpandFrom('expand-btn')}
-          data-testid="global-notif-expand-btn"
-        >
-          <span>{t('globalNotifExpandStack', { count: visibleCount })}</span>
-          <ChevronDown size={14} aria-hidden="true" />
-        </button>
-      )}
 
       <button
         type="button"
@@ -276,5 +234,106 @@ function GlobalNotificationsTray({
         <span>{t('globalNotifClearAll')}</span>
       </button>
     </aside>
+  );
+}
+
+function NotificationGroup({
+  group: { key, items, expanded }, exitingIds, dismissOne, activateNotification, onToggle, focusedKeyRef, pendingFocusRef,
+}: Pick<GlobalNotificationQueueViewModel, 'exitingIds' | 'dismissOne' | 'activateNotification'> & {
+  group: GlobalNotificationQueueViewModel['groups'][number];
+  onToggle: (key: string) => void;
+  focusedKeyRef: RefObject<string | null>;
+  pendingFocusRef: RefObject<string | null>;
+}) {
+  const t = useSliceT(SHELL_MESSAGES);
+  const stacked = items.length > 1 && !expanded;
+  const frontRef = useRef<HTMLButtonElement | null>(null);
+  const lessRef = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => {
+    if (pendingFocusRef.current !== key) return;
+    pendingFocusRef.current = null;
+    (expanded ? lessRef : frontRef).current?.focus();
+  }, [expanded, key, pendingFocusRef]);
+
+  return (
+    <div
+      className={`cb-global-notif-group${stacked ? ' cb-global-notif-deck' : ''}`}
+      onFocus={() => { focusedKeyRef.current = key; }}
+      onBlur={() => { focusedKeyRef.current = null; }}
+    >
+      {expanded && (
+        <button
+          type="button"
+          ref={lessRef}
+          className="cb-global-notif-stack-toggle"
+          aria-expanded
+          onClick={() => onToggle(key)}
+          data-testid="global-notif-less-btn"
+        >
+          {t('globalNotifCollapseStack')}
+          <ChevronUp size={14} aria-hidden="true" />
+        </button>
+      )}
+      {items.map((item, idx) => {
+        const stackDepth = Math.min(idx, 4);
+        const isExiting = exitingIds.has(item.id);
+        const isInteractiveCard = !stacked || idx === 0;
+        const hitAriaLabel = stacked
+          ? t('globalNotifExpandStack', { count: items.length })
+          : item.subtitle
+            ? `${item.title} — ${item.subtitle}`
+            : item.title;
+
+        return (
+          <div
+            key={item.id}
+            className={`cb-global-notif-slot${isExiting ? ' is-exiting' : ''}`}
+            data-notification-id={item.id}
+            data-notification-kind={item.kind}
+            data-stack-depth={stacked ? String(stackDepth) : undefined}
+            aria-hidden={stacked && idx > 0 ? true : undefined}
+          >
+            <div className="cb-global-notif-slot-clip">
+              <div className="cb-global-notif-card">
+                {isInteractiveCard && (
+                  <button
+                    type="button"
+                    ref={idx === 0 ? frontRef : undefined}
+                    className="cb-global-notif-card-hit"
+                    aria-label={hitAriaLabel}
+                    aria-expanded={stacked ? false : undefined}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (stacked) onToggle(key);
+                      else activateNotification(item);
+                    }}
+                  />
+                )}
+                <ToastNotification
+                  kind={item.carbonKind}
+                  lowContrast
+                  role="status"
+                  hideCloseButton={stacked}
+                  aria-label={t('globalNotifCloseAria')}
+                  statusIconDescription={
+                    item.carbonKind === 'warning' ? t('globalNotifStatusWarning') : t('globalNotifStatusInfo')
+                  }
+                  title={item.title}
+                  subtitle={item.subtitle}
+                  caption={item.caption}
+                  onCloseButtonClick={(e) => {
+                    e.stopPropagation();
+                  }}
+                  onClose={() => {
+                    dismissOne(item.id);
+                    return false;
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+        );
+      })}
+    </div>
   );
 }

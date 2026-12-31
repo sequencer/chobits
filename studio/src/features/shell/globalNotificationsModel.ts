@@ -12,8 +12,7 @@ import type {
   WorkerAccountSlot,
 } from '../../types/models';
 
-export const NOTIFICATION_STACK_THRESHOLD = 5;
-export const NOTIFICATION_PANEL_WIDTH = 304;
+export const NOTIFICATION_PANEL_WIDTH = 352;
 export const NOTIFICATION_VIEWPORT_MARGIN = 8;
 const DISMISSED_STORAGE_PREFIX = 'chobits.studio.dismissedNotifications.';
 const MAX_DISMISSED_IDS = 500;
@@ -383,4 +382,17 @@ export function saveDismissedNotificationIds(viewer: string, ids: ReadonlySet<st
   } catch {
     /* ignore storage quota or private mode errors */
   }
+}
+
+export function groupNotifications(items: GlobalNotificationItem[]) {
+  const groups = new Map<string, GlobalNotificationItem[]>();
+  for (const item of items) {
+    const key = (item.kind === 'mention' || item.kind === 'post') && item.target.type === 'thread'
+      ? `thread:${item.target.threadId}`
+      : item.id;
+    const group = groups.get(key);
+    if (group) group.push(item);
+    else groups.set(key, [item]);
+  }
+  return Array.from(groups, ([key, items]) => ({ key, items }));
 }

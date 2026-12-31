@@ -36,7 +36,6 @@ export interface StudioApi {
   setTheme(theme: UserPreferences['theme']): void;
   openDashboard(expandPane?: DashboardExpandedPane): void;
   setDashboardExpandedPane(pane: DashboardExpandedPane): void;
-  openDashboardAttention(): void;
   openGlobalWiki(): void; openCronjobsPage(): void;
   openCronjobModal(options?: { editJob?: Cronjob | null; defaultKind?: CronjobTriggerKind; defaultThreadId?: string | null }): void;
   closeCronjobModal(): void;

@@ -5,7 +5,7 @@ import { useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import type { Thread } from '../../types/models';
 import {
-  NOTIFICATION_STACK_THRESHOLD,
+  groupNotifications,
   collectGlobalNotifications,
   createArrivalOrder,
   createSubscribedPostTracker,
@@ -17,6 +17,7 @@ import {
   type SubscribedPostTrackerState,
 } from './globalNotificationsModel';
 
+export const NOTIFICATION_TIMEOUT_MS = 5000;
 export const NOTIFICATION_EXIT_ANIMATION_MS =
   Number.parseInt(durationFast01, 10) + Number.parseInt(durationModerate01, 10);
 export const NOTIFICATION_CLEAR_ALL_ANIMATION_MS =
@@ -31,8 +32,10 @@ function prefersReducedMotion(): boolean {
 }
 
 export interface GlobalNotificationQueueViewModel {
-  items: GlobalNotificationItem[];
-  isOverflow: boolean;
+  count: number;
+  urgent: boolean;
+  groups: { key: string; items: GlobalNotificationItem[]; expanded: boolean }[];
+  setPaused: (paused: boolean) => void;
   isStacked: boolean;
   isExpanded: boolean;
   exitingIds: ReadonlySet<string>;
@@ -40,11 +43,14 @@ export interface GlobalNotificationQueueViewModel {
   dismissOne: (id: string) => void;
   clearAll: () => void;
   activateNotification: (item: GlobalNotificationItem) => void;
-  expandStack: () => void;
-  collapseStack: () => void;
+  toggleStack: (key: string) => void;
 }
 
-export function useGlobalNotifications(viewer: string): GlobalNotificationQueueViewModel {
+export function useGlobalNotifications(
+  viewer: string,
+  bellOpen: boolean,
+  setBellOpen: (open: boolean) => void,
+): GlobalNotificationQueueViewModel {
   const t = useSliceT(SHELL_MESSAGES);
   const actions = useStudioActions();
   const { openThreads, workerAccounts, centerView, activeThreadId, viewerAttention } = useStudioSelector(
@@ -132,7 +138,7 @@ export function useGlobalNotifications(viewer: string): GlobalNotificationQueueV
   const [dismissedIds, setDismissedIds] = useState<Set<string>>(() => loadDismissedNotificationIds(viewer));
   const [exitingIds, setExitingIds] = useState<Set<string>>(() => new Set());
   const [clearingAll, setClearingAll] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  const [toggled, setToggled] = useState<string[]>([]);
 
   // Synchronous guards prevent duplicate timers when Carbon invokes multiple close callbacks or rapid double-clicks.
   const pendingDismissIdsRef = useRef<Set<string>>(new Set());
@@ -159,12 +165,56 @@ export function useGlobalNotifications(viewer: string): GlobalNotificationQueueV
     return filtered;
   }, [candidates, dismissedIds, reconciledOrder.map]);
 
-  const isOverflow = items.length > NOTIFICATION_STACK_THRESHOLD;
-  if (!isOverflow && expanded) {
-    setExpanded(false);
+  // A timeout advances the preview cursor only. The bell still has the full queue.
+  const [hiddenThrough, setHiddenThrough] = useState(0);
+  const [paused, setPaused] = useState(false);
+  const [retracting, setRetracting] = useState<number | null>(null);
+  // Opening the bell consumes current previews without dismissing their notifications.
+  if (bellOpen && hiddenThrough !== reconciledOrder.seq) setHiddenThrough(reconciledOrder.seq);
+  const visible = bellOpen ? items : items.filter((item) => reconciledOrder.map[item.id]! > hiddenThrough);
+  const groups = groupNotifications(visible).map(({ key, items }) => ({
+    key,
+    items,
+    expanded: items.length > 1 && bellOpen !== toggled.includes(key),
+  }));
+  const isExpanded = bellOpen || groups.some((group) => group.expanded);
+  const isStacked = groups.some((group) => group.items.length > 1 && !group.expanded);
+  const oldest = visible.at(-1);
+  const oldestSeq = oldest && reconciledOrder.map[oldest.id];
+
+  const [previousBellOpen, setPreviousBellOpen] = useState(bellOpen);
+  if (bellOpen !== previousBellOpen) {
+    setPreviousBellOpen(bellOpen);
+    setToggled([]);
+  } else if (toggled.length) {
+    const active = toggled.filter((key) => groups.some((group) => group.key === key && group.items.length > 1));
+    if (active.length !== toggled.length) setToggled(active);
   }
-  const isStacked = isOverflow && !expanded;
-  const isExpanded = isOverflow && expanded;
+  if (paused && !visible.length) setPaused(false);
+  useEffect(() => {
+    if (bellOpen && !items.length) setBellOpen(false);
+  }, [bellOpen, items.length, setBellOpen]);
+
+  const timeoutSeq = paused || isExpanded || clearingAll || exitingIds.size ? undefined : oldestSeq;
+  if (retracting !== null && retracting !== timeoutSeq) setRetracting(null);
+
+  useEffect(() => {
+    if (!timeoutSeq) return;
+    const timer = window.setTimeout(() => {
+      if (prefersReducedMotion()) setHiddenThrough(timeoutSeq);
+      else setRetracting(timeoutSeq);
+    }, NOTIFICATION_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [timeoutSeq]);
+
+  useEffect(() => {
+    if (retracting === null) return;
+    const timer = window.setTimeout(() => {
+      setHiddenThrough(retracting);
+      setRetracting(null);
+    }, NOTIFICATION_EXIT_ANIMATION_MS);
+    return () => window.clearTimeout(timer);
+  }, [retracting]);
 
   const commitDismiss = useCallback(
     (ids: readonly string[]) => {
@@ -223,7 +273,6 @@ export function useGlobalNotifications(viewer: string): GlobalNotificationQueueV
     const ids = items.map((item) => item.id);
     if (prefersReducedMotion()) {
       clearingAllRef.current = false;
-      setExpanded(false);
       commitDismiss(ids);
       return;
     }
@@ -231,7 +280,6 @@ export function useGlobalNotifications(viewer: string): GlobalNotificationQueueV
     scheduleTimer(() => {
       clearingAllRef.current = false;
       setClearingAll(false);
-      setExpanded(false);
       commitDismiss(ids);
     }, NOTIFICATION_CLEAR_ALL_ANIMATION_MS);
   }, [commitDismiss, items, scheduleTimer]);
@@ -239,10 +287,7 @@ export function useGlobalNotifications(viewer: string): GlobalNotificationQueueV
   const activateNotification = useCallback(
     (item: GlobalNotificationItem) => {
       if (clearingAllRef.current) return;
-      if (isStacked) {
-        setExpanded(true);
-        return;
-      }
+      setBellOpen(false);
       commitDismiss([item.id]);
       if (item.target.type === 'thread') {
         actions.openThread(item.target.threadId, item.target.postSeq);
@@ -252,28 +297,25 @@ export function useGlobalNotifications(viewer: string): GlobalNotificationQueueV
         actions.setSiteConsoleOpen(true);
       }
     },
-    [actions, commitDismiss, isStacked],
+    [actions, commitDismiss, setBellOpen],
   );
 
-  const expandStack = useCallback(() => {
-    if (isStacked) setExpanded(true);
-  }, [isStacked]);
-
-  const collapseStack = useCallback(() => {
-    if (isExpanded) setExpanded(false);
-  }, [isExpanded]);
+  const toggleStack = useCallback((key: string) => {
+    setToggled((keys) => keys.includes(key) ? keys.filter((k) => k !== key) : [...keys, key]);
+  }, []);
 
   return {
-    items,
-    isOverflow,
+    count: items.length,
+    urgent: items.some((item) => item.kind === 'hold' || item.kind === 'invitation'),
+    groups,
+    setPaused,
     isStacked,
     isExpanded,
-    exitingIds,
+    exitingIds: oldest && retracting === oldestSeq && !isExpanded ? new Set([...exitingIds, oldest.id]) : exitingIds,
     clearingAll,
     dismissOne,
     clearAll,
     activateNotification,
-    expandStack,
-    collapseStack,
+    toggleStack,
   };
 }

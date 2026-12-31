@@ -8,7 +8,7 @@ import {
 } from '@carbon/react';
 import { FastHeaderGlobalAction as HeaderGlobalAction, FastTag as Tag } from '../../components/FastCarbon';
 import {
-  Book, Home, ChevronDown, EventSchedule, Logout, Notification, Settings, SidePanelClose, SidePanelOpen, WifiOff,
+  Book, Home, ChevronDown, EventSchedule, Logout, Settings, SidePanelClose, SidePanelOpen, WifiOff,
 } from '@carbon/icons-react';
 import { useOptionalSession } from '../../api/sessionStore';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
@@ -18,7 +18,7 @@ import { useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { STORE_MESSAGES } from '../../i18n/storeMessages';
 import { navigateToSignOut } from '../auth/oauth';
-import { GlobalNotifications } from './GlobalNotifications';
+import { GlobalNotifications, NotificationBell } from './GlobalNotifications';
 
 export interface TopbarProps {
   threadTitle?: string;
@@ -60,7 +60,6 @@ export const Topbar = memo(function Topbar({
   const session = useOptionalSession();
   const banner = useStudioSelector((s) => s.studioBanner?.trim());
   const accountMenuId = useId();
-  const bellBtnRef = useRef<HTMLButtonElement | null>(null);
   const viewerBtnRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLUListElement | null>(null);
   const wasOpenOnTriggerDownRef = useRef(false);
@@ -68,8 +67,7 @@ export const Topbar = memo(function Topbar({
   const lastTouchDoubleTapAtRef = useRef(-Infinity);
   const [menuOpenForViewer, setMenuOpenForViewer] = useState<string | null>(null);
   const {
-    viewer, streamReconnecting, serviceReadiness, centerView, dashboardExpandedPane,
-    viewerAttention,
+    viewer, streamReconnecting, serviceReadiness, centerView,
     enabledCronjobsCount, totalWikiPages,
   } = useStudioSelector(
     (s) => ({
@@ -77,19 +75,11 @@ export const Topbar = memo(function Topbar({
       streamReconnecting: s.streamReconnecting,
       serviceReadiness: s.serviceReadiness,
       centerView: s.centerView,
-      dashboardExpandedPane: s.dashboardExpandedPane,
-      viewerAttention: s.getViewerAttention(),
       enabledCronjobsCount: s.cronjobs.reduce((n, j) => n + (j.enabled ? 1 : 0), 0),
       totalWikiPages: s.getVisibleProjects().reduce((sum, proj) => sum + (s.wikiByProject[proj.id]?.length ?? 0), 0),
     }),
     shallowEqual,
   );
-  const pendingApprovalsCount = viewerAttention.actionableApprovalsCount;
-  const unhandledCount = viewerAttention.totalAttentionCount;
-  const bellLabel = unhandledCount > 0
-    ? t('topbarNotificationsCount', { count: unhandledCount })
-    : t('topbarNotificationsEmpty');
-  const isBellActive = centerView === 'dashboard' && dashboardExpandedPane !== 'none';
   const accountMenuOpen = Boolean(viewer) && menuOpenForViewer === viewer;
 
   const closeAccountMenu = useCallback(() => {
@@ -239,7 +229,7 @@ export const Topbar = memo(function Topbar({
           : null;
 
   return (
-    <>
+    <GlobalNotifications key={viewer} viewer={viewer}>
       <Theme
         theme="g100"
         onDoubleClick={handleHeaderDoubleClick}
@@ -299,28 +289,7 @@ export const Topbar = memo(function Topbar({
               </div>
             )}
 
-            <HeaderGlobalAction
-              ref={bellBtnRef}
-              className="cb-header-bell"
-              aria-label={bellLabel}
-              isActive={isBellActive}
-              onClick={() => actions.openDashboardAttention()}
-              tooltipAlignment="center"
-              data-testid="topbar-notifications-btn"
-            >
-              <span className="cb-header-bell-icon-wrap">
-                <Notification size={20} aria-hidden="true" />
-                {unhandledCount > 0 && (
-                  <span
-                    className={`cb-header-bell-badge${pendingApprovalsCount > 0 ? ' is-urgent' : ''}`}
-                    aria-hidden="true"
-                    data-testid="topbar-notifications-badge"
-                  >
-                    {unhandledCount > 99 ? '99+' : unhandledCount}
-                  </span>
-                )}
-              </span>
-            </HeaderGlobalAction>
+            <NotificationBell />
 
             {viewer && (
               <>
@@ -372,7 +341,6 @@ export const Topbar = memo(function Topbar({
           </HeaderGlobalBar>
         </Header>
       </Theme>
-      <GlobalNotifications anchorRef={bellBtnRef} />
-    </>
+    </GlobalNotifications>
   );
 });

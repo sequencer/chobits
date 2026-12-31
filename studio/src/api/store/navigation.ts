@@ -8,8 +8,8 @@ type Dependencies = Pick<ActionServices,
   | 'setDashboardExpandedPane' | 'setSettingsSection' | 'setScrollTargetSeq' | 'setThreadFocusSeqState' | 'setRightPanelOpen'
   | 'setRightPanelMode' | 'setSelectedRunIdByThread' | 'setActiveWikiSlugByProject' | 'setWikiDraftMode'
 > & ReadState<
-  | 'activeThreadId' | 'centerView' | 'dashboardExpandedPane'
-  | 'getThreadAccess' | 'getViewerAttention'
+  | 'activeThreadId'
+  | 'getThreadAccess'
   | 'isSiteAdmin' | 'projectsById' | 'rightPanelMode'
   | 'rightPanelOpen' | 'threads' | 'threadsById' | 'viewer'
 >;
@@ -26,23 +26,6 @@ export function createNavigationActions({
     },
     setDashboardExpandedPane(pane) {
       setDashboardExpandedPane(pane);
-    },
-    openDashboardAttention() {
-      const cur = read();
-      const { actionableApprovalsCount, unhandledMentionsCount } = cur.getViewerAttention();
-      let nextPane: 'none' | 'approvals' | 'mentions' = 'none';
-      if (cur.centerView === 'dashboard') {
-        if (cur.dashboardExpandedPane === 'approvals' && unhandledMentionsCount > 0) nextPane = 'mentions';
-        else if (cur.dashboardExpandedPane === 'mentions' && actionableApprovalsCount > 0) nextPane = 'approvals';
-        else if (actionableApprovalsCount > 0) nextPane = 'approvals';
-        else if (unhandledMentionsCount > 0) nextPane = 'mentions';
-      } else if (actionableApprovalsCount > 0) {
-        nextPane = 'approvals';
-      } else if (unhandledMentionsCount > 0) {
-        nextPane = 'mentions';
-      }
-      navigate({ type: 'navigate', view: 'dashboard' });
-      setDashboardExpandedPane(nextPane);
     },
     openGlobalWiki() { navigate({ type: 'navigate', view: 'wiki' }); setWikiDraftMode('view'); },
     openCronjobsPage() { navigate({ type: 'navigate', view: 'cronjobs' }); },

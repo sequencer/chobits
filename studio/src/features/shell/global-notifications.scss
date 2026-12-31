@@ -45,7 +45,7 @@
   top: calc(3rem + env(safe-area-inset-top, 0px) + #{$spacing-03});
   right: calc(#{$spacing-04} + env(safe-area-inset-right, 0px));
   z-index: 9450;
-  width: min(19rem, calc(100vw - 1rem));
+  width: min(22rem, calc(100vw - 1rem));
   max-height: calc(100vh - var(--cb-notif-top, calc(3rem + env(safe-area-inset-top, 0px) + #{$spacing-03})) - #{$spacing-03});
   max-height: calc(var(--cb-vvh, 100dvh) - var(--cb-notif-top, calc(3rem + env(safe-area-inset-top, 0px) + #{$spacing-03})) - #{$spacing-03});
   display: flex;
@@ -76,21 +76,24 @@
   gap: $spacing-02;
   min-width: 0;
 
-  &:not(.is-stacked) {
-    flex: 0 1 auto;
-    min-height: 0;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    padding-inline-end: 2px;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-inline-end: 2px;
+
+  .cb-global-notif-group {
+    display: flex;
+    flex-direction: column;
+    gap: $spacing-02;
+    flex-shrink: 0;
   }
 
-  &.is-stacked {
+  .cb-global-notif-deck {
     position: relative;
     display: block;
     flex-shrink: 0;
     margin-block-end: 1.625rem;
-    cursor: pointer;
-
     &:hover {
       .cb-global-notif-slot[data-stack-depth='1'] {
         transform: translate3d(0, 10px, 0) scale(0.965);
@@ -143,7 +146,7 @@
       grid-template-rows $duration-moderate-01 motion(standard, productive) $duration-fast-01;
   }
 
-  &[data-stack-depth='0'] {
+  &[data-stack-depth='0']:not(.is-exiting) {
     position: relative;
     z-index: 5;
     transform: translate3d(0, 0, 0) scale(1);
@@ -157,6 +160,16 @@
     position: absolute;
     inset: 0;
     transform-origin: bottom center;
+    background: var(--cds-background);
+    border: 1px solid var(--cds-border-subtle-01);
+
+    .cb-global-notif-slot-clip {
+      visibility: hidden;
+    }
+
+    &.is-exiting {
+      opacity: 0;
+    }
     pointer-events: none;
     animation: none;
   }
@@ -210,7 +223,15 @@
     }
   }
 
-  .cds--toast-notification {
+  .cds--toast-notification.cds--toast-notification--low-contrast {
+    background: var(--cds-background);
+    color: var(--cds-text-primary);
+    border: 1px solid var(--cds-border-subtle-01);
+
+    .cds--toast-notification__icon {
+      fill: var(--cds-icon-primary);
+    }
+
     inline-size: 100%;
     min-inline-size: 0;
     max-inline-size: 100%;
@@ -281,7 +302,7 @@
   gap: $spacing-02;
   padding-inline: $spacing-04;
   border: 1px solid var(--cds-border-subtle-01);
-  box-shadow: 0 2px 6px var(--cds-shadow);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--cds-shadow) 25%, transparent);
   cursor: pointer;
   @include type.type-style('label-01');
   transition:
@@ -296,15 +317,19 @@
 }
 
 .cb-global-notif-stack-toggle {
-  height: 1.875rem;
+  align-self: flex-end;
+  width: auto;
+  height: $spacing-06;
+  padding-inline: $spacing-03;
+  border-radius: $spacing-03;
   background: var(--cds-layer-02);
-  color: var(--cds-link-primary);
+  color: var(--cds-text-secondary);
   font-weight: 600;
 
   &:hover {
     background: var(--cds-layer-hover-02);
     border-color: var(--cds-border-strong-01);
-    color: var(--cds-link-primary-hover);
+    color: var(--cds-text-primary);
   }
 
   &:active {

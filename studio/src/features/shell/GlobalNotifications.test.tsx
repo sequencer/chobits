@@ -27,8 +27,10 @@ import {
   computeNotificationAnchorPosition,
   createSubscribedPostTracker,
   detectNewSubscribedPosts,
+  groupNotifications,
+  type GlobalNotificationItem,
 } from './globalNotificationsModel';
-import { NOTIFICATION_EXIT_ANIMATION_MS } from './useGlobalNotifications';
+import { NOTIFICATION_EXIT_ANIMATION_MS, NOTIFICATION_TIMEOUT_MS } from './useGlobalNotifications';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -254,7 +256,7 @@ describe('GlobalNotifications and Topbar bell workflow', () => {
     expect(container.querySelector('[data-testid="probe-expanded"]')?.textContent).toBe('approvals');
   });
 
-  it('replaces the Earth icon with a Bell icon showing unhandled count and expands the Dashboard module on click', async () => {
+  it('toggles notifications with the bell without leaving the current thread', async () => {
     const posts = [makeMentionPost(1, '2026-12-30T10:00:00Z', 'Please review the timing report @alice@laptop')];
     const thread = makeThreadWithMentions(posts);
     const hold = makeHold('hold-1', '2026-12-30T10:05:00Z', 'Approve wake for codex-5.3');
@@ -295,7 +297,7 @@ describe('GlobalNotifications and Topbar bell workflow', () => {
     expect(badge?.textContent).toBe('2');
     expect(badge?.classList.contains('is-urgent')).toBe(true);
 
-    // Navigate away to a thread first, then click the Bell to return to Dashboard and expand approvals.
+
     await act(async () => {
       (container.querySelector('[data-testid="probe-open-thread"]') as HTMLButtonElement).click();
     });
@@ -304,16 +306,172 @@ describe('GlobalNotifications and Topbar bell workflow', () => {
     await act(async () => {
       bellBtn!.click();
     });
-    expect(container.querySelector('[data-testid="probe-view"]')?.textContent).toBe('dashboard');
-    expect(container.querySelector('[data-testid="probe-expanded"]')?.textContent).toBe('approvals');
-    expect(container.querySelector('.cb-central-2x-matrix')?.getAttribute('data-expanded')).toBe('approvals');
+    expect(container.querySelector('[data-testid="probe-view"]')?.textContent).toBe('thread');
+    expect(bellBtn!.getAttribute('aria-expanded')).toBe('true');
+    await act(async () => bellBtn!.click());
+    expect(bellBtn!.getAttribute('aria-expanded')).toBe('false');
+    expect(container.querySelector('[data-testid="probe-view"]')?.textContent).toBe('thread');
+  });
 
-    // Clicking the Bell again while on Dashboard cycles to the other actionable pane (mentions).
-    await act(async () => {
-      bellBtn!.click();
+  it('keeps six threads independent when a reply arrives and the older post times out', () => {
+    const post = (threadId: string, seq: number): GlobalNotificationItem => ({
+      id: `post:${threadId}:${seq}`, kind: 'post', carbonKind: 'info-square',
+      title: threadId, subtitle: '', caption: '', createdAt: '',
+      target: { type: 'thread', threadId, postSeq: seq },
     });
-    expect(container.querySelector('[data-testid="probe-expanded"]')?.textContent).toBe('mentions');
-    expect(container.querySelector('.cb-central-2x-matrix')?.getAttribute('data-expanded')).toBe('mentions');
+    const posts = Array.from({ length: 6 }, (_, i) => post(String(i), 1));
+    const reply = post('5', 2);
+    const keys = posts.map((item) => `thread:${item.title}`);
+    expect(groupNotifications(posts).map((g) => g.key)).toEqual(keys);
+    const incoming = [reply, ...posts];
+    const groups = groupNotifications(incoming);
+    expect(groups).toHaveLength(6);
+    expect(groups[0]?.items).toEqual([reply, posts[5]]);
+    expect(groupNotifications(incoming.slice(0, -1)).map((g) => g.key)).toEqual([
+      'thread:5', ...keys.slice(0, -1),
+    ]);
+  });
+
+  it('keeps approvals and invitations separate as a six-thread preview retracts', async () => {
+    vi.useFakeTimers();
+    try {
+      const threads = Array.from({ length: 6 }, (_, i) => {
+        const posts = [makeMentionPost(1, `2026-12-30T08:0${i}:00Z`, 'First')];
+        if (i === 0) posts.push(makeMentionPost(2, '2026-12-30T08:06:00Z', 'Reply'));
+        return { ...makeThreadWithMentions(posts), id: `t${i}`, iid: 80 + i };
+      });
+      root = createRoot(container);
+      await act(async () => root!.render(
+        <StudioFeatureFlags>
+          <I18nProvider>
+            <StudioProvider initialBootstrap={{
+              viewer: 'alice@laptop', isSiteAdmin: false, sites: INITIAL_SITES,
+              identities: INITIAL_IDENTITIES, projects: INITIAL_PROJECTS, threads,
+              executionHolds: [makeHold('approval', '2026-12-30T08:07:00Z', 'Approve', 't0')],
+              invitations: [makeInvitation('invite', '2026-12-30T08:08:00Z')],
+            }}>
+              <Topbar />
+            </StudioProvider>
+          </I18nProvider>
+        </StudioFeatureFlags>,
+      ));
+      const groups = () => container.querySelectorAll('.cb-global-notif-group');
+      expect(groups()).toHaveLength(8);
+      expect(container.querySelectorAll('.cb-global-notif-deck [data-notification-kind="mention"]')).toHaveLength(2);
+      await act(async () => { vi.advanceTimersByTime(NOTIFICATION_TIMEOUT_MS); });
+      expect(groups()).toHaveLength(8);
+      expect(container.querySelector('.cb-global-notif-deck')).toBeNull();
+      expect(container.querySelectorAll('[data-notification-kind="mention"]')).toHaveLength(6);
+      expect(container.querySelector('.cb-header-bell-badge')?.textContent).toBe('9');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('expands and collapses thread groups independently and hides all previews on a second bell click', async () => {
+    const thread = makeThreadWithMentions([
+      makeMentionPost(1, '2026-12-30T08:01:00Z', 'First'),
+      makeMentionPost(2, '2026-12-30T08:02:00Z', 'Second'),
+    ]);
+    root = createRoot(container);
+    await act(async () => root!.render(
+      <StudioFeatureFlags>
+        <I18nProvider>
+          <StudioProvider initialBootstrap={{
+            viewer: 'alice@laptop', isSiteAdmin: false, sites: INITIAL_SITES,
+            identities: INITIAL_IDENTITIES, projects: INITIAL_PROJECTS,
+            threads: [thread, { ...thread, id: 'other', iid: 89 }],
+          }}>
+            <Topbar />
+          </StudioProvider>
+        </I18nProvider>
+      </StudioFeatureFlags>,
+    ));
+    const decks = () => container.querySelectorAll('.cb-global-notif-deck');
+    const less = () => container.querySelectorAll<HTMLButtonElement>('[data-testid="global-notif-less-btn"]');
+    const bell = container.querySelector<HTMLButtonElement>('.cb-header-bell')!;
+    expect(decks()).toHaveLength(2);
+    const front = decks()[0]!.querySelector<HTMLButtonElement>('.cb-global-notif-card-hit')!;
+    await act(async () => front.click());
+    expect(decks()).toHaveLength(1);
+    expect(less()).toHaveLength(1);
+    expect(less()[0]!.parentElement!.querySelectorAll('.cb-global-notif-slot')).toHaveLength(2);
+    await act(async () => less()[0]!.click());
+    expect(decks()).toHaveLength(2);
+    expect(document.activeElement).toBe(front);
+    await act(async () => bell.click());
+    expect(less()).toHaveLength(2);
+    const second = less()[1]!.parentElement!;
+    const secondFront = second.querySelector<HTMLButtonElement>('.cb-global-notif-card-hit')!;
+    const secondClose = second.querySelectorAll<HTMLButtonElement>('.cds--toast-notification__close-button')[1]!;
+    await act(async () => {
+      secondClose.focus();
+      secondClose.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(less()).toHaveLength(1);
+    expect(document.activeElement).toBe(secondFront);
+    expect(secondFront.getAttribute('aria-expanded')).toBe('false');
+    expect(bell.getAttribute('aria-expanded')).toBe('true');
+    await act(async () => bell.click());
+    expect(container.querySelector('.cb-global-notif-tray')).toBeNull();
+    await act(async () => bell.click());
+    expect(less()).toHaveLength(2);
+  });
+
+  it('retracts previews one at a time and restores only uncleared notifications', async () => {
+    vi.useFakeTimers();
+    try {
+      const thread = makeThreadWithMentions([
+        makeMentionPost(1, '2026-12-30T08:01:00Z', 'Older'),
+        makeMentionPost(2, '2026-12-30T08:02:00Z', 'Newer'),
+      ]);
+      root = createRoot(container);
+      await act(async () => root!.render(
+        <StudioFeatureFlags>
+          <I18nProvider>
+            <StudioProvider initialBootstrap={{
+              viewer: 'alice@laptop', isSiteAdmin: false, sites: INITIAL_SITES,
+              identities: INITIAL_IDENTITIES, projects: INITIAL_PROJECTS, threads: [thread],
+              executionHolds: [makeHold('separate', '2026-12-30T08:03:00Z', 'Approve')],
+            }}>
+              <Topbar />
+            </StudioProvider>
+          </I18nProvider>
+        </StudioFeatureFlags>,
+      ));
+      const slots = () => container.querySelectorAll('.cb-global-notif-slot');
+      const tick = () => act(async () => { vi.advanceTimersByTime(NOTIFICATION_TIMEOUT_MS); });
+      const bell = container.querySelector<HTMLButtonElement>('[data-testid="topbar-notifications-btn"]')!;
+      expect(container.querySelectorAll('.cb-global-notif-deck .cb-global-notif-slot')).toHaveLength(2);
+      const tray = container.querySelector('.cb-global-notif-tray')!;
+      await act(async () => { tray.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); });
+      await tick();
+      expect(slots()).toHaveLength(3);
+      await act(async () => { tray.dispatchEvent(new MouseEvent('mouseout', { bubbles: true })); });
+      await tick();
+      expect(slots()).toHaveLength(2);
+      expect(slots()[1]?.getAttribute('data-notification-id')).toBe('mention:th-notif-test:2');
+      await tick();
+      expect(slots()).toHaveLength(1);
+      await tick();
+      expect(slots()).toHaveLength(0);
+      expect(container.querySelector('.cb-header-bell-badge')?.textContent).toBe('3');
+      await act(async () => bell.click());
+      await tick();
+      expect(slots()).toHaveLength(3);
+      await act(async () => container.querySelector<HTMLButtonElement>('.cds--toast-notification__close-button')!.click());
+      expect(container.querySelector('.cb-header-bell-badge')?.textContent).toBe('2');
+      expect(container.querySelector('.cb-header-bell-badge.is-urgent')).toBeNull();
+      await act(async () => bell.click());
+      expect(slots()).toHaveLength(0);
+      await act(async () => bell.click());
+      expect(slots()).toHaveLength(2);
+      await act(async () => container.querySelector<HTMLButtonElement>('.cb-global-notif-clear-bar')!.click());
+      await act(async () => bell.click());
+      expect(slots()).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('orders newest Carbon ToastNotification at the top, aligns to the bell, and supports clear-all bar', async () => {
@@ -353,7 +511,8 @@ describe('GlobalNotifications and Topbar bell workflow', () => {
 
     const tray = container.querySelector('[data-testid="global-notifications-tray"]') as HTMLElement | null;
     expect(tray).not.toBeNull();
-    expect(tray!.getAttribute('data-stacked')).toBe('false');
+    expect(tray!.getAttribute('data-stacked')).toBe('true');
+    await act(async () => container.querySelector<HTMLButtonElement>('.cb-global-notif-card-hit')!.click());
     expect(tray!.getAttribute('data-count')).toBe('3');
 
     const slots = [...container.querySelectorAll('.cb-global-notif-slot')];
@@ -375,17 +534,17 @@ describe('GlobalNotifications and Topbar bell workflow', () => {
     expect(container.querySelector('[data-testid="probe-seq"]')?.textContent).toBe('2');
     expect(container.querySelectorAll('.cb-global-notif-slot')).toHaveLength(2);
 
-    // Clicking the slim clear-all bar dismisses all remaining notifications without removing the bell badge count.
+    expect(container.querySelector('.cb-header-bell-badge')?.textContent).toBe('2');
     const clearBar = container.querySelector('[data-testid="global-notif-clear-all"]') as HTMLButtonElement | null;
     expect(clearBar).not.toBeNull();
     await act(async () => {
       clearBar!.click();
     });
     expect(container.querySelector('[data-testid="global-notifications-tray"]')).toBeNull();
-    expect(container.querySelector('[data-testid="topbar-notifications-badge"]')?.textContent).toBe('3');
+    expect(container.querySelector('[data-testid="topbar-notifications-badge"]')).toBeNull();
   });
 
-  it('stacks notifications when more than 5 arrive, expands on click, and collapses back cleanly', async () => {
+  it('keeps invitations separate from stacked replies and restores the deck on Escape', async () => {
     const posts = [
       makeMentionPost(1, '2026-12-30T08:01:00Z', 'Message 1'),
       makeMentionPost(2, '2026-12-30T08:02:00Z', 'Message 2'),
@@ -424,7 +583,7 @@ describe('GlobalNotifications and Topbar bell workflow', () => {
       );
     });
 
-    // 6 items (> 5) triggers stacked deck mode with newest item at stack-depth 0.
+    // The invitation stays separate from the five replies.
     const tray = container.querySelector('[data-testid="global-notifications-tray"]') as HTMLElement;
     expect(tray.getAttribute('data-stacked')).toBe('true');
     expect(tray.getAttribute('data-expanded')).toBe('false');
@@ -432,21 +591,24 @@ describe('GlobalNotifications and Topbar bell workflow', () => {
 
     const stackedSlots = [...container.querySelectorAll('.cb-global-notif-slot')];
     expect(stackedSlots[0]!.getAttribute('data-notification-id')).toBe('inv:inv-6');
-    expect(stackedSlots[0]!.getAttribute('data-stack-depth')).toBe('0');
-    expect(stackedSlots[1]!.getAttribute('data-stack-depth')).toBe('1');
-    expect(stackedSlots[2]!.getAttribute('data-stack-depth')).toBe('2');
-    expect(stackedSlots[3]!.getAttribute('data-stack-depth')).toBe('3');
-    expect(stackedSlots[4]!.getAttribute('data-stack-depth')).toBe('4');
+    expect(stackedSlots[0]!.getAttribute('data-stack-depth')).toBeNull();
+    expect(stackedSlots[1]!.getAttribute('data-stack-depth')).toBe('0');
+    expect(stackedSlots[2]!.getAttribute('data-stack-depth')).toBe('1');
+    expect(stackedSlots[3]!.getAttribute('data-stack-depth')).toBe('2');
+    expect(stackedSlots[4]!.getAttribute('data-stack-depth')).toBe('3');
+    expect(stackedSlots[5]!.getAttribute('data-stack-depth')).toBe('4');
 
-    // Clicking the stacked deck expands all 6 notifications.
-    const expandBtn = container.querySelector('[data-testid="global-notif-expand-btn"]') as HTMLButtonElement | null;
+    expect(container.querySelector('[data-testid="global-notif-expand-btn"]')).toBeNull();
+    expect(container.querySelector('[data-testid="global-notif-collapse-btn"]')).toBeNull();
+    // Click the front card to expand just the replies.
+    const expandBtn = container.querySelector('.cb-global-notif-deck .cb-global-notif-card-hit') as HTMLButtonElement | null;
     expect(expandBtn).not.toBeNull();
     await act(async () => {
       expandBtn!.click();
     });
     expect(tray.getAttribute('data-stacked')).toBe('false');
     expect(tray.getAttribute('data-expanded')).toBe('true');
-    expect(container.querySelector('[data-testid="global-notif-collapse-btn"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="global-notif-less-btn"]')).not.toBeNull();
 
     // Pressing Escape collapses the expanded list back into the stack.
     await act(async () => {
@@ -457,11 +619,11 @@ describe('GlobalNotifications and Topbar bell workflow', () => {
 
     // Clicking directly on the stacked front card also expands the stack without immediately navigating away.
     await act(async () => {
-      (container.querySelector('.cb-global-notif-card-hit') as HTMLButtonElement).click();
+      (container.querySelector('.cb-global-notif-deck .cb-global-notif-card-hit') as HTMLButtonElement).click();
     });
     expect(tray.getAttribute('data-expanded')).toBe('true');
 
-    // Dismissing one notification drops the count to 5, automatically exiting overflow/stack mode.
+    // Dismissing the invitation leaves the five replies expanded.
     const closeButtons = container.querySelectorAll('.cds--toast-notification__close-button');
     expect(closeButtons.length).toBe(6);
     await act(async () => {
@@ -469,7 +631,7 @@ describe('GlobalNotifications and Topbar bell workflow', () => {
     });
     expect(tray.getAttribute('data-count')).toBe('5');
     expect(tray.getAttribute('data-stacked')).toBe('false');
-    expect(tray.getAttribute('data-expanded')).toBe('false');
+    expect(tray.getAttribute('data-expanded')).toBe('true');
   });
 
   it('pushes older notifications down as newer messages arrive dynamically and centers under the measured bell', async () => {
@@ -538,7 +700,7 @@ describe('GlobalNotifications and Topbar bell workflow', () => {
       [...container.querySelectorAll('.cb-global-notif-slot')].map((el) => el.getAttribute('data-notification-id')),
     ).toEqual(['hold:hold-dyn-b', 'hold:hold-dyn-a', 'mention:th-notif-test:1']);
 
-    // Crossing from 3 -> 6 notifications transitions automatically into stacked mode with newest on top.
+    // Additional holds stay independent of the mention, even above the old threshold.
     const moreHolds = [
       holdA,
       holdB,
@@ -551,7 +713,8 @@ describe('GlobalNotifications and Topbar bell workflow', () => {
     });
     const tray = container.querySelector('[data-testid="global-notifications-tray"]') as HTMLElement;
     expect(tray.getAttribute('data-count')).toBe('6');
-    expect(tray.getAttribute('data-stacked')).toBe('true');
+    expect(tray.getAttribute('data-stacked')).toBe('false');
+    expect(container.querySelectorAll('.cb-global-notif-group')).toHaveLength(6);
     expect(container.querySelector('.cb-global-notif-slot')?.getAttribute('data-notification-id')).toBe('hold:hold-dyn-e');
 
     // Verify bell alignment style updates when the bell reports a measured bounding box (within happy-dom 1024px width).
@@ -672,7 +835,7 @@ describe('GlobalNotifications and Topbar bell workflow', () => {
     expect(container.querySelector('[data-testid="global-notifications-tray"]')).toBeNull();
     expect(container.querySelector('[data-testid="probe-actionable-count"]')?.textContent).toBe('0');
 
-    // Navigating away and clicking the bell returns to Dashboard without expanding approvals for Bob.
+    // Navigating away and clicking the bell keeps Bob on the thread.
     await act(async () => {
       (container.querySelector('[data-testid="probe-go-thread"]') as HTMLButtonElement).click();
     });
@@ -680,7 +843,7 @@ describe('GlobalNotifications and Topbar bell workflow', () => {
     await act(async () => {
       (container.querySelector('[data-testid="topbar-notifications-btn"]') as HTMLButtonElement).click();
     });
-    expect(container.querySelector('[data-testid="probe-view"]')?.textContent).toBe('dashboard');
+    expect(container.querySelector('[data-testid="probe-view"]')?.textContent).toBe('thread');
     expect(container.querySelector('[data-testid="probe-expanded"]')?.textContent).toBe('none');
   });
 
@@ -814,12 +977,12 @@ describe('GlobalNotifications and Topbar bell workflow', () => {
 
     // Expand Dashboard approvals pane first.
     await act(async () => {
-      (container.querySelector('[data-testid="topbar-notifications-btn"]') as HTMLButtonElement).click();
+      (container.querySelector('.cb-central-cell--approvals button') as HTMLButtonElement).click();
     });
     expect(container.querySelector('.cb-central-2x-matrix')?.getAttribute('data-expanded')).toBe('approvals');
 
-    // Focus and click the bottom expand button on the stacked notification tray.
-    const expandBtn = container.querySelector('[data-testid="global-notif-expand-btn"]') as HTMLButtonElement;
+    // Focus the top card before expanding.
+    const expandBtn = container.querySelector('.cb-global-notif-deck .cb-global-notif-card-hit') as HTMLButtonElement;
     expect(expandBtn).not.toBeNull();
     await act(async () => {
       expandBtn.focus();
@@ -827,7 +990,7 @@ describe('GlobalNotifications and Topbar bell workflow', () => {
     });
 
     const tray = container.querySelector('[data-testid="global-notifications-tray"]') as HTMLElement;
-    const collapseBtn = container.querySelector('[data-testid="global-notif-collapse-btn"]') as HTMLButtonElement;
+    const collapseBtn = container.querySelector('[data-testid="global-notif-less-btn"]') as HTMLButtonElement;
     expect(tray.getAttribute('data-expanded')).toBe('true');
     expect(document.activeElement).toBe(collapseBtn);
 
@@ -840,7 +1003,7 @@ describe('GlobalNotifications and Topbar bell workflow', () => {
     expect(tray.getAttribute('data-stacked')).toBe('true');
     expect(tray.getAttribute('data-expanded')).toBe('false');
     expect(container.querySelector('.cb-central-2x-matrix')?.getAttribute('data-expanded')).toBe('approvals');
-    expect(document.activeElement).toBe(container.querySelector('[data-testid="global-notif-expand-btn"]'));
+    expect(document.activeElement).toBe(expandBtn);
   });
 
   it('schedules only one exit timer when closing a Carbon ToastNotification', async () => {
@@ -992,6 +1155,12 @@ describe('GlobalNotifications and Topbar bell workflow', () => {
     // Only the actionable hold pops up in the global notification tray.
     const notifIds = [...container.querySelectorAll('.cb-global-notif-slot')].map((el) => el.getAttribute('data-notification-id'));
     expect(notifIds).toEqual(['hold:hold-bob-actionable']);
+    await act(async () => container.querySelector<HTMLButtonElement>('.cb-global-notif-clear-bar')!.click());
+    expect(container.querySelector('.cb-header-bell-badge')).toBeNull();
+    await act(async () => container.querySelector<HTMLButtonElement>('.cb-header-bell')!.click());
+    expect(container.querySelector('.cb-global-notif-tray')).toBeNull();
+    expect(container.querySelector('[data-testid="dashboard-approvals-actionable-tag"]')?.textContent).toBe('1');
+    expect(container.querySelectorAll('.cb-central-cell--approvals .cb-fluid-feed-card')).toHaveLength(2);
   });
 
   it('prunes read, fused, mention-converted, and unsubscribed subscribed-post alerts accurately when thread detail is loaded', () => {
@@ -1139,6 +1308,7 @@ describe('GlobalNotifications and Topbar bell workflow', () => {
         );
       });
 
+      await act(async () => container.querySelector<HTMLButtonElement>('.cb-global-notif-card-hit')!.click());
       // 1. Complete the first close timer fully.
       const firstClose = container.querySelector('.cds--toast-notification__close-button') as HTMLButtonElement;
       await act(async () => {
