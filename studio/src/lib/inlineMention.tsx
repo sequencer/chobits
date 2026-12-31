@@ -1,6 +1,6 @@
+import { isDeletedSentinelAddress, parseIdentityAddress } from './identity';
 import { memo, useContext, type ReactNode } from 'react';
 import { StudioStoreContext, useOptionalStudioSelector } from '../api/studioContext';
-import { isDeletedSentinelAddress, parseIdentityAddress } from '../api/wakePlan';
 import { IdentityBadge } from '../components/IdentityBadge';
 import type { Identity } from '../types/models';
 import {

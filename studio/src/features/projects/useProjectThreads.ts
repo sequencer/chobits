@@ -1,7 +1,7 @@
+import { sameIdentity } from '../../lib/identity';
 import { runningAgentsFor } from '../../lib/threadActivity';
 import { useMemo } from 'react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
-import { sameIdentity } from '../../api/studioPermissions';
 import { prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { parseToLocalDate } from '../../lib/localTime';
 import type { Thread, ThreadPostItem } from '../../types/models';

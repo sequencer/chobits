@@ -1,5 +1,6 @@
+import { sameIdentity } from '../../lib/identity';
 import type { ResourceShare } from '../../types/models';
-import { getSameSiteShareTargetsHelper, sameIdentity } from '../studioPermissions';
+import { getSameSiteShareTargetsHelper } from '../studioPermissions';
 import { computeExpiryIso, nowTime, shortHex } from '../studioHelpers';
 import * as api from '../httpClient';
 import type { StudioApi } from '../studioContext';

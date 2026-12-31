@@ -1,3 +1,4 @@
+import { parseIdentityAddress, sameIdentity } from '../lib/identity';
 import type { RefreshThreadDetail } from './store/threadSync';
 import type { StudioUpdates } from './store/state';
 import { normalizeExecutionHold, normalizeRunState, normalizeUsage } from './wireAdapters';
@@ -28,8 +29,6 @@ import { appendRunActivity, isStaleRunUpdate, mergeRunFrames } from './runStream
 import type { AuthenticatedSession } from './sessionStore';
 import { createStreamRecovery, needsSnapshot, type StudioHello } from './streamRecovery';
 import { mergeThreadSnapshot, type ThreadSnapshotAccess, upsertById } from './studioHelpers';
-import { parseIdentityAddress } from './wakePlan';
-import { sameIdentity } from './studioPermissions';
 import { normalizeFuseDraft, normalizeInvitation, normalizeStudioBootstrap, normalizeThread } from './wireAdapters';
 
 export interface EventStreamLatest extends ThreadSnapshotAccess {

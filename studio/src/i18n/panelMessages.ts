@@ -68,7 +68,7 @@ export const PANEL_MESSAGES = definePairs({
 
   wakePolicyHeader: ["唤醒策略", "Wake policy"],
   wakePolicyAria: ["@{address} 的唤醒策略", "Wake policy for @{address}"], wakeFree: ["自动唤醒 (auto)", "Auto trigger"],
-  wakeMention: ["仅 @提及", "Mention only"],
+  wakeMention: ["提及或回复", "Mention or reply"],
   humansSectionTitle: ["成员 ({count})", "Humans ({count})"],
   harnessSectionTitle: ["Harness 上下文与用量", "Harness CLI & Context"],
   harnessSessionsBadge: ["{count} 会话", "{count} sessions"], harnessRunningBadge: ["{count} 运行中", "{count} running"],

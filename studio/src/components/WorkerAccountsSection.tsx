@@ -1,3 +1,4 @@
+import { parseIdentityAddress } from '../lib/identity';
 import { memo, useMemo, useState } from 'react';
 import type { FormEvent, JSX } from 'react';
 import {
@@ -8,7 +9,6 @@ import { DropdownField } from './DropdownField';
 import { FastTag as Tag } from './FastCarbon';
 import { Login, Logout, Renew, Send, Share } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
-import { parseIdentityAddress } from '../api/wakePlan';
 import { formatVisibleAddress } from '../lib/identityPrettifier';
 import { accountQuota } from '../lib/accountQuota';
 import { formatLocalDateTime } from '../lib/localTime';

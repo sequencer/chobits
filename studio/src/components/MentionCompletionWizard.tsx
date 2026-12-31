@@ -1,3 +1,4 @@
+import { parseIdentityAddress } from '../lib/identity';
 import {
   Fragment, memo, useEffect, useMemo, useRef, useState,
   type JSX, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject,
@@ -5,7 +6,7 @@ import {
 import { Add, ArrowRight, Bot, Chip, Flash } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
 import { mentionAddressKey as normalizeAddrKey, mentionAttendees } from '../lib/threadActivity';
-import { isAgentReadyToMention, parseIdentityAddress } from '../api/wakePlan';
+import { isAgentReadyToMention } from '../api/wakePlan';
 import { getSupportedModelsForHarness, getThinkingEffortsForModel } from '../features/modals/newThreadIsland';
 import { useI18n, useSliceT } from '../i18n';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';

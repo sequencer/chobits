@@ -1,6 +1,6 @@
+import { parseIdentityAddress } from './identity';
 import { useSyncExternalStore } from 'react';
 import { threadActivity } from './threadActivity';
-import { parseIdentityAddress } from '../api/wakePlan';
 import { matchesThreadIdentity, type ExecutionGateHold, type Identity, type Thread } from '../types/models';
 
 export const AUTO_SUMMARY_SETTLE_MS = 450;

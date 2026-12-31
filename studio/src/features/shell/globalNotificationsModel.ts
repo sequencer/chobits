@@ -1,5 +1,6 @@
+import { sameIdentity } from '../../lib/identity';
 import { getMaxSeq } from '../../api/studioHelpers';
-import { isViewerSubscribed, sameIdentity } from '../../api/studioPermissions';
+import { isViewerSubscribed } from '../../api/studioPermissions';
 import { formatVisibleName, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
 import type {

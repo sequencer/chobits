@@ -1534,6 +1534,28 @@ async fn studio_project_reply_defaults_subscription_without_granting_membership(
         .unwrap();
     assert_eq!(detail().await.unwrap()["viewerSubscribed"], false);
     reply().await.unwrap();
+    // The current revision controls both summary markers and post detail.
+    for (index, (silent, skip)) in [(false, true), (false, false), (true, false), (false, false)]
+        .into_iter().enumerate()
+    {
+        let skipped_targets = if skip { vec![alice.address.as_canonical()] } else { vec![] };
+        engine.edit_studio_post_idempotent(
+            &bob, tid, 2,
+            chobits::federation::studio_store::EditPostReq {
+                body: Some(format!("Reply revision {index}")),
+                silent,
+                skipped_targets: skipped_targets.clone(),
+                ..Default::default()
+            },
+            None,
+        ).await.unwrap();
+        let current = engine.get_studio_thread_detail(&alice, tid, false).await.unwrap();
+        let expected = if silent || skip { json!([]) } else { json!([2]) };
+        assert_eq!(current["unhandledMentionSeqs"], expected);
+        let post = &current["posts"][1];
+        assert_eq!(post["silent"], silent);
+        assert_eq!(post["skippedTargets"], json!(skipped_targets));
+    }
     let after = detail().await.unwrap();
     assert_eq!(after["viewerSubscribed"], true);
     assert_eq!(
@@ -4576,6 +4598,24 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
     .unwrap();
     assert_eq!(statuses, ("cancelled".into(), "cancelled".into()));
     complete_turn(&worker_client, &child_claim, "sid-child", "Audited OK", "Audited OK").await;
+
+    // The child's final answer replies to alpha's request without a mention.
+    // Consume that wake before checking that rejecting h2 leaves no work.
+    let callback = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("the child reply should wake the requesting agent");
+    assert_eq!(callback.conversation_address.as_canonical(), alpha_addr);
+    // A second automatic final answer stays visible without waking the child again.
+    complete_turn(&worker_client, &callback, "sid-a", "Thanks", "Thanks").await;
 
     // 6. Reject h2 -> reservation rejected, ZERO `agents` rows created, zero wake!
     let dec2: Value = http

@@ -15,7 +15,7 @@ use chobits::federation::gate::{HoldDecisionAction, HoldDecisionRequest};
 use chobits::federation::secrets::{MintedSecretLeaseDto, UpdateUserSecretReq};
 use chobits::federation::studio_store::{
     CommitFuseDraftReq, CreateFuseDraftReq, CreateInvitationReq,
-    CreateThreadReq, ReserveAgentReq, SpawnAgentDirectReq, SubmitPostReq, UpdateThreadReq,
+    CreateThreadReq, EditPostReq, ReserveAgentReq, SpawnAgentDirectReq, SubmitPostReq, UpdateThreadReq,
 };
 use chobits::federation::types::{
     Actor, Address, AgentPolicyRule, AttachmentManifest, CheckpointRequest, ClaimTurnRequest,
@@ -1919,12 +1919,11 @@ async fn e2e_close_remove_reinvite_fencing_and_reopen_no_resurrection() {
 }
 
 // ============================================================================
-// Test 5: Agent-to-agent cross-site mention dedup, no callback under default
-//         `mention` policy, and hop-depth pause
+// Test 5: Agent replies, mention deduplication and hop-depth pause
 // ============================================================================
 
 #[tokio::test]
-async fn e2e_agent_to_agent_cross_site_mention_dedup_no_callback_and_hop_pause() {
+async fn e2e_agent_to_agent_reply_dedup_and_hop_pause() {
     let dir = EphemeralDir::start();
     let (home, _uh, ha) = spawn_local_site("home", &dir, |cfg| {
         cfg.max_agent_hop_depth = 2;
@@ -2021,39 +2020,68 @@ async fn e2e_agent_to_agent_cross_site_mention_dedup_no_callback_and_hop_pause()
         .unwrap();
     assert_eq!(p1["wakes"].as_array().unwrap().len(), 1);
 
-    // Reply from a2 WITHOUT mentioning a1 -> ZERO wakes (no implicit callback).
-    let p2 = home
-        .submit_studio_post(
-            &a2,
-            &tid,
-            SubmitPostReq {
-                text: Some("Implemented the change with passing tests.".into()),
-                in_reply_to: Some(1),
-                ..Default::default()
-            },
-            None,
-            2,
-        )
-        .await
-        .unwrap();
-    assert!(p2["wakes"].as_array().unwrap().is_empty());
+    // #1 is Alice's enrollment post. #2 is the request from a1.
+    let reply = |parent, text: &str| SubmitPostReq {
+        text: Some(text.into()),
+        in_reply_to: Some(parent),
+        ..Default::default()
+    };
+    let result = home.submit_studio_post(&a2, &tid, reply(2, "Implemented."), None, 1).await.unwrap();
+    assert_eq!(result["wakes"].as_array().unwrap().len(), 1);
+    let (target, mentions): (String, String) = sqlx::query_as(
+        "SELECT w.target_address, p.mentions_json FROM thread_wakes w
+         JOIN thread_posts p USING (site_id, home_site, thread_id)
+         WHERE w.wake_id = $1 AND p.seq = w.trigger_post_seq",
+    )
+    .bind(result["wakes"][0].as_str().unwrap())
+    .fetch_one(home.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(target, a1.address.as_canonical());
+    assert_eq!(serde_json::from_str::<Value>(&mentions).unwrap(), json!([target]));
 
-    // Post at hop_depth = max_agent_hop_depth (2) mentioning a1 -> suppressed with hop_depth_paused event.
-    let p3 = home
-        .submit_studio_post(
-            &a2,
+    let both = reply(2, &format!("@{} done", a1.address.as_canonical()));
+    let result = home.submit_studio_post(&a2, &tid, both, None, 1).await.unwrap();
+    assert_eq!(result["wakes"].as_array().unwrap().len(), 1);
+
+    for post in [
+        SubmitPostReq {
+            text: Some(format!("> @{} wrote:\n> @{} please run", a1.address.as_canonical(), a1.address.as_canonical())),
+            ..Default::default()
+        },
+        reply(1, "Human parent"),
+        reply(3, "Self reply"),
+        SubmitPostReq { silent: true, ..reply(2, "Silent") },
+        SubmitPostReq { skipped_targets: vec![a1.address.as_canonical()], ..reply(2, "Skipped") },
+    ] {
+        let result = home.submit_studio_post(&a2, &tid, post, None, 1).await.unwrap();
+        assert!(result["wakes"].as_array().unwrap().is_empty());
+    }
+
+    let human_reply = home.submit_studio_post(&a2, &tid, reply(1, "Done"), None, 1).await.unwrap();
+    let seq = human_reply["seq"].as_i64().unwrap();
+    let detail = home.get_studio_thread_detail(&alice, &tid, false).await.unwrap();
+    assert!(detail["unhandledMentionSeqs"].as_array().unwrap().contains(&json!(seq)));
+
+    // A human can ask both agents, then remove the explicit mention while
+    // retaining the direct reply target on edit.
+    let question = reply(2, &format!("@{} can you both verify?", a2.address.as_canonical()));
+    let result = home.submit_studio_post(&alice, &tid, question, None, 0).await.unwrap();
+    assert_eq!(result["wakes"].as_array().unwrap().len(), 2);
+    let edited = home
+        .edit_studio_post_idempotent(
+            &alice,
             &tid,
-            SubmitPostReq {
-                text: Some(format!("@{} cascading ping beyond limit", a1.address.as_canonical())),
-                in_reply_to: Some(1),
-                ..Default::default()
-            },
+            result["seq"].as_i64().unwrap(),
+            EditPostReq { text: Some("Can you verify?".into()), ..Default::default() },
             None,
-            2,
         )
         .await
         .unwrap();
-    assert!(p3["wakes"].as_array().unwrap().is_empty());
+    assert_eq!(edited["wakes"].as_array().unwrap().len(), 1);
+
+    let paused = home.submit_studio_post(&a2, &tid, reply(2, "At hop limit"), None, 2).await.unwrap();
+    assert!(paused["wakes"].as_array().unwrap().is_empty());
     let paused_events: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM thread_events
          WHERE site_id = 'home' AND home_site = $1 AND thread_id = $2 AND action = 'hop_depth_paused'",

@@ -1,12 +1,13 @@
+import { sameIdentity } from '../../lib/identity';
 import type { Attachment, PendingThreadSubmission, PostEdit, ThreadEventItem, ThreadPostItem } from '../../types/models';
 import { updateThreadActivity } from '../../lib/threadActivity';
 import { formatStructuredQuoteBlock } from '../../lib/threadStream';
 import { canonicalizeMentionsForWire, formatMentionHandle, prettifyComposerText } from '../../lib/identityPrettifier';
 import { isRemoteThread } from '../../lib/studioRouter';
 import { appendGrantReferences, cancelDraftSecretRetry, getDraftSecretGrants, submitDraftSecretLeases } from '../../lib/secretLeaseTokens';
-import { computeWakePlan, extractMentions } from '../wakePlan';
+import { computeWakePlan, parentAuthor, resolvePostMentions } from '../wakePlan';
 import { tStore } from '../../i18n/storeMessages';
-import { canViewProjectHelper, sameIdentity } from '../studioPermissions';
+import { canViewProjectHelper } from '../studioPermissions';
 import {
   buildCreatePostWirePayloadHelper, getMaxSeq, makeEventItem,
   nowTime, shortHex,
@@ -123,25 +124,19 @@ export function createComposerActions({
         rawDraft = draftInput ? `${stacked}\n\n${draftInput}` : stacked;
       }
       const effectiveSkipped: Record<string, boolean> = { ...(isDirect ? undefined : cur.skippedWakeByThread[threadId]) };
-      if (!isDirect && pendingQuotes.length === 0 && replyTarget && replyTarget.author !== cur.viewer && !forceSilent && !effectiveSkipped[replyTarget.author]) {
-        const probe = computeWakePlan(thread, rawDraft, cur.viewer, cur.identities, effectiveSkipped);
-        if (!probe.agents.some((a) => a.address === replyTarget.author) && !probe.humans.some((h) => h.address === replyTarget.author)) {
-          const handle = formatMentionHandle(replyTarget.author);
-          rawDraft = rawDraft ? `${handle} ${rawDraft}` : handle;
-        }
-      }
-      const plan = computeWakePlan(thread, rawDraft, cur.viewer, cur.identities, effectiveSkipped);
-      const mentions = extractMentions(rawDraft, cur.identities);
-      const resolvedInReplyTo = isDirect ? (override.inReplyTo ?? null) : replyTarget ? replyTarget.seq : pendingQuotes[0]?.seq ?? null;
+      const resolvedInReplyTo = isDirect ? (override.inReplyTo ?? null) : replyTarget?.seq ?? null;
+      const replyAuthor = replyTarget?.author ?? parentAuthor(thread, resolvedInReplyTo);
+      const plan = computeWakePlan(thread, rawDraft, cur.viewer, cur.identities, effectiveSkipped, replyAuthor);
+      const { mentions } = plan;
       const remote = isRemoteThread(thread);
       const createdAt = nowTime();
-      const skippedAll = Array.from(new Set([
-        ...(forceSilent ? [...plan.agents, ...plan.humans].map((e) => e.address) : [...plan.agents, ...plan.humans].filter((e) => e.skipped).map((e) => e.address)),
-        ...Object.entries(effectiveSkipped).filter(([, s]) => s).map(([a]) => a),
-      ]));
+      const skippedTargets = Object.keys(effectiveSkipped).filter((a) => effectiveSkipped[a]);
+      const skippedAll = forceSilent
+        ? Array.from(new Set([...skippedTargets, ...[...plan.agents, ...plan.humans].map((e) => e.address)]))
+        : skippedTargets;
 
       const payload = buildCreatePostWirePayloadHelper(
-        { body: rawDraft, inReplyTo: resolvedInReplyTo, attachments, skippedTargets: skippedAll, ...(forceSilent ? { silent: true } : {}) },
+        { body: rawDraft, inReplyTo: resolvedInReplyTo, attachments, skippedTargets, ...(forceSilent ? { silent: true } : {}) },
         cur.identities, grants,
       );
       rawDraft = appendGrantReferences(rawDraft, grants);
@@ -302,7 +297,7 @@ export function createComposerActions({
       if (skippedAll.length > 0) {
         extraEvents.push(makeEventItem(cur.viewer, tStore(currentLoc, 'evSkippedWake', { seq: nextSeq, targets: skippedAll.map(formatMentionHandle).join(', ') })));
       }
-      const newPost: ThreadPostItem = { type: 'post', seq: nextSeq, id: `msg-${shortHex(6)}`, author: cur.viewer, createdAt, inReplyTo: resolvedInReplyTo, body: rawDraft, mentions, attachments, triggeredRuns: [], unreadFor, unhandledMentionFor };
+      const newPost: ThreadPostItem = { type: 'post', seq: nextSeq, id: `msg-${shortHex(6)}`, author: cur.viewer, createdAt, inReplyTo: resolvedInReplyTo, body: rawDraft, mentions, silent: forceSilent, skippedTargets, attachments, triggeredRuns: [], unreadFor, unhandledMentionFor };
       const extraEventIds = new Set(extraEvents.map((ev) => ev.id));
       mapThread(threadId, (t) => ({
         ...t, updatedAt: createdAt, participants: nextParticipants,
@@ -380,6 +375,8 @@ export function createComposerActions({
           originalAttachments: post.originalAttachments ?? post.attachments,
           body: edit.body,
           mentions: edit.mentions,
+          silent: edit.silent,
+          skippedTargets: edit.skippedTargets,
           attachments: edit.attachments,
           editSeq: edit.editSeq,
           editedAt: edit.createdAt,
@@ -394,7 +391,7 @@ export function createComposerActions({
           revision: (thread.revision ?? 0) + 1,
           editor: cur.viewer,
           body: wireBody,
-          mentions: extractMentions(wireBody, cur.identities),
+          mentions: resolvePostMentions(thread, wireBody, parentAuthor(thread, targetPost.inReplyTo)),
           attachments: nextAttachments,
           silent: Boolean(input.silent),
           ...(input.skippedTargets?.length ? { skippedTargets: input.skippedTargets } : {}),

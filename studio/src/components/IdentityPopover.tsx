@@ -1,10 +1,10 @@
+import { parseIdentityAddress, sameIdentity } from '../lib/identity';
 import { memo, useEffect, useLayoutEffect, useRef, useState, type JSX, type ReactNode } from 'react';
 import { Button, InlineLoading, InlineNotification, Layer, Select, SelectItem, TextInput } from '@carbon/react';
 import { FastIconButton as IconButton } from './FastCarbon';
 import { Archive, Chat, Checkmark, Close, Copy, Edit } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
-import { sameIdentity } from '../api/studioPermissions';
-import { isAgentReadyToMention, parseIdentityAddress } from '../api/wakePlan';
+import { isAgentReadyToMention } from '../api/wakePlan';
 import { getHarnessLogo } from '../lib/harnessLogo';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import { translateIdentityStatus } from '../i18n/common';

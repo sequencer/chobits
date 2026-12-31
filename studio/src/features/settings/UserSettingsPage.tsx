@@ -1,3 +1,4 @@
+import { parseIdentityAddress } from '../../lib/identity';
 import { reloadStudio } from '../../lib/reloadStudio';
 import { matchesThreadIdentity } from '../../types/models';
 import { memo, useCallback, useEffect, useEffectEvent, useRef, useState, type ReactNode } from 'react';
@@ -18,7 +19,6 @@ import '../../lib/carbonSetup';
 import { StudioPageHeader } from '../../components/StudioPageHeader';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { useStudioDom } from '../../api/studioDomContext';
-import { parseIdentityAddress } from '../../api/wakePlan';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';

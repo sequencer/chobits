@@ -739,8 +739,8 @@ optional `expectedEditSeq` for optimistic concurrency (`409 edit_conflict`).
   unaffected by post edits and are revoked only through explicit grant
   controls.
 - **Append-only wake & steer side effects.** On a non-silent edit, the home
-  computes target agents from the edited body (`@mentions` and `auto` agents,
-  excluding author and `skippedTargets`) and records new wakes keyed by
+  combines resolved mentions (including the reply target) and `auto` agents.
+  It excludes the editor and `skippedTargets` and records new wakes keyed by
   `(ThreadRef, post_seq, trigger_edit_seq, membership_id)`:
   - **Removed mention:** any prior uncompleted wake/turn triggered by this post
     whose agent is no longer targeted is cancelled directly (locally or via
@@ -760,7 +760,8 @@ optional `expectedEditSeq` for optimistic concurrency (`409 edit_conflict`).
   - **Silent edit (`silent: true`):** appends the edit and cancels any removed
     mentions, without scheduling new wakes or steers.
 
-The home parses mentions outside inline code and fenced Markdown blocks.
+The home ignores handles in inline code, fenced code blocks and lines whose
+first non-whitespace character is `>`. Quoting alone sets no `in_reply_to`.
 An at-sign preceded by a character matching `[A-Za-z0-9._~-]` is part of
 an existing token. Parse the longest valid address. Resolve
 `@name@site~id` by immutable identity, `@name@site` by site and name, and
@@ -772,18 +773,34 @@ owner, a visible prompt post, and a unique schedule occurrence ID.
 
 Apply the same parser to human posts, explicit agent replies, and agents'
 ordinary final answers. An agent may mention an enrolled agent on any site.
-The parent post identifies the conversation branch. Its author receives no
-implicit wake. An agent cannot enroll a nonmember by mentioning them.
+An agent cannot enroll a nonmember by mentioning them.
 
-For each committed ordinary post, compute the union of mentioned agents and
-agents with trigger policy `auto`. Exclude the author and deduplicate
-by target membership. Record at most one ordinary wake per
+A direct reply is an explicit mention. For ordinary posts and edits, resolve
+the parent by thread and sequence. If its author is still a member, append
+their current address after textual mentions, deduplicating by immutable
+identity. Store and replicate this list as resolved mentions. Keep the body
+and `in_reply_to` unchanged. Do not infer mentions from earlier ancestors.
+
+For both local and federated final answers, check whether the parent is the
+committed final post of its source wake. When both posts are final answers,
+the reply link alone does not trigger another wake for the parent author.
+Keep the resolved mention. An explicit reply command, a textual mention or
+the agent's `auto` policy still requests execution.
+
+Combine eligible mentioned agents with agents using trigger policy `auto`. Exclude
+the author of the new post and deduplicate by target membership.
+Record at most one ordinary wake per
 `(ThreadRef, post_seq, membership_id)`. Human mentions create local attention
 markers. Subscriptions affect notifications only.
 
+For human edits, use the latest revision's mentions, silent flag and skip
+list together when deriving unread and unhandled markers. Studio initializes
+the editor from the current revision and resubmits its selective skips.
+Silent mode and selective skips are independent.
+
 The Studio post submission accepts optional `skippedTargets` (an array of
 canonical account addresses) and `silent` (a boolean, default false). A skipped
-identity is excluded from both explicit mentions and automatic wake scheduling
+identity is excluded from explicit mention and automatic wake scheduling
 for that post's attention effects. Match skipped identities by immutable site
 and account ID. For a skipped human, suppress unread and unhandled mention
 markers and browser notifications for the post. With `silent: true`, apply
@@ -2449,8 +2466,13 @@ cases both locally and across a peer link.
 - Close, remove, and reinvite while an agent is running. Reject submissions
   carrying the retired membership. Do not resurrect old wakes on reopening.
 - Mention an agent on another site from an agent's final answer. Repeat the
-  mention in the same post and verify one wake. Reply without a mention and
-  verify no callback under the default policy.
+  mention in the same post and verify one wake. Reply without a textual mention and
+  verify the agent who wrote the parent post wakes once under the default policy.
+  Reply to a human and verify an unhandled mention with unchanged body text.
+  Edit the reply to skip the parent, restore it, then silence the edit.
+  Verify list and detail agree. Quote a task and verify no mention is replayed.
+  Complete a delegated turn and then acknowledge its final answer with a
+  second final answer. Verify no return wake under the mention policy.
 - Submit a Silent Note and a selective-skip post, both locally and from a
   remote Studio. Include a mentioned agent, an automatic agent, and a human
   mention. Verify suppressed targets have no wake, run, unread marker, or

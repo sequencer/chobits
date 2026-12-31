@@ -1,8 +1,9 @@
+import { sameIdentity } from '../../lib/identity';
 import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { apiGetThread } from '../../api/httpClient';
 import { useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { getMaxSeq } from '../../api/studioHelpers';
-import { isViewerSubscribed, sameIdentity } from '../../api/studioPermissions';
+import { isViewerSubscribed } from '../../api/studioPermissions';
 import { useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { formatVisibleAddress } from '../../lib/identityPrettifier';

@@ -3807,7 +3807,7 @@ impl FederationEngine {
                                 &published_attachments,
                                 Some(&wake_id_str),
                                 (hop_depth + 1) as u32,
-                                false,
+                                super::studio_store::PostKind::FinalAnswer,
                                 None,
                                 vec![],
                                 false,

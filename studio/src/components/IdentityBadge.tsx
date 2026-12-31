@@ -1,6 +1,6 @@
+import { isDeletedSentinelAddress, parseIdentityAddress } from '../lib/identity';
 import { memo, type JSX, type KeyboardEvent, type MouseEvent } from 'react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
-import { isDeletedSentinelAddress, parseIdentityAddress } from '../api/wakePlan';
 import { DELETED_ACCOUNT_LABEL } from '../lib/identityPrettifier';
 
 export interface IdentityBadgeProps {

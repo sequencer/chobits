@@ -1,6 +1,6 @@
+import { parseIdentityAddress } from '../lib/identity';
 import type { DemoPreview } from './previewPlugins';
 import type { StudioBootstrapResponse } from '../api/httpClient';
-import { parseIdentityAddress } from '../api/wakePlan';
 import {
   INITIAL_APPROVAL_HISTORY, INITIAL_EXECUTION_GATE_POLICY, INITIAL_EXECUTION_HOLDS,
   INITIAL_FILES_BY_THREAD, INITIAL_GIT_BY_THREAD, INITIAL_GIT_CLONE_HISTORY, INITIAL_IDENTITIES,

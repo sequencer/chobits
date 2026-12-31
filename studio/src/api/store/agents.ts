@@ -1,7 +1,7 @@
+import { sameIdentity } from '../../lib/identity';
 import type { UpdateAgentInput } from '../../types/models';
 import { replaceAgentMentionHandles } from '../../lib/identityPrettifier';
 import { tStore } from '../../i18n/storeMessages';
-import { sameIdentity } from '../studioPermissions';
 import { validateAgentName } from '../studioHelpers';
 import * as api from '../httpClient';
 import type { StudioApi } from '../studioContext';

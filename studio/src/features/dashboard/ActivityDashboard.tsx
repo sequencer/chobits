@@ -1,3 +1,4 @@
+import { parseIdentityAddress } from '../../lib/identity';
 import { runningAgentsFor } from '../../lib/threadActivity';
 import { memo, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type JSX } from 'react';
 import { durationFast01, durationFast02, durationModerate01, durationModerate02 } from '@carbon/motion';
@@ -9,7 +10,6 @@ import {
 } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { useStudioDom } from '../../api/studioDomContext';
-import { parseIdentityAddress } from '../../api/wakePlan';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { ProjectIcon } from '../../components/ProjectIcon';

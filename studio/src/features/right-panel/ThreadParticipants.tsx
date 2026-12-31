@@ -1,3 +1,4 @@
+import { sameIdentity } from '../../lib/identity';
 import { threadActivity } from '../../lib/threadActivity';
 import { useMemo, useState } from 'react';
 import {
@@ -7,7 +8,7 @@ import {
 import { DropdownField, SuggestionField } from '../../components/DropdownField';
 import { Add, ArrowRight, ChevronDown, ChevronRight, Logout, TrashCan, UserMultiple } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
-import { isViewerSubscribed, sameIdentity } from '../../api/studioPermissions';
+import { isViewerSubscribed } from '../../api/studioPermissions';
 import { Avatar } from '../../components/Avatar';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import { useI18n, useSliceT } from '../../i18n';

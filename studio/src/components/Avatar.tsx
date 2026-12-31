@@ -1,6 +1,6 @@
+import { isDeletedSentinelAddress } from '../lib/identity';
 import { memo, type JSX, type KeyboardEvent, type MouseEvent } from 'react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
-import { isDeletedSentinelAddress } from '../api/wakePlan';
 import { useOptionalI18n } from '../i18n';
 import { getHarnessLogo } from '../lib/harnessLogo';
 import { formatMentionHandle } from '../lib/identityPrettifier';

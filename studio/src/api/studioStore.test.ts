@@ -1,3 +1,4 @@
+import { parseIdentityAddress } from '../lib/identity';
 import { describe, expect, it } from 'vitest';
 import {
   INITIAL_FILES_BY_THREAD,
@@ -37,7 +38,7 @@ import {
 } from './studioStore';
 import { UNCATEGORIZED_PROJECT_ID, isUncategorizedProjectId } from '../types/models';
 import { prettifyComposerText } from '../lib/identityPrettifier';
-import { computeWakePlan, extractMentions, parseIdentityAddress } from './wakePlan';
+import { computeWakePlan, extractMentions } from './wakePlan';
 
 function requireItem<T>(item: T | undefined, label: string): T {
   if (item === undefined) {
@@ -179,6 +180,39 @@ describe('computeWakePlan', () => {
     INITIAL_THREADS.find((t) => t.id === 'th-42'),
     'th-42',
   );
+
+  it('ignores quoted instructions and previews auto agents independently of human subscriptions', () => {
+    const thread = { ...th42, participants: th42.participants.map((p) => ({ ...p, subscribed: false })) };
+    const plan = computeWakePlan(thread, '> @codex-5.3\n  >> @bob\n@carol', 'alice@laptop', INITIAL_IDENTITIES);
+    expect(plan.mentions).toEqual(['carol@idc']);
+    expect(plan.agents.map((a) => a.address)).toEqual(['claude-opus@idc']);
+  });
+
+  it('resolves short names against the thread even when the directory contains a namesake', () => {
+    const other = { ...INITIAL_IDENTITIES[0]!, address: 'bob@another-site', name: 'bob' };
+    const plan = computeWakePlan(th42, '@bob', 'alice@laptop', [other, ...INITIAL_IDENTITIES]);
+    expect(plan.mentions).toEqual(['bob@laptop']);
+  });
+
+  it('resolves renamed reply authors and deduplicates an old qualified handle', () => {
+    const current = 'reviewer@laptop~12345678-1234-4123-8123-123456789abc';
+    const old = current.replace('reviewer', 'previous');
+    const thread = { ...th42, participants: [{ ...th42.participants[0]!, address: current }] };
+    const identities = [{ ...INITIAL_IDENTITIES[0]!, address: current, name: 'reviewer' }];
+    const plan = computeWakePlan(thread, `@${old} thanks`, 'alice@laptop', identities, {}, old);
+    expect(plan.mentions).toEqual([current]);
+    expect(plan.humans).toEqual([{ address: current, reason: 'mention', skipped: false }]);
+  });
+
+  it('merges replies with explicit mentions before applying skip and subscription rules', () => {
+    const agent = 'codex-5.3@laptop';
+    const plan = computeWakePlan(th42, '@codex-5.3', 'alice@laptop', INITIAL_IDENTITIES, { [agent]: true }, agent);
+    expect(plan.mentions).toEqual([agent]);
+    expect(plan.agents.filter((a) => a.address === agent)).toEqual([{ address: agent, reason: 'mention', skipped: true }]);
+    const human = computeWakePlan(th42, 'Done', 'alice@laptop', INITIAL_IDENTITIES, {}, 'bob@laptop');
+    expect(human.mentions).toEqual(['bob@laptop']);
+    expect(human.humans).toContainEqual({ address: 'bob@laptop', reason: 'mention', skipped: false });
+  });
 
   it('wakes free-policy agents and subscribed humans while excluding authorAddress', () => {
     // In th-42: alice@laptop (sub), bob@laptop (unsub), carol@idc (sub),
@@ -769,6 +803,7 @@ describe('parseIdentityAddress, ~uuid mentions, and same-site sharing', () => {
         status: 'online' as const,
       },
     ];
+    expect(extractMentions('@bob @bob@us-site-03', colliding)).toEqual([]);
     expect(extractMentions(`Ping @bob@us-site-03~${bobOtherUuid}`, colliding)).toEqual([
       `bob@us-site-03~${bobOtherUuid}`,
     ]);

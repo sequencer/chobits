@@ -646,13 +646,16 @@ fn format_thread_wake_context_with_dir(
 
     lines.push(cli_hint_line(read_only).to_owned());
     lines.push(
-        "Collaboration: mention an existing participant handle in your reply to wake them, or run `erza agent harnesses` to discover and request a new agent.".to_owned(),
+        "Collaboration: reply directly to an agent’s post to wake them, mention a handle to wake another agent, or run `erza agent harnesses` to discover and request a new agent. Finish with [NO_REPLY] if no further post is needed.".to_owned(),
     );
     if read_only {
         lines.push(
             "Workspace & artifacts: Summarize what you found and what you checked. Link a workspace file with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. Inspect a shared attachment with `erza blob cat REF`.".to_owned(),
         );
     } else {
+        lines.push(
+            "Use `erza thread reply --to N --silent TEXT` for a visible note without notifications or wakes.".to_owned(),
+        );
         lines.push(
             "Workspace & artifacts: Summarize what changed and what you checked. Link a live edit with file:///src/client.rs so a local reader can inspect it in read-only Monaco. Read files already in this workspace in place. To deliver a copy, run `erza blob upload <path>`, then `erza thread reply --to N --attach REF TEXT`. Retrieve an attachment with `erza blob download REF`.".to_owned(),
         );

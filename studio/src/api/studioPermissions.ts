@@ -1,16 +1,6 @@
 import type { Identity, Project, Thread, ThreadAccessInfo } from '../types/models';
-import { parseIdentityAddress } from './wakePlan';
+import { parseIdentityAddress, sameIdentity } from '../lib/identity';
 
-export function sameIdentity(a?: string | null, b?: string | null): boolean {
-  if (!a || !b) return false;
-  if (a === b) return true;
-  const pa = parseIdentityAddress(a);
-  const pb = parseIdentityAddress(b);
-  if (pa.uuid && pb.uuid) {
-    return pa.site.toLowerCase() === pb.site.toLowerCase() && pa.uuid.toLowerCase() === pb.uuid.toLowerCase();
-  }
-  return pa.shortAtSite.toLowerCase() === pb.shortAtSite.toLowerCase() && pa.shortAtSite.includes('@');
-}
 
 export function isViewerSubscribed(thread: Thread, viewer: string): boolean {
   return thread.viewerSubscribed ?? thread.participants.some((p) => sameIdentity(p.address, viewer) && p.subscribed);

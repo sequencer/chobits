@@ -1,4 +1,4 @@
-import { parseIdentityAddress } from '../api/wakePlan';
+import { parseIdentityAddress } from './identity';
 
 export interface ParsedWorkspaceLink {
   relPath: string;

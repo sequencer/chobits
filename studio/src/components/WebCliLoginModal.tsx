@@ -1,4 +1,5 @@
 import { accountQuota } from '../lib/accountQuota';
+import { parseIdentityAddress } from '../lib/identity';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type JSX, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -10,7 +11,6 @@ import { DropdownField } from './DropdownField';
 import { FastIconButton as IconButton, FastTag as Tag } from './FastCarbon';
 import { Checkmark, Close, Copy, Information, Launch, Renew, Time } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
-import { parseIdentityAddress } from '../api/wakePlan';
 import type { StartWorkerLoginSessionInput, UpdateWorkerAccountSlotPatch } from '../api/httpClient';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
 import { SHELL_MESSAGES } from '../i18n/shellMessages';

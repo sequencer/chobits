@@ -1,8 +1,8 @@
+import { parseIdentityAddress } from '../../lib/identity';
 import { memo, useEffect, useState } from 'react';
 import '../../lib/carbonSetup';
 import { TearsheetNarrow } from '@carbon/ibm-products';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
-import { parseIdentityAddress } from '../../api/wakePlan';
 import { useI18n, useSliceT } from '../../i18n';
 import { IDENTITY_MESSAGES } from '../../i18n/identityMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';

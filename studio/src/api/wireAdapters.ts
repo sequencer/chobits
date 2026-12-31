@@ -180,6 +180,14 @@ export function toWireAttachments(attachments: readonly Attachment[] | undefined
   return { attachments: manifests };
 }
 
+function postAttention(obj: Record<string, unknown>) {
+  const skippedRaw = obj.skippedTargets !== undefined ? obj.skippedTargets : obj.skipped_targets;
+  return {
+    ...(typeof obj.silent === 'boolean' ? { silent: obj.silent } : {}),
+    ...(Array.isArray(skippedRaw) ? { skippedTargets: skippedRaw.filter((x): x is string => typeof x === 'string') } : {}),
+  };
+}
+
 export function normalizePostEditFromWire(raw: unknown): PostEdit {
   const obj = isRecord(raw) ? raw : {};
   const editSeq =
@@ -195,7 +203,6 @@ export function normalizePostEditFromWire(raw: unknown): PostEdit {
       : typeof obj.created_at === 'string'
         ? obj.created_at
         : '';
-  const skippedRaw = obj.skippedTargets !== undefined ? obj.skippedTargets : obj.skipped_targets;
   return {
     editSeq,
     revision,
@@ -203,8 +210,7 @@ export function normalizePostEditFromWire(raw: unknown): PostEdit {
     body: typeof obj.body === 'string' ? obj.body : '',
     mentions: Array.isArray(obj.mentions) ? obj.mentions.filter((x): x is string => typeof x === 'string') : [],
     attachments: Array.isArray(obj.attachments) ? obj.attachments.map(normalizeAttachmentFromWire) : [],
-    ...(typeof obj.silent === 'boolean' ? { silent: obj.silent } : {}),
-    ...(Array.isArray(skippedRaw) ? { skippedTargets: skippedRaw.filter((x): x is string => typeof x === 'string') } : {}),
+    ...postAttention(obj),
     createdAt,
   };
 }
@@ -233,6 +239,7 @@ export function normalizePostFromWire(raw: unknown): ThreadPostItem {
 
   return {
     type: 'post',
+    ...postAttention(obj),
     id: typeof obj.id === 'string' && obj.id ? obj.id : `post-${seq}`,
     seq,
     author: typeof obj.author === 'string' ? obj.author : '',

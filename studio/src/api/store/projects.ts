@@ -1,9 +1,10 @@
+import { sameIdentity } from '../../lib/identity';
 import type { Project, ProjectPermission } from '../../types/models';
 import { UNCATEGORIZED_PROJECT_ID } from '../../types/models';
 import { formatMentionHandle } from '../../lib/identityPrettifier';
 import { isRemoteThread } from '../../lib/studioRouter';
 import { tStore, type StoreMessageKey } from '../../i18n/storeMessages';
-import { canDeleteProjectHelper, canMoveThreadToProjectHelper, projectPlanOwners, sameIdentity } from '../studioPermissions';
+import { canDeleteProjectHelper, canMoveThreadToProjectHelper, projectPlanOwners } from '../studioPermissions';
 import {
   deleteProjectFromStateHelper, makeEventItem, nowTime, shortHex, toggleProjectFolderCollapsedHelper,
   updateProjectStyleHelper,

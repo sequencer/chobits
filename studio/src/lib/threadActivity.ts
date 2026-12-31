@@ -1,5 +1,4 @@
-import { sameIdentity } from '../api/studioPermissions';
-import { parseIdentityAddress } from '../api/wakePlan';
+import { parseIdentityAddress, sameIdentity } from './identity';
 import type { Thread, ThreadEventItem, ThreadPostItem, ThreadRunItem, ThreadTimelineItem } from '../types/models';
 
 interface ViewerAttention {

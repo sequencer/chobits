@@ -1,7 +1,8 @@
+import { sameIdentity } from '../../lib/identity';
 import type { ThreadInvitation } from '../../types/models';
 import { formatMentionHandle } from '../../lib/identityPrettifier';
 import { isRemoteThread } from '../../lib/studioRouter';
-import { canViewProjectHelper, sameIdentity } from '../studioPermissions';
+import { canViewProjectHelper } from '../studioPermissions';
 import { makeEventItem, nowTime, shortHex, upsertById } from '../studioHelpers';
 import * as api from '../httpClient';
 import type { StudioApi } from '../studioContext';

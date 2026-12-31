@@ -1,9 +1,9 @@
 import { accountQuota } from '../../lib/accountQuota';
+import { parseIdentityAddress } from '../../lib/identity';
 import { memo, useId, useMemo } from 'react';
 import { InlineLoading, InlineNotification, TextInput } from '@carbon/react';
 import { DropdownField, SuggestionField } from '../../components/DropdownField';
 import { shallowEqual, useStudioSelector } from '../../api/studioContext';
-import { parseIdentityAddress } from '../../api/wakePlan';
 import { useSliceT } from '../../i18n';
 import { IDENTITY_MESSAGES } from '../../i18n/identityMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';

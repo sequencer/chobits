@@ -1,10 +1,10 @@
+import { sameIdentity } from '../../lib/identity';
 import { memo, useMemo, useState, type ReactNode } from 'react';
 import { Button, InlineNotification, Layer, Tile } from '@carbon/react';
 import { DropdownField } from '../../components/DropdownField';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import { Close, TrashCan, UserFollow } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
-import { sameIdentity } from '../../api/studioPermissions';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';

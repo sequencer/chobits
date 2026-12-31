@@ -48,7 +48,7 @@ export const PostEditForm = memo(function PostEditForm({
   const initialPrettyBody = useMemo(() => prettifyComposerText(post.body), [post.body]);
   const [text, setText] = useState(initialPrettyBody);
   const [attachments, setAttachments] = useState<Attachment[]>(() => [...post.attachments]);
-  const [silent, setSilent] = useState(false);
+  const [silent, setSilent] = useState(post.silent ?? false);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<UploadBatchProgress | null>(null);
@@ -158,6 +158,7 @@ export const PostEditForm = memo(function PostEditForm({
         body: text,
         ...(attachmentsChanged ? { attachments } : {}),
         silent,
+        skippedTargets: post.skippedTargets,
         expectedEditSeq: post.editSeq ?? 0,
       });
       if (!res.ok) {
@@ -169,7 +170,7 @@ export const PostEditForm = memo(function PostEditForm({
       savingRef.current = false;
       setSaving(false);
     }
-  }, [actions, attachments, attachmentsChanged, canSave, onClose, post.editSeq, post.seq, silent, t, tc, text, thread.id]);
+  }, [actions, attachments, attachmentsChanged, canSave, onClose, post.editSeq, post.seq, post.skippedTargets, silent, t, tc, text, thread.id]);
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (mentionWizard.handleTextareaKeyDown(e)) return;

@@ -1,3 +1,4 @@
+import { sameIdentity } from '../../lib/identity';
 import {
   memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
   type MouseEvent as ReactMouseEvent, type Ref,
@@ -15,7 +16,6 @@ import {
 } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { useStudioDom } from '../../api/studioDomContext';
-import { sameIdentity } from '../../api/studioPermissions';
 import { timelineThread } from '../../lib/threadHistory';
 import { useSafeTimeout } from '../../lib/useTimers';
 import { Avatar } from '../../components/Avatar';

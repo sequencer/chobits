@@ -1,5 +1,6 @@
+import { parseIdentityAddress } from '../../lib/identity';
 import { mentionAddressKey as normalizeAddrKey, mentionAttendees } from '../../lib/threadActivity';
-import { extractMentions, parseIdentityAddress } from '../../api/wakePlan';
+import { extractMentions } from '../../api/wakePlan';
 import { shortHex } from '../../api/studioHelpers';
 import type { Identity, SpawnAgentInput, Thread, WorkerModelOption } from '../../types/models';
 

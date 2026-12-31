@@ -121,11 +121,14 @@ enum ThreadCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Submit an explicit reply to a post in the current thread.
+    /// Reply to a post. An active agent author receives a wake request even without a mention.
     Reply {
         /// Parent post sequence number in the current thread.
         #[arg(long, value_name = "seq", value_parser = parse_post_seq)]
         to: u64,
+        /// Publish without notifying participants or waking agents.
+        #[arg(long)]
+        silent: bool,
         /// Attach a staged or published artifact by unique filename or full 64-hex sha256 digest (repeatable).
         #[arg(long, value_name = "ref")]
         attach: Vec<String>,
@@ -529,6 +532,7 @@ fn execute_command(
             command:
                 ThreadCommand::Reply {
                     to,
+                    silent,
                     attach,
                     idempotency_key,
                     body_file,
@@ -546,6 +550,7 @@ fn execute_command(
             }
             let body_json = serde_json::to_vec(&json!({
                 "to": to,
+                "silent": silent,
                 "text": text,
                 "attach": attach,
                 "idempotency_key": idempotency_key,
@@ -963,6 +968,7 @@ mod tests {
                 "reply",
                 "--to",
                 "12",
+                "--silent",
                 "--attach",
                 "diff.patch",
                 "--attach",
@@ -976,6 +982,7 @@ mod tests {
             Command::Thread {
                 command: ThreadCommand::Reply {
                     to: 12,
+                    silent: true,
                     attach: sv(&["diff.patch", &digest]),
                     idempotency_key: Some("k1".to_owned()),
                     body_file: None,

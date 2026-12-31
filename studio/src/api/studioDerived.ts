@@ -1,3 +1,4 @@
+import { parseIdentityAddress, sameIdentity } from '../lib/identity';
 import { useCallback, useMemo } from 'react';
 import { threadAttention } from '../lib/threadActivity';
 import { isRemoteThread } from '../lib/studioRouter';
@@ -11,9 +12,9 @@ import {
 import {
   canDeleteProjectHelper, canManageProjectHelper, canMoveThreadToProjectHelper,
   canPinProjectThreadHelper, canTalkInProjectHelper, canViewProjectHelper,
-  getProjectRoleHelper, getThreadAccessHelper, sameIdentity,
+  getProjectRoleHelper, getThreadAccessHelper,
 } from './studioPermissions';
-import { computeWakePlan, parseIdentityAddress } from './wakePlan';
+import { computeWakePlan } from './wakePlan';
 
 // Mirror Address::matches_acl_pattern for the viewer's actionable count.
 function matchesApprover(viewer: string, pattern: string) {

@@ -1,4 +1,5 @@
-import { isDeletedSentinelAddress, parseIdentityAddress } from '../api/wakePlan';
+import { mentionExcludedRanges } from './mentionRanges';
+import { isDeletedSentinelAddress, parseIdentityAddress } from './identity';
 import type { Identity } from '../types/models';
 
 export const DELETED_ACCOUNT_LABEL = 'Deleted Account';
@@ -8,8 +9,6 @@ const FENCED_CODE_RE = /```[\s\S]*?```/g;
 const IDENT_CHAR_RE = /[A-Za-z0-9._-]/;
 const MENTION_TOKEN_CHAR_RE = /[A-Za-z0-9._~@-]/;
 const NAME_CONT_RE = /[A-Za-z0-9_~-]/;
-const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
-const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 const REGEX_META_RE = /[.*+?^${}()|[\]\\]/g;
 const ASCII_UPPER_RE = /[A-Z]/g;
 const LEADING_AT_RE = /^@+/;
@@ -115,50 +114,6 @@ export function replaceAgentMentionHandles(text: string, fromAddress: string, to
   return out.replace(new RegExp(`@${escapeRegExp(parsedOld.name)}(?![A-Za-z0-9._~@-])`, 'g'), nextHandle);
 }
 
-export function findMarkdownCodeRanges(text: string): Array<[number, number]> {
-  if (!text || (!text.includes('`') && !text.includes('~'))) return [];
-  const ranges: Array<[number, number]> = [];
-  let fenceChar: '`' | '~' | null = null, fenceLen = 0, fenceStart = 0;
-
-  for (let pos = 0; pos < text.length; ) {
-    const nl = text.indexOf('\n', pos);
-    const lineEnd = nl === -1 ? text.length : nl + 1;
-    let trimEnd = nl === -1 ? text.length : nl;
-    if (trimEnd > pos && text[trimEnd - 1] === '\r') trimEnd--;
-    const line = text.slice(pos, trimEnd);
-    if (fenceChar !== null) {
-      const m = FENCE_CLOSE_RE.exec(line);
-      if (m?.[1] && m[1][0] === fenceChar && m[1].length >= fenceLen) { ranges.push([fenceStart, lineEnd]); fenceChar = null; }
-    } else {
-      const m = FENCE_OPEN_RE.exec(line);
-      if (m?.[1] && (m[1][0] !== '`' || !(m[2] ?? '').includes('`'))) {
-        fenceChar = m[1][0] as '`' | '~'; fenceLen = m[1].length; fenceStart = pos;
-      }
-    }
-    pos = lineEnd;
-  }
-  if (fenceChar !== null) ranges.push([fenceStart, text.length]);
-
-  const fenceCount = ranges.length;
-  for (let fenceIdx = 0, idx = text.indexOf('`'); idx !== -1; ) {
-    while (fenceIdx < fenceCount && idx >= ranges[fenceIdx]![1]) fenceIdx++;
-    if (fenceIdx < fenceCount && idx >= ranges[fenceIdx]![0]) { idx = text.indexOf('`', ranges[fenceIdx]![1]); continue; }
-    const runStart = idx;
-    while (idx < text.length && text[idx] === '`') idx++;
-    const openLen = idx - runStart;
-    const limit = fenceIdx < fenceCount ? ranges[fenceIdx]![0] : text.length;
-    let closedEnd = -1;
-    for (let s = text.indexOf('`', idx); s !== -1 && s < limit; s = text.indexOf('`', s)) {
-      const closeStart = s;
-      while (s < limit && text[s] === '`') s++;
-      if (s - closeStart === openLen) { closedEnd = s; break; }
-    }
-    if (closedEnd !== -1) ranges.push([runStart, closedEnd]);
-    idx = text.indexOf('`', closedEnd !== -1 ? closedEnd : idx);
-  }
-  return ranges.sort((a, b) => a[0] - b[0]);
-}
-
 export function canonicalizeMentionsForWire(text: string, identities: readonly Identity[]): string {
   if (!text || !text.includes('@') || identities.length === 0) return text;
   const byNameSite = new Map<string, string | null>();
@@ -176,7 +131,7 @@ export function canonicalizeMentionsForWire(text: string, identities: readonly I
   }
   if (uniqueCount === 0) return text;
 
-  const codeRanges = findMarkdownCodeRanges(text);
+  const codeRanges = mentionExcludedRanges(text);
   let out = '', cursor = 0;
   for (let rangeIdx = 0, i = text.indexOf('@'); i !== -1; ) {
     while (rangeIdx < codeRanges.length && i >= codeRanges[rangeIdx]![1]) rangeIdx++;

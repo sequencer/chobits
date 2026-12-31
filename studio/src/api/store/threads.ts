@@ -1,7 +1,7 @@
 import type { NewThreadDraft, Thread, ThreadPostItem } from '../../types/models';
 import { formatMentionHandle } from '../../lib/identityPrettifier';
 import { appendGrantReferences, discardDraftSecretLeases, getDraftSecretGrants, submitDraftSecretLeases } from '../../lib/secretLeaseTokens';
-import { computeWakePlan, extractMentions } from '../wakePlan';
+import { extractMentions } from '../wakePlan';
 import { tStore } from '../../i18n/storeMessages';
 import { canTalkInProjectHelper, canViewProjectHelper } from '../studioPermissions';
 import {
@@ -97,15 +97,16 @@ export function createThreadActions({
         const createdAt = nowTime();
         const hostSite = cur.identities.find((i) => i.address === cur.viewer)?.site ?? '';
         const baseThread: Thread = { id, iid: nextIid, projectId: input.projectId, hostSite, title, status: 'open', starter: cur.viewer, createdAt, updatedAt: createdAt, summaryAgent: input.summaryAgent, summary: '', summaryUpdatedAt: null, participants: [{ address: cur.viewer, subscribed: true }], items: [] };
-        const plan = computeWakePlan(baseThread, body, cur.viewer, cur.identities);
         const mentions = extractMentions(body, cur.identities);
         const participants = [...baseThread.participants];
         const notifiedHumans: string[] = [];
         // Never auto-enroll mentioned nonmembers locally; only notify existing project/thread members.
-        for (const h of plan.humans) {
-          if (h.skipped || !targetProject || !canViewProjectHelper(targetProject, h.address, false)) continue;
-          notifiedHumans.push(h.address);
-          if (!participants.some((p) => p.address === h.address)) participants.push({ address: h.address, subscribed: true, role: 'talk' });
+        for (const address of mentions) {
+          const person = cur.identities.find((id) => id.address === address);
+          if (!person || person.kind !== 'human' || person.archived || address === cur.viewer) continue;
+          if (!targetProject || !canViewProjectHelper(targetProject, address, false)) continue;
+          notifiedHumans.push(address);
+          participants.push({ address, subscribed: true, role: 'talk' });
         }
         const post1: ThreadPostItem = { type: 'post', seq: 1, id: `msg-${shortHex(6)}`, author: cur.viewer, createdAt, inReplyTo: null, body: appendGrantReferences(body, grants), mentions, attachments: input.attachments ?? [], triggeredRuns: [], unreadFor: notifiedHumans, unhandledMentionFor: notifiedHumans.filter((a) => mentions.includes(a)) };
         discardDraftSecretLeases(null);

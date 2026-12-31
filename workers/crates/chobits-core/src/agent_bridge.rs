@@ -1497,6 +1497,8 @@ fn handle_get_post(
 
 #[derive(Debug, Deserialize)]
 struct BridgeReplyBody {
+    #[serde(default)]
+    silent: bool,
     to: u64,
     text: String,
     #[serde(default)]
@@ -1570,6 +1572,9 @@ fn handle_post_reply(
 
     let mut payload = Map::new();
     payload.insert("inReplyTo".into(), json!(req.to));
+    if req.silent {
+        payload.insert("silent".into(), Value::Bool(true));
+    }
     payload.insert("text".into(), Value::String(active.redactor.scrub(req.text)));
     if !resolved_manifests.is_empty() {
         payload.insert("attachments".into(), json!(resolved_manifests));
@@ -3913,6 +3918,7 @@ mod tests {
                 serde_json::to_vec(&json!({
                     "to": 5,
                     "text": "Attached patch and log",
+                    "silent": true,
                     "attach": ["change.patch", uploaded_sha, sha_dup1],
                     "format": "json"
                 }))
@@ -3923,6 +3929,7 @@ mod tests {
         assert_eq!(reply_resp.status().as_u16(), 200);
         let sent_body: Value =
             serde_json::from_slice(up.bodies.lock().unwrap().last().unwrap()).unwrap();
+        assert_eq!(sent_body["silent"], true);
         assert!(sent_body.get("attachRefs").is_none(), "{sent_body}");
         let sent_atts = sent_body["attachments"].as_array().unwrap();
         assert_eq!(sent_atts.len(), 2, "{sent_body}");

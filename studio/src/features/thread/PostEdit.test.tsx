@@ -71,7 +71,7 @@ describe('Post editing UI', () => {
     const html = renderToStaticMarkup(
       <I18nProvider>
         <StudioProvider initialBootstrap={TEST_BOOTSTRAP}>
-          <PostEditForm thread={thread} post={post} onClose={() => {}} />
+          <PostEditForm thread={thread} post={{ ...post, silent: true }} onClose={() => {}} />
         </StudioProvider>
       </I18nProvider>,
     );
@@ -80,7 +80,7 @@ describe('Post editing UI', () => {
     expect(html).toContain('data-testid="post-edit-textarea-1"');
     expect(html).toContain('data-testid="post-edit-save-1"');
     expect(html).toContain('data-testid="post-edit-cancel-1"');
-    expect(html).toContain('post-edit-silent-1');
+    expect(html).toMatch(/<input(?=[^>]*post-edit-silent-1)(?=[^>]*checked)[^>]*>/);
   });
 
   it('renders PostEditHistoryModal with append-only versions in reverse chronological order', () => {

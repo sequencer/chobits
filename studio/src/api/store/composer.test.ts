@@ -10,6 +10,8 @@ function fixture(
   initialDraft: string,
   skipped: Record<string, boolean> = {},
   initialAttachments: Attachment[] = [],
+  replyTarget?: { seq: number; author: string },
+  quotes: { id: string; seq: number; author: string; excerpt: string }[] = [],
 ) {
   const viewer = INITIAL_IDENTITIES[0]!.address;
   let thread: Thread = {
@@ -33,8 +35,8 @@ function fixture(
       threadsById: new Map([[thread.id, thread]]),
       composerAttachmentsByThread: attachmentsByThread,
       composerQuoteModeByThread: {},
-      composerQuotesByThread: {},
-      replyTargetByThread: {},
+      composerQuotesByThread: { [thread.id]: quotes },
+      replyTargetByThread: { [thread.id]: replyTarget ?? null },
       skippedWakeByThread: { [thread.id]: skipped },
       getThreadAccess: () => ({
         canRead: true,
@@ -74,6 +76,24 @@ function fixture(
 }
 
 afterEach(() => { clearMintedSecretLeases(); vi.restoreAllMocks(); });
+
+it('keeps quoted handles inert and does not turn a quotation into a reply', async () => {
+  const post = vi.spyOn(api, 'apiCreatePost').mockResolvedValue({ status: 'committed' });
+  const quote = { id: 'q', seq: 7, author: 'codex-5.3@laptop', excerpt: '@bob please review' };
+  const { actions, thread, getThread } = fixture(false, 'For reference', {}, [], undefined, [quote]);
+  await actions.submitPost(thread.id, undefined);
+  expect(post.mock.calls[0]![1].inReplyTo).toBeNull();
+  expect(getThread().items.find((item) => item.type === 'post')).toMatchObject({ mentions: [] });
+});
+
+it('sends the reply link without inserting a textual mention', async () => {
+  const post = vi.spyOn(api, 'apiCreatePost').mockResolvedValue({ status: 'committed' });
+  const author = 'codex-5.3@laptop';
+  const { actions, thread } = fixture(false, 'Done', {}, [], { seq: 7, author });
+  thread.participants.push({ address: author, role: 'talk', subscribed: true, triggerPolicy: 'mention' });
+  await actions.submitPost(thread.id, undefined);
+  expect(post.mock.calls[0]![1]).toMatchObject({ body: 'Done', inReplyTo: 7 });
+});
 
 it.each([false, true])('retries a failed secret grant, then leaves copied names inert (remote: %s)', async (remote) => {
   const post = vi.spyOn(api, 'apiCreatePost').mockRejectedValueOnce(new Error('Rejected'))

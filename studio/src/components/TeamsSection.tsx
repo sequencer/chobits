@@ -1,3 +1,4 @@
+import { parseIdentityAddress } from '../lib/identity';
 import { memo, useMemo, useState } from 'react';
 import type { FormEvent, JSX } from 'react';
 import { Button, DismissibleTag, InlineNotification, Layer, Modal, TextInput, Tile } from '@carbon/react';
@@ -5,7 +6,6 @@ import { DropdownField } from './DropdownField';
 import { FastTag as Tag } from './FastCarbon';
 import { Add, TrashCan } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
-import { parseIdentityAddress } from '../api/wakePlan';
 import { formatVisibleAddress } from '../lib/identityPrettifier';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
 import { useI18n, useSliceT } from '../i18n/index';

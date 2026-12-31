@@ -1,3 +1,4 @@
+import { parseIdentityAddress } from './identity';
 import {
   Children,
   cloneElement,
@@ -17,7 +18,6 @@ import remarkBreaks from 'remark-breaks';
 import 'streamdown/styles.css';
 import { Streamdown, StreamdownContext, defaultComponents, type Components } from 'streamdown/core';
 import { StudioStoreContext, useOptionalStudioSelector } from '../api/studioContext';
-import { parseIdentityAddress } from '../api/wakePlan';
 import { Avatar } from '../components/Avatar';
 import { extractStreamdownCodeBlockProps, isStreamdownCustomRendererLanguage } from './streamdownCodeAdapter';
 import { StudioCodeBlock } from '../components/StudioCodeBlock';

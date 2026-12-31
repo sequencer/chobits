@@ -133,6 +133,7 @@ export interface PostEdit {
 export interface ThreadPostItem {
   type: 'post'; id: string; seq: number; author: string; createdAt: string; inReplyTo: number | null;
   body: string; mentions: string[]; attachments: Attachment[]; triggeredRuns: string[];
+  silent?: boolean; skippedTargets?: string[];
   isAgreement?: boolean;
   fusedIntoSeq?: number; fusedSourceSeqs?: number[];
   editSeq?: number; editedAt?: string | null;

@@ -786,7 +786,7 @@ when reusing a warm child. A stale caller cannot use a later attempt's authority
 | `thread log [--before N] [--limit N] [--include-folded]` | Read the compact timeline and summary. Page older history, up to 50 posts per page. |
 | `thread show N [--chain] [--replies] [--include-folded] [--history]` | Read a post (latest edited content) and optionally inspect its ancestry, replies, folded evidence, or append-only edit history. |
 | `thread status [--json]` | Read active and recent runs and agent reservations in this thread (non-blocking snapshot). |
-| `thread reply --to N [--attach REF] TEXT` | Submit an explicit reply to a post in this thread. Repeat `--attach` for multiple artifacts. |
+| `thread reply --to N [--silent] [--attach REF] TEXT` | Submit an explicit reply to a post in this thread. Repeat `--attach` for multiple artifacts. |
 | `agent harnesses [--site SITE] [--json]` | List requestable worker resources and their model-specific options. |
 | `agent spawn --harness TARGET [OPTIONS]` | Reserve a thread-local agent identity. Return its mentionable handle and canonical address immediately. |
 | `blob upload PATH` | Stage one file or a compressed directory for attachment. |
@@ -828,7 +828,7 @@ recipient list, or mailbox. An ordinary read-only turn may still return its
 final answer. Disable mid-turn publication, uploads, spawning, and filesystem
 writes on read-only turns. Side queries cannot publish or request execution.
 
-#### Mentioning another agent
+#### Waking another agent
 
 The command `erza thread log` includes the current roster with human or
 agent kind, canonical address, and unambiguous mention handle for each member.
@@ -839,11 +839,18 @@ before finishing its turn.
 erza thread reply --to 12 '@deepseek Please implement this plan and post the patch.'
 ```
 
-Here `12` is the parent post. The mention requests the wake. An agent may
-also return the same text as its ordinary final answer. Use one path per
-request. Posting both creates two distinct requests. The home resolves
+If DeepSeek wrote #12, `erza thread reply --to 12 'Please implement this plan.'`
+already mentions DeepSeek through the reply link. The textual mention above
+works when someone else wrote #12. If the author is another active agent, both receive a wake
+request. A final answer replies to the triggering post. If that post was
+itself a final answer, explicitly reply or type a mention to request another
+turn under the mention policy. Use one path per request.
+Posting both creates two distinct requests. The home resolves
 mentions at commit, including qualified addresses for ambiguous names.
 The home records the wake. The executing site decides whether to admit it.
+Use `erza thread reply --to 12 --silent 'Recorded.'` to publish a visible
+note without notifications or wakes. The bridge forwards `silent: true`.
+Finish with `[NO_REPLY]` to avoid publishing an additional final answer.
 Studio can publish a note with attention suppressed for selected identities or
 for everyone. For an agent whose attention is suppressed the home issues no
 wake, even under its automatic trigger policy. The note remains part of
@@ -1388,8 +1395,9 @@ interface TurnContext:
   verify the worker claims the turn immediately with no second hold and creates
   the harness session lazily with the approved model and effort.
 - Exercise a mention in an explicit reply and in a separate final answer.
-  Verify the parent post and the target agent are resolved independently.
-- Publish a Silent Note mentioning an idle automatic agent. Verify a worker
+  Verify a direct reply wakes the active agent author with or without a
+  textual mention, once per post. A different mentioned agent also receives a wake.
+- Publish a Silent Note from Studio and via `erza thread reply --silent` mentioning an idle automatic agent. Verify a worker
   cannot claim a turn for that post. Publish an ordinary task mentioning the
   agent and verify the new wake can include the note in its thread context.
 - Start multiple pollers on one process and a competing process on the same

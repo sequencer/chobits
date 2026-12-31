@@ -487,6 +487,13 @@ pub fn parse_mention_tokens(text: &str) -> Vec<String> {
     let mut i = 0usize;
     let mut out = Vec::new();
     while i < bytes.len() {
+        if i == 0 || bytes[i - 1] == b'\n' {
+            let line = text[i..].split_once('\n').map_or(&text[i..], |(line, _)| line);
+            if line.trim_start().starts_with('>') {
+                i += line.len() + 1;
+                continue;
+            }
+        }
         if bytes[i] == b'@' && !in_code(i) {
             if i > 0 && is_prev_word(bytes[i - 1]) {
                 i += 1;
@@ -552,12 +559,6 @@ impl MentionTarget {
             MentionTarget::Reservation(r) => &r.address,
         }
     }
-    fn dedup_key(&self) -> String {
-        match self {
-            MentionTarget::Member { membership_id, .. } => format!("m:{membership_id}"),
-            MentionTarget::Reservation(r) => format!("r:{}", r.id),
-        }
-    }
 }
 
 /// Resolve a mention token against active thread memberships and unmaterialized reservations.
@@ -583,6 +584,97 @@ fn resolve_mention_target<'a>(
         .filter(|t| t.address().short_name().eq_ignore_ascii_case(token))
         .collect();
     if matches.len() == 1 { Some(matches[0]) } else { None }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PostKind {
+    Ordinary,
+    FinalAnswer,
+    Agreement,
+}
+
+struct ReplyParent {
+    author: Address,
+    final_answer: bool,
+}
+
+/// Addresses borrow the current roster. Preserve textual order for the
+/// timeline and distinguish the reply link for final-answer scheduling.
+#[derive(Default)]
+struct ResolvedMentions<'a> {
+    ordered: Vec<&'a Address>,
+    textual: BTreeSet<&'a Address>,
+    reply: Option<&'a Address>,
+}
+
+impl ResolvedMentions<'_> {
+    fn canonical_addresses(&self) -> Vec<String> {
+        self.ordered.iter().map(|address| address.as_canonical()).collect()
+    }
+}
+
+fn resolve_mentions<'a>(
+    body: &str,
+    parent_author: Option<&Address>,
+    targets: &'a [MentionTarget],
+) -> ResolvedMentions<'a> {
+    let mut result = ResolvedMentions::default();
+    for token in parse_mention_tokens(body) {
+        if let Some(target) = resolve_mention_target(&token, targets)
+            && result.textual.insert(target.address())
+        {
+            result.ordered.push(target.address());
+        }
+    }
+    if let Some(parent) = parent_author
+        && let Some(address) = targets.iter().find_map(|target| match target {
+            MentionTarget::Member { address, .. } if same_account_id(address, parent) => Some(address),
+            _ => None,
+        })
+    {
+        result.reply = Some(address);
+        if !result.textual.contains(address) {
+            result.ordered.push(address);
+        }
+    }
+    result
+}
+
+#[derive(Default)]
+struct WakePlan {
+    members: BTreeMap<String, Address>,
+    reservations: BTreeMap<String, ActiveReservationRow>,
+}
+
+fn plan_wakes(
+    author: &Address,
+    targets: &[MentionTarget],
+    mentions: &ResolvedMentions<'_>,
+    skipped: &[String],
+    replying_to_final: bool,
+) -> WakePlan {
+    let mut plan = WakePlan::default();
+    for target in targets {
+        let address = target.address();
+        if same_account_id(address, author) || post_attention_suppressed(false, skipped, address) {
+            continue;
+        }
+        // Consecutive final answers suppress only the reply signal.
+        let mentioned = mentions.textual.contains(address)
+            || (!replying_to_final && mentions.reply == Some(address));
+        match target {
+            MentionTarget::Member { membership_id, kind, trigger_policy, .. }
+                if kind == "agent" && (mentioned || trigger_policy == "auto") =>
+            {
+                plan.members.insert(membership_id.clone(), address.clone());
+            }
+            MentionTarget::Reservation(res) if mentioned || res.trigger_policy == "auto" => {
+                plan.reservations.insert(res.id.clone(), res.clone());
+            }
+            _ => {}
+        }
+    }
+    plan
 }
 
 fn post_attention_suppressed(silent: bool, skipped_targets: &[String], viewer: &Address) -> bool {
@@ -1432,7 +1524,7 @@ impl FederationEngine {
                     &validated_atts,
                     None,
                     0,
-                    false,
+                    PostKind::Ordinary,
                     None,
                     vec![],
                     false,
@@ -1515,70 +1607,11 @@ impl FederationEngine {
         self.get_studio_thread_detail(actor, &thread_id, false).await
     }
 
-    /// Plan and insert a home post (mentions, auto wakes, thread_runs, hop limit pause) inside `tx`
-    /// WITHOUT advancing the thread revision, so callers can bundle it into a single atomic revision.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn plan_and_insert_home_post_tx(
+    async fn load_mention_targets(
         &self,
         tx: &mut SqliteConnection,
-        pending: &mut PostCommitEffects,
         thread: &ThreadRef,
-        author: &Address,
-        in_reply_to: Option<i64>,
-        body: &str,
-        attachments: &[AttachmentManifest],
-        source_wake_id: Option<&str>,
-        hop_depth: u32,
-        is_agreement: bool,
-        reviewer: Option<&str>,
-        fused_source_seqs: Vec<i64>,
-        silent: bool,
-        skipped_targets: &[String],
-    ) -> FedResult<(i64, Vec<RevisionEffect>, Vec<(Uuid, String, Address)>)> {
-        validate_skipped_targets(skipped_targets)?;
-        let trow = sqlx::query(
-            "SELECT status, current_seq FROM threads
-             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
-        )
-        .bind(self.site_id())
-        .bind(&thread.home_site)
-        .bind(&thread.thread_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| FedError::NotFound(format!("Thread {thread} not found")))?;
-
-        let status: String = trow.try_get("status")?;
-        if status != "open" {
-            return Err(FedError::with_code(
-                409,
-                "thread_closed",
-                "Cannot post to a closed thread",
-                None,
-            ));
-        }
-
-        if let Some(parent_seq) = in_reply_to {
-            let parent_exists: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM thread_posts
-                 WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND seq = $4",
-            )
-            .bind(self.site_id())
-            .bind(&thread.home_site)
-            .bind(&thread.thread_id)
-            .bind(parent_seq)
-            .fetch_one(&mut *tx)
-            .await?;
-            if parent_exists == 0 {
-                return Err(FedError::BadRequest(format!(
-                    "Parent post #{parent_seq} does not exist in thread {thread}"
-                )));
-            }
-        }
-
-        let seq = trow.try_get::<i64, _>("current_seq")? + 1;
-        let now = now_iso();
-        let now_ms = dt_to_ms(Utc::now());
-
+    ) -> FedResult<Vec<MentionTarget>> {
         // Load active memberships and unmaterialized reservations for mention resolution & auto trigger policy.
         let mrows = sqlx::query(
             "SELECT membership_id, member_address, member_kind, trigger_policy
@@ -1639,53 +1672,99 @@ impl FederationEngine {
             }
         }
 
-        let mut mentioned_addrs: Vec<String> = Vec::new();
-        let mut wake_targets: BTreeMap<String, (String, Address)> = BTreeMap::new();
-        let mut res_targets: BTreeMap<String, ActiveReservationRow> = BTreeMap::new();
+        Ok(all_targets)
+    }
 
-        if !is_agreement {
-            for tok in parse_mention_tokens(body) {
-                if let Some(target) = resolve_mention_target(&tok, &all_targets) {
-                    let canon = target.address().as_canonical();
-                    if !mentioned_addrs.contains(&canon) {
-                        mentioned_addrs.push(canon);
-                    }
-                    if same_account_id(target.address(), author)
-                        || post_attention_suppressed(silent, skipped_targets, target.address())
-                    {
-                        continue;
-                    }
-                    match target {
-                        MentionTarget::Member { membership_id, address, kind, .. } if kind == "agent" => {
-                            wake_targets.insert(target.dedup_key(), (membership_id.clone(), address.clone()));
-                        }
-                        MentionTarget::Reservation(res) => {
-                            res_targets.insert(res.id.clone(), res.clone());
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            // Add agents and reservations with automatic trigger policy.
-            for target in &all_targets {
-                if same_account_id(target.address(), author)
-                    || post_attention_suppressed(silent, skipped_targets, target.address())
-                {
-                    continue;
-                }
-                match target {
-                    MentionTarget::Member { membership_id, address, kind, trigger_policy }
-                        if kind == "agent" && trigger_policy == "auto" =>
-                    {
-                        wake_targets.insert(target.dedup_key(), (membership_id.clone(), address.clone()));
-                    }
-                    MentionTarget::Reservation(res) if res.trigger_policy == "auto" => {
-                        res_targets.insert(res.id.clone(), res.clone());
-                    }
-                    _ => {}
-                }
-            }
+    async fn reply_parent(
+        &self,
+        tx: &mut SqliteConnection,
+        thread: &ThreadRef,
+        in_reply_to: Option<i64>,
+    ) -> FedResult<Option<ReplyParent>> {
+        let Some(seq) = in_reply_to else { return Ok(None) };
+        let (author, final_answer): (String, bool) = sqlx::query_as(
+            "SELECT p.author, COALESCE(w.final_post_seq = p.seq, 0)
+             FROM thread_posts p LEFT JOIN thread_wakes w
+               ON w.site_id = p.site_id AND w.home_site = p.home_site
+              AND w.thread_id = p.thread_id AND w.wake_id = p.source_wake_id
+             WHERE p.site_id = $1 AND p.home_site = $2 AND p.thread_id = $3 AND p.seq = $4",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(seq)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| FedError::BadRequest(format!(
+            "Parent post #{seq} does not exist in thread {thread}"
+        )))?;
+        Address::from_str(&author)
+            .map(|author| Some(ReplyParent { author, final_answer }))
+            .map_err(|e| FedError::Internal(anyhow::anyhow!("Invalid parent post author: {e}")))
+    }
+
+    /// Plan and insert a home post (mentions, reply and auto wakes, thread_runs, hop limit pause) inside `tx`
+    /// WITHOUT advancing the thread revision, so callers can bundle it into a single atomic revision.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn plan_and_insert_home_post_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        pending: &mut PostCommitEffects,
+        thread: &ThreadRef,
+        author: &Address,
+        in_reply_to: Option<i64>,
+        body: &str,
+        attachments: &[AttachmentManifest],
+        source_wake_id: Option<&str>,
+        hop_depth: u32,
+        kind: PostKind,
+        reviewer: Option<&str>,
+        fused_source_seqs: Vec<i64>,
+        silent: bool,
+        skipped_targets: &[String],
+    ) -> FedResult<(i64, Vec<RevisionEffect>, Vec<(Uuid, String, Address)>)> {
+        validate_skipped_targets(skipped_targets)?;
+        let trow = sqlx::query(
+            "SELECT status, current_seq FROM threads
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| FedError::NotFound(format!("Thread {thread} not found")))?;
+
+        let status: String = trow.try_get("status")?;
+        if status != "open" {
+            return Err(FedError::with_code(
+                409,
+                "thread_closed",
+                "Cannot post to a closed thread",
+                None,
+            ));
         }
+
+        let parent = self.reply_parent(tx, thread, in_reply_to).await?;
+
+        let seq = trow.try_get::<i64, _>("current_seq")? + 1;
+        let now = now_iso();
+        let now_ms = dt_to_ms(Utc::now());
+
+        let all_targets = self.load_mention_targets(tx, thread).await?;
+        let is_agreement = kind == PostKind::Agreement;
+        let mentions = if is_agreement {
+            ResolvedMentions::default()
+        } else {
+            resolve_mentions(body, parent.as_ref().map(|p| &p.author), &all_targets)
+        };
+        let WakePlan { members: mut wake_targets, reservations: res_targets } = if silent || is_agreement {
+            WakePlan::default()
+        } else {
+            let replying_to_final = kind == PostKind::FinalAnswer && parent.is_some_and(|p| p.final_answer);
+            plan_wakes(author, &all_targets, &mentions, skipped_targets, replying_to_final)
+        };
+        let mentioned_addrs = mentions.canonical_addresses();
 
         sqlx::query(
             "INSERT INTO thread_posts (
@@ -1845,7 +1924,7 @@ impl FederationEngine {
                     .materialize_local_reservation_tx(&mut *tx, thread, &res, None)
                     .await?;
                 effects.append(&mut mat_effects);
-                wake_targets.insert(format!("m:{mid}"), (mid, mat_addr));
+                wake_targets.insert(mid, mat_addr);
                 continue;
             }
 
@@ -2123,7 +2202,7 @@ impl FederationEngine {
             scheduled_wakes.push((wid, String::new(), res.address.clone()));
         }
 
-        for (mid, target_addr) in wake_targets.into_values() {
+        for (mid, target_addr) in wake_targets {
             if hop_depth >= self.config.max_agent_hop_depth {
                 suppressed_by_hop_limit = true;
                 continue;
@@ -2309,7 +2388,7 @@ impl FederationEngine {
         attachments: &[AttachmentManifest],
         source_wake_id: Option<&str>,
         hop_depth: u32,
-        is_agreement: bool,
+        kind: PostKind,
         reviewer: Option<&str>,
         fused_source_seqs: Vec<i64>,
         silent: bool,
@@ -2325,7 +2404,7 @@ impl FederationEngine {
                 attachments,
                 source_wake_id,
                 hop_depth,
-                is_agreement,
+                kind,
                 reviewer,
                 fused_source_seqs,
                 silent,
@@ -2398,7 +2477,7 @@ impl FederationEngine {
         let expected_rev = prev_rev + 1;
 
         let prow = sqlx::query(
-            "SELECT author, body, attachments_json, is_agreement, fused_into_seq
+            "SELECT author, in_reply_to, body, attachments_json, is_agreement, fused_into_seq
              FROM thread_posts
              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND seq = $4",
         )
@@ -2485,126 +2564,13 @@ impl FederationEngine {
 
         let next_edit_seq = current_edit_seq + 1;
 
-        // Collect active memberships & reservations to resolve mentions and wake targets.
-        let mut all_targets: Vec<MentionTarget> = Vec::new();
-        let mem_rows = sqlx::query(
-            "SELECT membership_id, member_address, member_kind, trigger_policy
-             FROM thread_memberships
-             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND active = 1",
-        )
-        .bind(self.site_id())
-        .bind(&thread.home_site)
-        .bind(&thread.thread_id)
-        .fetch_all(&mut *tx)
-        .await?;
-        for mr in mem_rows {
-            if let Ok(addr) = Address::from_str(&mr.try_get::<String, _>("member_address")?) {
-                all_targets.push(MentionTarget::Member {
-                    membership_id: mr.try_get::<String, _>("membership_id")?,
-                    address: addr,
-                    kind: mr.try_get::<String, _>("member_kind")?,
-                    trigger_policy: mr.try_get::<String, _>("trigger_policy")?,
-                });
-            }
-        }
-        let res_rows = sqlx::query(
-            "SELECT id, agent_id, address, name, display_name, worker_address, target_site,
-                    harness, model, reasoning_effort, sandbox_mode, account_slot_id,
-                    trigger_policy, reason, requester_address, requester_is_human,
-                    triggered_by_seq, source_wake_id, source_hop_depth, status
-             FROM thread_agent_reservations
-             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-               AND status IN ('reserved', 'pending_approval', 'provisioning')",
-        )
-        .bind(self.site_id())
-        .bind(&thread.home_site)
-        .bind(&thread.thread_id)
-        .fetch_all(&mut *tx)
-        .await?;
-        for rr in res_rows {
-            if let Ok(addr) = Address::from_str(&rr.try_get::<String, _>("address")?) {
-                all_targets.push(MentionTarget::Reservation(ActiveReservationRow {
-                    id: rr.try_get("id")?,
-                    agent_id: rr.try_get("agent_id")?,
-                    address: addr,
-                    name: rr.try_get("name")?,
-                    display_name: rr.try_get("display_name")?,
-                    worker_address: rr.try_get("worker_address")?,
-                    target_site: rr.try_get("target_site")?,
-                    harness: rr.try_get("harness")?,
-                    model: rr.try_get("model")?,
-                    reasoning_effort: rr.try_get("reasoning_effort")?,
-                    sandbox_mode: rr.try_get("sandbox_mode")?,
-                    account_slot_id: rr.try_get("account_slot_id")?,
-                    trigger_policy: rr.try_get("trigger_policy")?,
-                    reason: rr.try_get("reason")?,
-                    requester_address: rr.try_get("requester_address")?,
-                    requester_is_human: rr.try_get::<i64, _>("requester_is_human")? != 0,
-                    status: rr.try_get("status")?,
-                }));
-            }
-        }
+        let parent = self.reply_parent(tx, thread, prow.try_get("in_reply_to")?).await?;
 
-        let mut mentioned_addrs: Vec<String> = Vec::new();
-        let mut all_targeted_members: BTreeSet<String> = BTreeSet::new();
-        let mut all_targeted_reservations: BTreeSet<String> = BTreeSet::new();
-        let mut wake_targets: BTreeMap<String, (String, Address)> = BTreeMap::new();
-        let mut res_targets: BTreeMap<String, ActiveReservationRow> = BTreeMap::new();
-
-        for tok in parse_mention_tokens(body) {
-            if let Some(target) = resolve_mention_target(&tok, &all_targets) {
-                let canon = target.address().as_canonical();
-                if !mentioned_addrs.contains(&canon) {
-                    mentioned_addrs.push(canon);
-                }
-                if same_account_id(target.address(), actor) {
-                    continue;
-                }
-                let skipped_explicitly = post_attention_suppressed(false, skipped_targets, target.address());
-                if skipped_explicitly {
-                    continue;
-                }
-                match target {
-                    MentionTarget::Member { membership_id, address, kind, .. } if kind == "agent" => {
-                        all_targeted_members.insert(membership_id.clone());
-                        if !silent {
-                            wake_targets.insert(target.dedup_key(), (membership_id.clone(), address.clone()));
-                        }
-                    }
-                    MentionTarget::Reservation(res) => {
-                        all_targeted_reservations.insert(res.id.clone());
-                        if !silent {
-                            res_targets.insert(res.id.clone(), res.clone());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for target in &all_targets {
-            if same_account_id(target.address(), actor)
-                || post_attention_suppressed(false, skipped_targets, target.address())
-            {
-                continue;
-            }
-            match target {
-                MentionTarget::Member { membership_id, address, kind, trigger_policy }
-                    if kind == "agent" && trigger_policy == "auto" =>
-                {
-                    all_targeted_members.insert(membership_id.clone());
-                    if !silent {
-                        wake_targets.insert(target.dedup_key(), (membership_id.clone(), address.clone()));
-                    }
-                }
-                MentionTarget::Reservation(res) if res.trigger_policy == "auto" => {
-                    all_targeted_reservations.insert(res.id.clone());
-                    if !silent {
-                        res_targets.insert(res.id.clone(), res.clone());
-                    }
-                }
-                _ => {}
-            }
-        }
+        let all_targets = self.load_mention_targets(tx, thread).await?;
+        let mentions = resolve_mentions(body, parent.as_ref().map(|p| &p.author), &all_targets);
+        // Silent edits still reconcile removed targets, but schedule no new work.
+        let plan = plan_wakes(actor, &all_targets, &mentions, skipped_targets, false);
+        let mentioned_addrs = mentions.canonical_addresses();
 
         // Insert append-only edit row and retain any newly attached blob digests.
         sqlx::query(
@@ -2719,9 +2685,9 @@ impl FederationEngine {
             let pw_turn_id: Option<String> = pw.try_get("admitted_turn_id")?;
 
             let is_removed = if !pw_mid.is_empty() {
-                !all_targeted_members.contains(&pw_mid)
+                !plan.members.contains_key(&pw_mid)
             } else if let Some(ref rid) = pw_res_id {
-                !all_targeted_reservations.contains(rid)
+                !plan.reservations.contains_key(rid)
             } else {
                 false
             };
@@ -3025,6 +2991,8 @@ impl FederationEngine {
 
         // Schedule new wakes for reservations and active agent memberships (human edit starts at hop_depth = 0).
         let mut scheduled_wakes: Vec<(Uuid, String, Address)> = Vec::new();
+        let WakePlan { members: mut wake_targets, reservations: res_targets } =
+            if silent { WakePlan::default() } else { plan };
         if !res_targets.is_empty() {
             let author_is_human_admin: bool = {
                 let role_row = sqlx::query(
@@ -3075,7 +3043,7 @@ impl FederationEngine {
                         .materialize_local_reservation_tx(&mut *tx, thread, &res, None)
                         .await?;
                     effects.append(&mut mat_effects);
-                    wake_targets.insert(format!("m:{mid}"), (mid, mat_addr));
+                    wake_targets.insert(mid, mat_addr);
                     continue;
                 }
 
@@ -3320,7 +3288,7 @@ impl FederationEngine {
             }
         }
 
-        for (mid, target_addr) in wake_targets.into_values() {
+        for (mid, target_addr) in wake_targets {
             let wid = new_uuid_v4();
             let inserted = sqlx::query(
                 "INSERT OR IGNORE INTO thread_wakes (
@@ -4108,7 +4076,7 @@ impl FederationEngine {
                 &retained_atts,
                 None,
                 0,
-                true,
+                PostKind::Agreement,
                 Some(&reviewer.as_canonical()),
                 sorted,
                 false,
@@ -4532,8 +4500,8 @@ impl FederationEngine {
                     p.created_at,
                     CASE WHEN COALESCE(le.mentions_json, p.mentions_json) != '[]'
                          THEN substr(COALESCE(le.body, p.body), 1, 300) END AS preview,
-                    CASE WHEN le.edit_seq IS NOT NULL THEN (p.silent AND le.silent) ELSE p.silent END AS silent,
-                    p.skipped_targets_json, r.unread, r.unhandled_mention, r.read_at, r.mention_handled_at
+                    COALESCE(le.silent, p.silent) AS silent,
+                    COALESCE(le.skipped_targets_json, p.skipped_targets_json) AS skipped_targets_json, r.unread, r.unhandled_mention, r.read_at, r.mention_handled_at
              FROM thread_posts p
              LEFT JOIN thread_post_edits le
                ON le.site_id = p.site_id AND le.home_site = p.home_site
@@ -4833,14 +4801,14 @@ impl FederationEngine {
             if let Some(edits) = edits_by_seq.remove(&p.seq)
                 && let Some(latest) = edits.last()
             {
-                let any_non_silent = !p.silent || edits.iter().any(|e| !e.silent);
                 p.original_body = Some(std::mem::replace(&mut p.body, latest.body.clone()));
                 p.original_attachments = Some(std::mem::replace(
                     &mut p.attachments,
                     latest.attachments.clone(),
                 ));
                 p.mentions = latest.mentions.clone();
-                p.silent = !any_non_silent;
+                p.silent = latest.silent;
+                p.skipped_targets = latest.skipped_targets.clone();
                 p.edit_seq = latest.edit_seq;
                 p.edited_at = Some(latest.created_at.clone());
                 p.edits = edits;
@@ -4975,7 +4943,7 @@ impl FederationEngine {
                     &validated_atts,
                     source_wake_id,
                     hop_depth,
-                    false,
+                    PostKind::Ordinary,
                     None,
                     vec![],
                     req.silent,

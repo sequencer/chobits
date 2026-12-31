@@ -1,3 +1,4 @@
+import { parseIdentityAddress, sameIdentity } from '../lib/identity';
 import { refreshHistory } from '../lib/threadHistory';
 import type {
   Attachment, CenterViewMode, ExecutionGateHold, ExecutionGatePolicy, Identity, NewThreadDraft,
@@ -17,8 +18,7 @@ import { appendGrantReferences } from '../lib/secretLeaseTokens';
 import { threadActivity, updateThreadActivity } from '../lib/threadActivity';
 import { isMobileViewport } from '../lib/panelSizing';
 import { resolveThreadFromRef, type parseStudioLocation } from '../lib/studioRouter';
-import { parseIdentityAddress } from './wakePlan';
-import { canViewProjectHelper, getThreadAccessHelper, sameIdentity } from './studioPermissions';
+import { canViewProjectHelper, getThreadAccessHelper } from './studioPermissions';
 import type { Locale } from '../i18n/common';
 import { tStore } from '../i18n/storeMessages';
 

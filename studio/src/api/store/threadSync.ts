@@ -1,9 +1,9 @@
+import { sameIdentity } from '../../lib/identity';
 import { useEffect } from 'react';
 import type { Thread } from '../../types/models';
 import { needsRunFrames } from '../runStream';
 import type { StudioApi } from '../studioContext';
 import { mergeThreadDetail, sameThreadCache, type ThreadSnapshotAccess } from '../studioHelpers';
-import { sameIdentity } from '../studioPermissions';
 import * as api from '../httpClient';
 import type { StudioData, StudioUpdates } from './state';
 

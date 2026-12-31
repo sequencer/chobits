@@ -1,8 +1,8 @@
+import { sameIdentity } from '../../lib/identity';
 import type { ThreadPostItem, ThreadRunItem } from '../../types/models';
 import { contiguousFrameSeq, mergeRunFrames, needsRunFrames } from '../runStream';
 import { formatMentionHandle } from '../../lib/identityPrettifier';
 import { tStore } from '../../i18n/storeMessages';
-import { sameIdentity } from '../studioPermissions';
 import { makeEventItem, nowTime } from '../studioHelpers';
 import * as api from '../httpClient';
 import type { StudioApi } from '../studioContext';

@@ -29,7 +29,7 @@ import { useI18n, useSliceT } from '../../i18n/index';
 import { STORE_MESSAGES } from '../../i18n/storeMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import {
-  formatMentionHandle, formatVisibleAddress, formatVisibleName,
+  formatVisibleAddress, formatVisibleName,
   prettifyPlainTextMentions,
 } from '../../lib/identityPrettifier';
 import { MarkdownBody } from '../../lib/markdownRenderer';
@@ -298,32 +298,27 @@ export const Composer = memo(function Composer({ thread, navigation }: ComposerP
 
   const { whisperAgents, whisperHumans } = useMemo(() => {
     if (!canTalk || silentMode) return EMPTY_WHISPERS;
-    let plan;
+    let body = draft;
     if (pendingQuotes.length > 0 && quoteMode === 'stacked') {
       const stacked = pendingQuotes.map((q) => formatStructuredQuoteBlock(q, ({ author, seq }) => t('quoteBlockHeader', { author, seq }))).join('\n\n');
-      plan = computeWakePlan(thread, draft.trim() ? `${stacked}\n\n${draft}` : stacked, viewer, identities, skippedMap);
-    } else if (pendingQuotes.length === 0 && replyTarget && replyTarget.author !== viewer) {
-      const probe = computeWakePlan(thread, draft, viewer, identities, skippedMap);
-      const routed = probe.agents.some((a) => a.address === replyTarget.author) || probe.humans.some((h) => h.address === replyTarget.author);
-      plan = routed ? probe : computeWakePlan(thread, draft.trim() ? `${formatMentionHandle(replyTarget.author)} ${draft}` : formatMentionHandle(replyTarget.author), viewer, identities, skippedMap);
-    } else {
-      plan = computeWakePlan(thread, draft, viewer, identities, skippedMap);
+      body = draft.trim() ? `${stacked}\n\n${draft}` : stacked;
     }
+    const plan = computeWakePlan(thread, body, viewer, identities, skippedMap, replyTarget?.author);
     return {
       whisperAgents: plan.agents,
       whisperHumans: plan.humans.filter(
-        (h) => h.address !== viewer && (h.reason === 'mention' || h.skipped || Boolean(skippedMap?.[h.address]) || (pendingQuotes.length === 0 && replyTarget?.author === h.address)),
+        (h) => h.address !== viewer && (h.reason === 'mention' || h.skipped || Boolean(skippedMap?.[h.address])),
       ),
     };
   }, [canTalk, draft, identities, pendingQuotes, quoteMode, replyTarget, silentMode, skippedMap, t, thread, viewer]);
 
   const blockedMentionAgents = useMemo(() => {
-    if (!canTalk || silentMode || !draft.trim()) return [];
     const byAddr = new Map(identities.map((id) => [id.address, id]));
-    return extractMentions(draft, identities)
-      .map((addr) => byAddr.get(addr))
-      .filter((id): id is NonNullable<typeof id> => Boolean(id && !isAgentReadyToMention(id) && !skippedMap?.[id.address]));
-  }, [canTalk, draft, identities, silentMode, skippedMap]);
+    return whisperAgents
+      .filter((entry) => entry.reason === 'mention' && !entry.skipped)
+      .map((entry) => byAddr.get(entry.address))
+      .filter((id): id is NonNullable<typeof id> => Boolean(id && !isAgentReadyToMention(id)));
+  }, [identities, whisperAgents]);
 
   const crossThreadMentionAgents = useMemo(() => {
     if (!canTalk || silentMode || !draft.trim()) return [];

@@ -1,10 +1,11 @@
+import { parseIdentityAddress } from '../lib/identity';
 import type {
   PreviewInputs, PreviewPlugin, BorrowWorkerAccountResponse, HoldDecisionRequest, SiteReadinessResponse,
   StartWorkerLoginSessionInput, StudioGrantService,
   SubmitWorkerLoginInput, TurnFramesResponse, UpdateWorkerAccountSlotPatch,
 } from '../api/httpClient';
 import { sha256Hex } from '../api/sha256';
-import { computeWakePlan, extractMentions, parseIdentityAddress } from '../api/wakePlan';
+import { computeWakePlan, extractMentions, parentAuthor } from '../api/wakePlan';
 import { normalizeAttachmentFromWire } from '../api/wireAdapters';
 import { canManageProjectHelper, getThreadAccessHelper, projectPlanOwners } from '../api/studioPermissions';
 import { browserLocale } from '../lib/browserPreferences';
@@ -407,7 +408,8 @@ export class DemoVirtualServer {
       usage: { inputTokens: 19_640, cachedInputTokens: 12_400, outputTokens: 1_580, reasoningTokens: 690, contextUsedTokens: 21_220, contextLimitTokens: agent?.contextWindow ?? 200_000, costUsd: 0.0368 },
     });
     const respFrame = JSON.stringify({ event: 'step_update', step_update: { step_index: 4, step_type: 'agent_response', state: 'completed', duration_seconds: 0.65, response: run.summary, usage: { input_tokens: 19_640, cached_input_tokens: 12_400, output_tokens: 1_580 } } });
-    const replyPost: ThreadPostItem = { type: 'post', id: `msg-${randomHex(6)}`, seq: nextSeq, author: agent?.address ?? agentAddr, createdAt: finishedClock, inReplyTo: triggeredBySeq, body: replyBody, mentions: [], attachments: [], triggeredRuns: [], unreadFor: [] };
+    const plan = computeWakePlan(thread, replyBody, agent?.address ?? agentAddr, this.state.identities, {}, parentAuthor(thread, triggeredBySeq));
+    const replyPost: ThreadPostItem = { type: 'post', id: `msg-${randomHex(6)}`, seq: nextSeq, author: agent?.address ?? agentAddr, createdAt: finishedClock, inReplyTo: triggeredBySeq, body: replyBody, mentions: plan.mentions, attachments: [], triggeredRuns: [], unreadFor: plan.humans.map((h) => h.address), unhandledMentionFor: plan.humans.filter((h) => h.reason === 'mention').map((h) => h.address) };
     thread.items.push(replyPost); thread.updatedAt = finishedClock;
     this.appendRunFrames(threadId, run, [respFrame], { status: 'completed', finishedAt: run.finishedAt, summary: run.summary, streamPreview: null, producedPostSeq: nextSeq });
     this.emitSse('post_created', { thread, post: replyPost }, threadId);
@@ -1621,12 +1623,13 @@ export class DemoVirtualServer {
     const postBody = String(body.body ?? '').trim(), attachments = Array.isArray(body.attachments) ? body.attachments.map(normalizeAttachmentFromWire) : [];
     const skippedMap: Record<string, boolean> = {};
     if (Array.isArray(body.skippedTargets)) for (const s of body.skippedTargets) skippedMap[String(s)] = true;
-    const plan = computeWakePlan(thread, postBody, this.state.viewer, this.state.identities, skippedMap);
+    const inReplyTo = typeof body.inReplyTo === 'number' ? body.inReplyTo : null;
+    const plan = computeWakePlan(thread, postBody, this.state.viewer, this.state.identities, skippedMap, parentAuthor(thread, inReplyTo));
     const silent = body.silent === true;
     const nextSeq = getMaxPostSeq(thread) + 1, createdAt = nowShortClock();
     const newPost: ThreadPostItem = {
       type: 'post', id: `msg-${randomHex(6)}`, seq: nextSeq, author: this.state.viewer, createdAt,
-      inReplyTo: typeof body.inReplyTo === 'number' ? body.inReplyTo : null, body: postBody, mentions: extractMentions(postBody, this.state.identities), attachments, triggeredRuns: [],
+      inReplyTo, body: postBody, mentions: plan.mentions, attachments, triggeredRuns: [],
       unreadFor: silent ? [] : plan.humans.filter((h) => !h.skipped).map((h) => h.address),
       unhandledMentionFor: silent ? [] : plan.humans.filter((h) => !h.skipped && h.reason === 'mention').map((h) => h.address),
     };
