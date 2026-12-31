@@ -4,6 +4,7 @@ import type {
   Attachment,
   ExecutionGateHold,
   Identity,
+  NewThreadDraft,
   ParticipantSubscription,
   PendingThreadSubmission,
   PostEdit,
@@ -771,6 +772,10 @@ export function normalizeSiteReadiness(raw: unknown): SiteReadinessResponse | nu
   };
 }
 
+export function normalizeThreadDraft(draft: NewThreadDraft): NewThreadDraft {
+  return { ...draft, attachments: Array.isArray(draft.attachments) ? draft.attachments.map(normalizeAttachmentFromWire) : [] };
+}
+
 export function normalizeStudioBootstrap(raw: unknown): StudioBootstrapResponse {
   const obj = isRecord(raw) ? raw : {};
   const me = isRecord(obj.me) ? obj.me : undefined;
@@ -840,7 +845,7 @@ export function normalizeStudioBootstrap(raw: unknown): StudioBootstrapResponse 
     invitations: Array.isArray(obj.invitations) ? obj.invitations.map(normalizeInvitation) : [],
     ...(Array.isArray(obj.userPinnedThreads) ? { userPinnedThreads: obj.userPinnedThreads as string[] } : {}),
     ...(isRecord(obj.userPinnedByViewer) ? { userPinnedByViewer: obj.userPinnedByViewer as Record<string, string[]> } : {}),
-    ...(Array.isArray(obj.userThreadDrafts) ? { userThreadDrafts: obj.userThreadDrafts as StudioBootstrapResponse['userThreadDrafts'] } : {}),
+    ...(Array.isArray(obj.userThreadDrafts) ? { userThreadDrafts: obj.userThreadDrafts.map(normalizeThreadDraft) } : {}),
     ...(isRecord(obj.userThreadDraftsByViewer) ? { userThreadDraftsByViewer: obj.userThreadDraftsByViewer as StudioBootstrapResponse['userThreadDraftsByViewer'] } : {}),
     ...(Array.isArray(obj.resourceShares) ? { resourceShares: obj.resourceShares as StudioBootstrapResponse['resourceShares'] } : {}),
     ...(Array.isArray(obj.approvalHistory) ? { approvalHistory: obj.approvalHistory as StudioBootstrapResponse['approvalHistory'] } : {}),

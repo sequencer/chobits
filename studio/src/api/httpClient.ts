@@ -62,6 +62,7 @@ import { rememberStagedMediaBlob } from '../lib/mediaPreview';
 import { blobToBytes, sha256Hex } from './sha256';
 import {
   normalizeAttachmentFromWire,
+  normalizeThreadDraft,
   normalizeExecutionHold,
   normalizeCreatePostResponse,
   normalizeEditPostResponse,
@@ -526,6 +527,7 @@ export const apiDeleteWikiPage = (projectId: string, slug: string) =>
 
 // Threads, Posts, Agents & Runs
 export const apiCreateThread = async (input: {
+  draftId?: string;
   autoTitle?: boolean;
   repositories?: ThreadRepositoryInput[];
   title: string;
@@ -540,6 +542,7 @@ export const apiCreateThread = async (input: {
   const { attachments } = toWireAttachments(input.attachments);
   const body = {
     title: input.title,
+    ...(input.draftId ? { draftId: input.draftId } : {}),
     ...(input.autoTitle ? { autoTitle: true } : {}),
     prompt: input.prompt,
     ...(input.repositories?.length ? { repositories: input.repositories } : {}),
@@ -845,10 +848,10 @@ export const apiUnpinUserThread = (threadId: string) => del<void>(`/api/v1/me/pi
 type ThreadDraftInput = Omit<NewThreadDraft, 'id' | 'updatedAt'>;
 
 export const apiCreateThreadDraft = (input: ThreadDraftInput) =>
-  post<NewThreadDraft>('/api/v1/me/thread-drafts', input);
+  post<NewThreadDraft>('/api/v1/me/thread-drafts', { ...input, ...toWireAttachments(input.attachments) }).then(normalizeThreadDraft);
 
 export const apiUpdateThreadDraft = (draftId: string, input: ThreadDraftInput) =>
-  put<NewThreadDraft>(`/api/v1/me/thread-drafts/${enc(draftId)}`, input);
+  put<NewThreadDraft>(`/api/v1/me/thread-drafts/${enc(draftId)}`, { ...input, ...toWireAttachments(input.attachments) }).then(normalizeThreadDraft);
 
 export const apiDeleteThreadDraft = (draftId: string) => del<void>(`/api/v1/me/thread-drafts/${enc(draftId)}`);
 

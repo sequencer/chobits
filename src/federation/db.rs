@@ -349,6 +349,22 @@ impl FedDb {
             sqlx::query_scalar("SELECT name FROM pragma_table_info('user_thread_drafts')")
                 .fetch_all(&mut *tx)
                 .await?;
+        if !draft_columns.iter().any(|name| name == "attachments_json") {
+            sqlx::query("ALTER TABLE user_thread_drafts ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'")
+                .execute(&mut *tx)
+                .await?;
+        }
+        // Only the owner's pre-thread stage is retained, even when users share a digest.
+        sqlx::query(
+            "CREATE VIEW IF NOT EXISTS draft_blob_stages AS
+             SELECT s.id, s.site_id, s.sha256 FROM user_thread_drafts d
+             JOIN json_each(d.attachments_json) a
+             JOIN blob_stages s ON s.site_id = d.site_id AND s.home_site = d.site_id
+               AND s.thread_id = '' AND lower(s.actor_address) = lower(d.viewer_address)
+               AND s.sha256 = json_extract(a.value, '$.sha256')",
+        )
+        .execute(&mut *tx)
+        .await?;
         if !draft_columns.iter().any(|name| name == "base_ref") {
             sqlx::query("ALTER TABLE user_thread_drafts ADD COLUMN base_ref TEXT")
                 .execute(&mut *tx)

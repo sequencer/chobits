@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
   apiCreatePost,
+  apiCreateThread,
   apiCreateThreadDraft,
   apiDecideExecutionHold,
   apiDeleteProject,
@@ -354,6 +355,19 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
     await apiDeleteThreadDraft(d2.id);
     const afterDiscard = await fetchStudioBootstrap();
     expect(afterDiscard.userThreadDrafts).toEqual([]);
+
+    const image = await apiUploadBlob(new File(['png'], 'draft.png', { type: 'image/png' }));
+    const imageDraft = await apiCreateThreadDraft({
+      title: 'Image', prompt: '', projectId: null, summaryAgent: null, attachments: [image],
+    });
+    const restored = (await fetchStudioBootstrap()).userThreadDrafts?.[0];
+    expect(restored?.attachments?.[0]).toMatchObject({ sha256: image.sha256, kind: 'image', sizeBytes: 3 });
+    const published = await apiCreateThread({
+      title: 'Image', prompt: '', projectId: null, summaryAgent: null,
+      draftId: imageDraft.id, attachments: restored?.attachments,
+    });
+    expect(published.thread.items[0]).toMatchObject({ attachments: [{ sha256: image.sha256 }] });
+    expect((await fetchStudioBootstrap()).userThreadDrafts).toEqual([]);
 
     const wordPred = await completeWordPrediction({
       before: 'Can you help me figure ',

@@ -6699,6 +6699,7 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
             None,
             chobits::federation::studio_store::UpsertDraftReq {
                 repositories: Vec::new(),
+                attachments: Vec::new(),
                 title: "Alice private".into(),
                 prompt: "secret".into(),
                 project_id: None,
@@ -6714,6 +6715,7 @@ async fn e2e_r09_r10_r16_r17_fuse_history_viewer_state_and_controls() {
             alice_draft["id"].as_str(),
             chobits::federation::studio_store::UpsertDraftReq {
                 repositories: Vec::new(),
+                attachments: Vec::new(),
                 title: "Hijacked".into(),
                 prompt: "evil".into(),
                 project_id: None,
@@ -8581,5 +8583,53 @@ async fn e2e_post_edit_append_only_steer_supersede_cancel_and_history() {
 
     for h in handles {
         h.abort();
+    }
+}
+
+#[tokio::test]
+async fn saved_draft_retains_private_image_until_publish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, _, handles) = spawn_local_site(tmp.path(), "draft-site", |_| {}).await;
+    let alice = engine.ensure_human_user("idp", "alice", "alice", "Alice").await.unwrap();
+    let bob = engine.ensure_human_user("idp", "bob", "bob", "Bob").await.unwrap();
+    let sha = chobits::federation::crypto::sha256_hex(b"png");
+    engine.share.put_verified_bytes(sha.clone(), b"png".to_vec()).await.unwrap();
+    sqlx::query("INSERT INTO blobs (site_id, sha256, media_type, size_bytes) VALUES ('draft-site', $1, 'image/png', 3)")
+        .bind(&sha)
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO blob_stages (id, site_id, home_site, thread_id, actor_address, sha256, name, media_type, size_bytes)
+         VALUES ('image', 'draft-site', 'draft-site', '', $1, $2, 'draft.png', 'image/png', 3)",
+    )
+    .bind(alice.address.as_canonical())
+    .bind(&sha)
+    .execute(engine.db.pool())
+    .await
+    .unwrap();
+    let input: chobits::federation::studio_store::UpsertDraftReq = serde_json::from_value(json!({
+        "prompt": "image",
+        "attachments": [{"name": "draft.png", "media_type": "image/png", "size_bytes": 3, "sha256": sha}]
+    })).unwrap();
+    assert!(engine.upsert_thread_draft(&bob, None, input.clone()).await.is_err());
+    let draft = engine.upsert_thread_draft(&alice, None, input).await.unwrap();
+    sqlx::query("UPDATE blob_stages SET staged_at = 1 WHERE id = 'image'")
+        .execute(engine.db.pool()).await.unwrap();
+    engine.run_offline_gc().await.unwrap();
+    assert!(engine.share.exists(sha.clone()).await.unwrap());
+
+    let mut publish: CreateThreadReq = serde_json::from_value(json!({
+        "title": "Image", "draftId": draft["id"], "attachments": draft["attachments"],
+        "secretLeaseIds": ["missing"]
+    })).unwrap();
+    assert!(engine.create_studio_thread(&alice, publish.clone()).await.is_err());
+    let restored = engine.get_studio_bootstrap(&alice).await.unwrap();
+    assert_eq!(restored["userThreadDrafts"][0]["attachments"][0]["sha256"], sha);
+    publish.secret_lease_ids.clear();
+    engine.create_studio_thread(&alice, publish).await.unwrap();
+    assert_eq!(engine.get_studio_bootstrap(&alice).await.unwrap()["userThreadDrafts"], json!([]));
+    for handle in handles {
+        handle.abort();
     }
 }

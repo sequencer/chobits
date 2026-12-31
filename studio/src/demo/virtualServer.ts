@@ -729,6 +729,7 @@ export class DemoVirtualServer {
     if (sub[0] === 'thread-drafts') {
       if ((method === 'POST' && sub.length === 1) || (method === 'PUT' && sub[1])) {
         const draft: NewThreadDraft = {
+          attachments: Array.isArray(body.attachments) ? body.attachments.map(normalizeAttachmentFromWire) : [],
           ...(Array.isArray(body.repositories) ? { repositories: body.repositories as NewThreadDraft['repositories'] } : {}),
           spawnAgent: body.spawnAgent as NewThreadDraft['spawnAgent'],
           id: sub[1] ?? `draft-${randomHex(6)}`, title: String(body.title ?? ''), prompt: String(body.prompt ?? ''),
@@ -1545,7 +1546,7 @@ export class DemoVirtualServer {
       if (id) participants.push({ address: id.address, subscribed: true, ...(id.kind === 'agent' ? { triggerPolicy: 'mention' as const } : {}) });
     }
     const attachments = Array.isArray(body.attachments) ? body.attachments.map(normalizeAttachmentFromWire) : [];
-    const firstPost: ThreadPostItem | null = prompt
+    const firstPost: ThreadPostItem | null = prompt || attachments.length
       ? { type: 'post', id: `msg-${nextIid}-01`, seq: 1, author: this.state.viewer, createdAt, inReplyTo: null, body: prompt, mentions, attachments, triggeredRuns: [] }
       : null;
     const thread: Thread = {
@@ -1560,6 +1561,10 @@ export class DemoVirtualServer {
       spawnedAgent.originThreadId = threadId;
       spawnedAgent.originThreadIid = nextIid;
       spawnedAgent.originThreadTitle = title;
+    }
+    if (body.draftId) {
+      const viewer = this.state.viewer;
+      this.state.userThreadDraftsByViewer[viewer] = (this.state.userThreadDraftsByViewer[viewer] ?? []).filter((d) => d.id !== body.draftId);
     }
     this.state.threads.unshift(thread); this.state.filesByThread[threadId] = files; this.state.foldersByThread[threadId] = []; this.state.gitByThread[threadId] = git;
     if (Array.isArray(body.repositories) && body.repositories.length > 0) {

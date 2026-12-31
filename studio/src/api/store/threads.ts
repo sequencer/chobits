@@ -33,6 +33,7 @@ export function createThreadActions({
       const existingId = input.id || cur.userThreadDraftsByViewer[cur.viewer]?.[0]?.id || null;
       const id = existingId || `draft-${shortHex(6)}`;
       const payload = {
+        attachments: input.attachments ?? [],
         ...(input.repositories?.length ? { repositories: input.repositories } : {}),
         title: input.title, prompt: input.prompt, projectId: input.projectId, summaryAgent: input.summaryAgent, spawnAgent: input.spawnAgent,
       };
@@ -74,6 +75,12 @@ export function createThreadActions({
       const body = input.prompt.trim();
       const grants = getDraftSecretGrants(null);
       if (!body && !grants.length && !input.attachments?.length) return {};
+      const clearPublishedDraft = () => {
+        if (!input.draftId) return;
+        setUserThreadDraftsByViewer((prev) => ({
+          ...prev, [cur.viewer]: (prev[cur.viewer] ?? []).filter((draft) => draft.id !== input.draftId),
+        }));
+      };
       const currentLoc = loc();
       const title = input.title.trim() || deriveThreadTitle(body, currentLoc);
       if (!connected) {
@@ -95,6 +102,7 @@ export function createThreadActions({
         const post1: ThreadPostItem = { type: 'post', seq: 1, id: `msg-${shortHex(6)}`, author: cur.viewer, createdAt, inReplyTo: null, body: appendGrantReferences(body, grants), mentions, attachments: input.attachments ?? [], triggeredRuns: [], unreadFor: notifiedHumans, unhandledMentionFor: notifiedHumans.filter((a) => mentions.includes(a)) };
         discardDraftSecretLeases(null);
         setThreads((p) => [{ ...baseThread, participants, items: [post1] }, ...p]);
+        clearPublishedDraft();
         showThread(id); setNewThreadModalOpen(false);
         return { threadId: id };
       }
@@ -103,6 +111,7 @@ export function createThreadActions({
       const restoreGrants = submitDraftSecretLeases(null);
       try {
         const res = await api.apiCreateThread({
+          draftId: input.draftId,
           autoTitle: !input.title.trim(),
           ...payload,
           ...(input.repositories?.length ? { repositories: input.repositories } : {}),
@@ -123,16 +132,9 @@ export function createThreadActions({
             if (Array.isArray(history)) setGitCloneHistory(history);
           }).catch(() => {});
         }
+        clearPublishedDraft();
         showThread(srv.id);
         setNewThreadModalOpen(false);
-        if (input.draftId) {
-          const draftId = input.draftId;
-          void api.apiDeleteThreadDraft(draftId).then(() => {
-            setUserThreadDraftsByViewer((prev) => ({
-              ...prev, [cur.viewer]: (prev[cur.viewer] ?? []).filter((draft) => draft.id !== draftId),
-            }));
-          }).catch((err) => console.warn('Failed to delete consumed thread draft:', err));
-        }
         if (input.spawnAgent) void refreshBootstrapFromBackend();
         return { threadId: srv.id };
       } catch (err) {

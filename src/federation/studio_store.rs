@@ -123,6 +123,8 @@ pub struct ThreadTimelineItemDto {
 #[serde(rename_all = "camelCase")]
 pub struct CreateThreadReq {
     #[serde(default)]
+    pub draft_id: Option<String>,
+    #[serde(default)]
     pub auto_title: bool,
     pub title: String,
     #[serde(default)]
@@ -442,6 +444,8 @@ pub struct UpdatePreferencesReq {
 #[serde(rename_all = "camelCase")]
 pub struct UpsertDraftReq {
     #[serde(default)]
+    pub attachments: Vec<AttachmentManifest>,
+    #[serde(default)]
     pub repositories: Vec<crate::federation::repositories::ThreadRepositoryInitReq>,
     #[serde(default)]
     pub title: String,
@@ -745,7 +749,10 @@ impl FederationEngine {
             let mut expired_stage_found = false;
             if let Some(sr) = sqlx::query(
                 "SELECT name, media_type, size_bytes, format, file_count, base_commit,
-                        COALESCE(staged_at, created_at) AS effective_staged_at
+                        COALESCE(staged_at, created_at) AS effective_staged_at,
+                        CASE WHEN thread_id = '' THEN EXISTS (
+                            SELECT 1 FROM draft_blob_stages d WHERE d.id = blob_stages.id
+                        ) ELSE 0 END AS saved_draft
                  FROM blob_stages
                  WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
                    AND lower(actor_address) = lower($4) AND sha256 = $5
@@ -761,7 +768,9 @@ impl FederationEngine {
             {
                 let staged_at: i64 = sr.try_get("effective_staged_at")?;
                 let now_ms = crate::federation::db::dt_to_ms(chrono::Utc::now());
-                if now_ms >= staged_at.saturating_add(crate::federation::blobs::BLOB_STAGE_TTL_MS) {
+                if now_ms >= staged_at.saturating_add(crate::federation::blobs::BLOB_STAGE_TTL_MS)
+                    && !sr.try_get::<bool, _>("saved_draft")?
+                {
                     expired_stage_found = true;
                 } else {
                     let staged_size = sr.try_get::<i64, _>("size_bytes")?.max(0) as u64;
@@ -1117,6 +1126,12 @@ impl FederationEngine {
             sha256_hex(to_json(&(intent_hash, &req.secret_lease_ids))?.as_bytes())
         };
 
+        let intent_hash = if let Some(id) = &req.draft_id {
+            sha256_hex(to_json(&(intent_hash, id, &req.attachments))?.as_bytes())
+        } else {
+            intent_hash
+        };
+
         // Validate optional spawnAgent before opening DB write lock so invalid selections
         // cannot leave an orphan thread (R14).
         let prepared_spawn = if let Some(ref spawn_req) = req.spawn_agent {
@@ -1376,6 +1391,19 @@ impl FederationEngine {
             Vec::new()
         };
 
+        // Validate while the draft still protects its stages. Roll back on any creation error.
+        if let Some(id) = &req.draft_id {
+            sqlx::query(
+                "DELETE FROM user_thread_drafts
+                 WHERE site_id = $1 AND lower(viewer_address) = lower($2) AND id = $3",
+            )
+            .bind(self.site_id())
+            .bind(&actor_canon)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
         // Optional opening post.
         let mut wake_admit = false;
         let mut first_seq: Option<i64> = None;
@@ -1404,7 +1432,8 @@ impl FederationEngine {
                 sqlx::query(
                     "DELETE FROM blob_stages
                      WHERE site_id = $1 AND home_site = $1 AND thread_id = ''
-                       AND lower(actor_address) = lower($2) AND sha256 = $3",
+                       AND lower(actor_address) = lower($2) AND sha256 = $3
+                       AND NOT EXISTS (SELECT 1 FROM draft_blob_stages d WHERE d.id = blob_stages.id)",
                 )
                 .bind(self.site_id())
                 .bind(actor.address.as_canonical())
@@ -7885,7 +7914,7 @@ impl FederationEngine {
         .unwrap_or_default();
         let user_pinned_threads: Vec<String> = pin_rows.into_iter().map(|r| r.get::<String, _>(0)).collect();
         let draft_rows = sqlx::query(
-            "SELECT id, title, prompt, project_id, summary_agent, updated_at, spawn_agent_json, repositories_json
+            "SELECT id, title, prompt, project_id, summary_agent, updated_at, spawn_agent_json, attachments_json, repositories_json
              FROM user_thread_drafts
              WHERE site_id = $1 AND LOWER(viewer_address) = $2
              ORDER BY updated_at DESC",
@@ -7897,7 +7926,7 @@ impl FederationEngine {
         let user_thread_drafts: Vec<Value> = draft_rows
             .into_iter()
             .map(|r| {
-                let repos_raw: String = r.get(7);
+                let repos_raw: String = r.get("repositories_json");
                 let repositories: Value = parse_json(&repos_raw).unwrap_or_else(|_| json!([]));
                 Ok(json!({
                     "id": r.get::<String, _>(0),
@@ -7907,6 +7936,7 @@ impl FederationEngine {
                     "summaryAgent": r.get::<Option<String>, _>(4),
                     "updatedAt": r.get::<String, _>(5),
                     "repositories": repositories,
+                    "attachments": parse_json(r.get("attachments_json"))?,
                     "spawnAgent": r.get::<Option<&str>, _>(6).map(parse_json).transpose()?,
                 }))
             })

@@ -451,6 +451,7 @@ export interface GitCloneHistoryEntry {
 }
 
 export interface NewThreadDraft {
+  attachments?: Attachment[];
   repositories?: ThreadRepositoryInput[];
   spawnAgent?: SpawnAgentInput | null;
   id: string; title: string; prompt: string; projectId: string | null; summaryAgent: string | null; updatedAt: string;

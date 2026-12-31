@@ -126,7 +126,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   const [draftActionBusy, setDraftActionBusy] = useState(false);
   const [draftError, setDraftError] = useState<string | null>(null);
 
-  const [attachedCopies, setAttachedCopies] = useState<Attachment[]>([]);
+  const [attachedCopies, setAttachedCopies] = useState<Attachment[]>(() => savedDraft?.attachments ?? []);
   const grants = useDraftSecretGrants(null);
   const hasContent = Boolean(prompt.trim() || grants.length || attachedCopies.length || repositories.length);
   const [attachingCopy, setAttachingCopy] = useState(false);
@@ -366,7 +366,8 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     }
   };
 
-  const canSubmit = Boolean(prompt.trim() || grants.length || attachedCopies.length);
+  const canSaveDraft = Boolean(prompt.trim() || attachedCopies.length);
+  const canSubmit = canSaveDraft || grants.length > 0;
 
   const handleSubmit = async () => {
     const trimmed = prompt.trim();
@@ -414,10 +415,11 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   };
 
   const handleSaveDraft = async () => {
-    if (draftActionBusy || !prompt.trim()) return;
+    if (draftActionBusy || !canSaveDraft) return;
     setDraftActionBusy(true);
     setDraftError(null);
     const res = await actions.saveThreadDraft({
+      attachments: attachedCopies,
       ...(repositories.length > 0 ? { repositories } : {}),
       id: savedDraft?.id ?? null,
       title: '',
@@ -941,7 +943,7 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
         <ModalFooter>
           <Button kind="danger--tertiary" disabled={draftActionBusy} data-testid="new-thread-draft-discard-btn" onClick={() => { void handleDiscardDraft(); }}>{t('newThreadDraftDiscard')}</Button>
           <Button kind="secondary" disabled={draftActionBusy} data-testid="new-thread-draft-keep-btn" onClick={handleCloseConfirm}>{t('newThreadDraftKeep')}</Button>
-          <Button kind="primary" disabled={!prompt.trim() || draftActionBusy} data-testid="new-thread-draft-save-btn" onClick={() => { void handleSaveDraft(); }}>{t('newThreadSaveDraftBtn')}</Button>
+          <Button kind="primary" disabled={!canSaveDraft || draftActionBusy} data-testid="new-thread-draft-save-btn" onClick={() => { void handleSaveDraft(); }}>{t('newThreadSaveDraftBtn')}</Button>
         </ModalFooter>
       </ComposedModal>
     </Theme>

@@ -466,6 +466,10 @@ creator membership. A member PATCH takes the address from the URL and
 color. Omitting the field preserves it. A saved new-thread draft can carry
 the same optional `spawnAgent` settings as thread creation. Saving the draft
 does not provision an agent. Validate the settings when creating the thread.
+Drafts preserve structured `attachments` from the author's private pre-thread
+stages. Return these manifests on save and bootstrap. When a thread creation
+request includes `draftId`, consume that author's matching draft in the same
+transaction as the new thread. A failed creation leaves the draft intact.
 
 For `GET /api/v1/studio/events`, sample `bootId` and `currentSeq` before the
 first bootstrap read. Connect with `?after=<bootId>:<currentSeq>`. On reconnect
@@ -1777,7 +1781,10 @@ object. Neither creates a post. Retry a submitted post under its original
 [operation identity](#44-retries-catch-up-and-partitions).
 
 **Retain.** An unused private stage expires 24 hours after the last
-successful staging, by core time. Reject a submission relying on an expired
+successful staging, by core time. A saved new-thread draft keeps its private
+stages live through garbage collection and submission. Removing a reference
+or discarding the draft restores the original expiry for any stage no longer
+in use. Reject a submission relying on an expired
 stage with 409. Keep the draft and prompt the author to stage the copy
 again. Check for an already accepted submission before checking expiry.
 When accepting a submission, atomically replace its stage with a pending

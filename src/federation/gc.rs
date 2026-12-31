@@ -67,7 +67,7 @@ fn extract_attachment_digests_from_value(val: &Value, out: &mut BTreeSet<String>
 
 /// Enumerate every SHA-256 digest reachable from core SQLite records at `now_ms`:
 /// 1. Committed post references (`blob_post_refs`, including folded posts).
-/// 2. Unexpired 24-hour private stages (`blob_stages` where `COALESCE(staged_at, created_at) + 24h > now_ms`).
+/// 2. Draft-backed or unexpired 24-hour private stages (`blob_stages` where `COALESCE(staged_at, created_at) + 24h > now_ms`).
 /// 3. Pending transfer/submission holds (`blob_pending_holds`, regardless of age).
 /// 4. Attachment manifests inside pending `thread_pending_submissions`, `peer_operations`, and `peer_outbox`.
 pub async fn enumerate_reachable_digests_tx(
@@ -89,10 +89,11 @@ pub async fn enumerate_reachable_digests_tx(
         }
     }
 
-    // 2. Unexpired 24h private stages.
+    // 2. Unexpired 24h private stages and saved draft attachments.
     let active_stages: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT sha256 FROM blob_stages
-         WHERE site_id = $1 AND COALESCE(staged_at, created_at) + $2 > $3",
+         WHERE site_id = $1 AND COALESCE(staged_at, created_at) + $2 > $3
+         UNION SELECT sha256 FROM draft_blob_stages WHERE site_id = $1",
     )
     .bind(site_id)
     .bind(BLOB_STAGE_TTL_MS)
@@ -250,7 +251,8 @@ where
 
     let expired_res = sqlx::query(
         "DELETE FROM blob_stages
-         WHERE site_id = $1 AND COALESCE(staged_at, created_at) + $2 <= $3",
+         WHERE site_id = $1 AND COALESCE(staged_at, created_at) + $2 <= $3
+           AND id NOT IN (SELECT id FROM draft_blob_stages WHERE site_id = $1)",
     )
     .bind(site_id)
     .bind(BLOB_STAGE_TTL_MS)

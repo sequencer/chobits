@@ -65,7 +65,7 @@ export interface StudioApi {
   setSidebarSearch(query: string): void;
   setTimelineFilter(filter: TimelineFilter): void; setIdentityPopover(popover: IdentityPopoverState): void;
   setSiteConsoleOpen(open: boolean): void; openNewThreadModal(defaultProjectId?: string | null): void; closeNewThreadModal(): void;
-  saveThreadDraft(input: { repositories?: ThreadRepositoryInput[]; spawnAgent?: SpawnAgentInput; id?: string | null; title: string; prompt: string; projectId: string | null; summaryAgent: string | null }): Promise<{ draftId?: string; error?: string }>;
+  saveThreadDraft(input: { attachments?: Attachment[]; repositories?: ThreadRepositoryInput[]; spawnAgent?: SpawnAgentInput; id?: string | null; title: string; prompt: string; projectId: string | null; summaryAgent: string | null }): Promise<{ draftId?: string; error?: string }>;
   deleteThreadDraft(draftId?: string): Promise<{ error?: string }>; setNewProjectModalOpen(open: boolean): void;
   selectThreadRun(threadId: string, runId: string | null): void; openRunInspector(runId: string, threadId?: string): void;
   markMentionHandled(threadId: string, postSeq: number): void; markAllMentionsHandled(watermarks?: Record<string, number>): void;

@@ -392,7 +392,8 @@ folded posts and closed threads. Other sites can discard cached bytes and
 fetch them again on demand. The site operator chooses when to run
 [garbage collection](server-spec.md#manual-garbage-collection) and how old
 a local copy must be to qualify. Core protects home copies, unexpired
-private stages and pending transfers even when they share one digest.
+private stages, saved draft attachments and pending transfers even when
+they share one digest.
 
 A request depends on the work it still needs. Core collaboration continues
 through either service's outage. A site can omit workspace when it needs
