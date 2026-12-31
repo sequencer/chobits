@@ -1899,11 +1899,11 @@ impl FederationEngine {
         let prepared = self.resolve_and_validate_direct_spawn(actor, &req).await?;
         let mut tx = self.db.begin_write().await?;
         let role = self.get_actor_thread_role_tx(&mut *tx, &tref, actor).await?;
-        if !role.is_some_and(|(_, r)| r.can_admin()) {
+        let Some((_, role)) = role.filter(|(_, r)| r.can_talk()) else {
             return Err(FedError::Forbidden(
-                "Thread admin authority required to spawn an agent".into(),
+                "Thread talk permission required to spawn an agent".into(),
             ));
-        }
+        };
         let tstatus: Option<String> = sqlx::query_scalar(
             "SELECT status FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
         )
@@ -1916,7 +1916,7 @@ impl FederationEngine {
             return Err(FedError::conflict("Cannot spawn an agent into a closed thread"));
         }
         let out = self
-            .insert_human_reservation_tx(&mut tx, &tref, actor, &prepared, true)
+            .insert_human_reservation_tx(&mut tx, &tref, actor, &prepared, role)
             .await?;
         tx.commit().await?;
         self.notify_outbox();

@@ -1403,6 +1403,11 @@ interface TurnContext:
   Claim the turn and repeat the mention. Verify a second claim without a
   prompt or worker grant. A worker denial must still prevent the claim.
   Repeat after grant expiry and verify the agent prompt returns.
+- Have a Studio speaker reserve a local agent with a borrowed slot. Verify a
+  reader cannot reserve it and another speaker can trigger it by mention.
+  Expire the creator's grant after admission. The worker must receive no
+  claim for that turn. A later mention must also fail admission until the
+  creator regains access.
 - Reserve an agent with `erza agent spawn`, verify zero worker claims occur
   before a post mentions it, then mention its returned handle in a reply and
   verify `erza thread status` shows the held run and `pending_approval`

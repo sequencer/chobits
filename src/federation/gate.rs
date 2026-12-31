@@ -349,12 +349,44 @@ impl FederationEngine {
         let (worker_decision, worker_policy_version) = self
             .evaluate_single_resource_policy_tx(tx, worker_address, requester, is_same_site)
             .await?;
-        // Only a denial on the bound worker overrides the agent decision.
+        // Mentions use the creator's slot grant only for this thread-bound agent.
+        // Recheck at both admission and claim, independent of any released wake hold.
+        let binding: Option<(String, String)> = sqlx::query_as(
+            "SELECT account_slot_id, creator_address FROM agents
+             WHERE site_id = $1 AND home_site = $1 AND agent_id = $2 AND account_slot_id <> ''",
+        )
+        .bind(self.site_id())
+        .bind(target_agent.discriminator_id())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let slot_denial = if let Some((slot_id, creator)) = binding {
+            match (
+                self.load_worker_account_row_tx(tx, &slot_id).await?,
+                Address::from_str(&creator),
+            ) {
+                (Some(slot), Ok(creator)) => {
+                    use super::account_pool::SlotAccessDecision;
+                    match self
+                        .evaluate_slot_access_tx(tx, &slot, &creator, None, Utc::now())
+                        .await?
+                    {
+                        SlotAccessDecision::Allow => None,
+                        SlotAccessDecision::Reject(reason)
+                        | SlotAccessDecision::Hold { reason, .. } => Some(reason),
+                    }
+                }
+                _ => Some("Bound account slot or creator unavailable".to_owned()),
+            }
+        } else {
+            None
+        };
+        // A worker denial or lost slot grant overrides the agent decision.
         // Admission and claim must apply exactly the same rule.
-        let decision = match (agent_decision, worker_decision) {
-            (deny @ AgentAccessDecision::Reject { .. }, _)
-            | (_, deny @ AgentAccessDecision::Reject { .. }) => deny,
-            (agent, _) => agent,
+        let decision = match (agent_decision, worker_decision, slot_denial) {
+            (deny @ AgentAccessDecision::Reject { .. }, _, _)
+            | (_, deny @ AgentAccessDecision::Reject { .. }, _) => deny,
+            (_, _, Some(reason)) => AgentAccessDecision::Reject { reason },
+            (agent, _, None) => agent,
         };
         Ok(WakeGateEvaluation {
             decision,

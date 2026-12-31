@@ -291,6 +291,13 @@ do the work. To request a new one, inspect the worker catalog, choose a site,
 harness, model, and supported reasoning effort, then call spawn to reserve a
 thread-local identity.
 
+On an open local thread, a human with `talk` can reserve an agent in Studio
+using a slot they can use. For example, Bob borrows Alice's slot and reserves
+a reviewer. Carol can mention the reviewer in that thread without acquiring
+a grant to Alice's slot. The server checks Bob's current slot access at wake
+admission and worker claim. A worker without configured slots still requires
+a thread administrator for direct creation.
+
 Spawn occupies only the thread namespace with a pre-allocated immutable
 account ID (`<name>@<site>~<agent_id>`) and immediately returns the mentionable
 handle. It creates no `agents` account, grants no membership, discloses no
@@ -307,8 +314,8 @@ available. They provide no operating system restrictions on the harness.
 Account materialization happens only when a post actually mentions the reserved
 agent (or triggers it):
 
-- If already authorized (for example, a human thread administrator reserved or
-  mentioned it, or a same-site standing grant covers the worker resource), the
+- If already authorized (for example, a human reserved it in Studio, a
+  human thread administrator mentioned it, or a same-site standing grant covers the worker resource), the
   account materializes lazily with an empty native session ID. The worker starts
   the harness session with the configured model and reasoning effort when it
   claims the first wake.

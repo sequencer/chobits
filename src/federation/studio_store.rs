@@ -1472,7 +1472,7 @@ impl FederationEngine {
 
         // Reserve optional `spawnAgent` atomically BEFORE the opening post so mentions materialize it lazily (R14).
         if let Some(ref prepared) = prepared_spawn {
-            self.insert_human_reservation_tx(&mut tx, &tref, actor, prepared, true)
+            self.insert_human_reservation_tx(&mut tx, &tref, actor, prepared, ThreadRole::Creator)
                 .await?;
         }
 
@@ -7264,7 +7264,7 @@ impl FederationEngine {
         tref: &ThreadRef,
         actor: &Actor,
         prepared: &crate::federation::studio_extras::PreparedDirectSpawn,
-        append_revision: bool,
+        role: ThreadRole,
     ) -> FedResult<Value> {
         let active_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM thread_agent_reservations
@@ -7299,6 +7299,12 @@ impl FederationEngine {
                 Utc::now(),
             )
             .await?;
+        // Slotless workers use the site's default credentials. Preserve their admin-only path.
+        if selected_slot.is_none() && !role.can_admin() {
+            return Err(FedError::Forbidden(
+                "An authorized account slot is required to spawn as a speaker".into(),
+            ));
+        }
         let bound_slot_id = selected_slot
             .as_ref()
             .map(|s| s.slot_id.clone())
@@ -7364,7 +7370,7 @@ impl FederationEngine {
         .execute(&mut **tx)
         .await?;
 
-        if append_revision && tref.home_site == self.site_id() {
+        if tref.home_site == self.site_id() {
             if let Some(eff) = self.build_reservation_effect_tx(&mut **tx, tref, &res_id).await? {
                 self.append_home_revision_tx(&mut **tx, tref, vec![eff], &[])
                     .await?;

@@ -537,7 +537,7 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
         .ensure_human_user("idp", "sub-alice", "alice", "Alice")
         .await
         .unwrap();
-    let _bob = engine
+    let bob = engine
         .ensure_human_user("idp", "sub-bob", "bob", "Bob")
         .await
         .unwrap();
@@ -545,7 +545,7 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
         .ensure_human_user("idp", "sub-carol", "carol", "Carol")
         .await
         .unwrap();
-    let _dave = engine
+    let dave = engine
         .ensure_human_user("idp", "sub-dave", "dave", "Dave")
         .await
         .unwrap();
@@ -677,7 +677,79 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
         .unwrap();
     assert_eq!(approve_resp.status(), StatusCode::OK);
 
-    // Bob can now spawn on Alice's slot!
+    // The borrow grant cannot replace thread talk permission.
+    sqlx::query(
+        "INSERT INTO thread_memberships
+         (membership_id, site_id, home_site, thread_id, member_address, member_site,
+          member_account_id, member_kind, role, created_at, updated_at)
+         VALUES ($1, $2, $2, $3, $4, $2, $5, 'human', 'read', datetime('now'), datetime('now'))",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(engine.site_id())
+    .bind(&thread_dave)
+    .bind(bob.address.as_canonical())
+    .bind(bob.address.discriminator_id())
+    .execute(engine.db.pool())
+    .await
+    .unwrap();
+    let spawn = || {
+        http.post(format!("{url}/api/v1/studio/agents"))
+            .header("x-auth-issuer", "idp")
+            .header("x-auth-subject", "sub-bob")
+            .json(&json!({
+                "threadId": thread_dave,
+                "name": "bob-speaker",
+                "workerAddress": worker_addr.as_canonical(),
+                "accountSlotId": slot_id,
+            }))
+    };
+    assert_eq!(
+        spawn().send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query(
+        "UPDATE thread_memberships SET role = 'talk' WHERE thread_id = $1 AND member_address = $2",
+    )
+    .bind(&thread_dave)
+    .bind(bob.address.as_canonical())
+    .execute(engine.db.pool())
+    .await
+    .unwrap();
+    let agent: Value = spawn()
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Dave has no slot grant. His mention can use Bob's agent, even on first use.
+    engine
+        .submit_studio_post(
+            &dave,
+            &thread_dave,
+            SubmitPostReq {
+                body: Some(format!("@{} review", agent["address"].as_str().unwrap())),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    engine.admit_all_waiting_wakes().await.unwrap();
+    let turn_status = || async {
+        sqlx::query_scalar::<_, String>("SELECT status FROM turns WHERE thread_id = $1")
+            .bind(&thread_dave)
+            .fetch_one(engine.db.pool())
+            .await
+            .unwrap()
+    };
+    assert_eq!(turn_status().await, "queued");
+
+    // Bob can also spawn in his own thread.
     let bob_spawn_ok = http
         .post(format!("{url}/api/v1/studio/agents"))
         .header("x-auth-issuer", "idp")
@@ -692,6 +764,67 @@ async fn four_tier_local_policies_teams_and_borrow_holds() {
         .await
         .unwrap();
     assert_eq!(bob_spawn_ok.status(), StatusCode::OK);
+
+    // Expiry between admission and claim must invalidate the queued turn.
+    sqlx::query(
+        "UPDATE resource_shares SET expires_at = '2000-01-01T00:00:00Z' WHERE grantee_address = $1",
+    )
+    .bind(bob.address.as_canonical())
+    .execute(engine.db.pool())
+    .await
+    .unwrap();
+    let claim = http
+        .post(format!("{url}/worker/v1/claim"))
+        .bearer_auth(WORKER_TOKEN)
+        .json(&ClaimTurnRequest {
+            worker_id: "chobits-codex".into(),
+            worker_instance_id: Uuid::new_v4(),
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 100,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(claim.status(), StatusCode::NO_CONTENT);
+    assert_eq!(turn_status().await, "cancelled");
+
+    let run_status: String =
+        sqlx::query_scalar("SELECT status FROM thread_runs WHERE thread_id = $1")
+            .bind(&thread_dave)
+            .fetch_one(engine.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(run_status, "cancelled");
+
+    // Further mentions cannot enqueue work under an expired grant.
+    engine
+        .submit_studio_post(
+            &dave,
+            &thread_dave,
+            SubmitPostReq {
+                body: Some(format!("@{} retry", agent["address"].as_str().unwrap())),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    engine.admit_all_waiting_wakes().await.unwrap();
+    let rejected: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thread_wakes WHERE thread_id = $1 AND status = 'rejected'",
+    )
+    .bind(&thread_dave)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(rejected, 2);
+    assert_eq!(
+        spawn().send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
 
     // Tier 3: allow_team -> Alice creates team with Carol -> Carol is allowed, Dave is rejected/held on borrow.
     let team: Value = http

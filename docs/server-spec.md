@@ -844,7 +844,7 @@ unified Execution Gate hold.
 | `GET /agent/workers` | An active agent reads the catalog for its thread. Return 200 and an array. |
 | `POST /agent/spawn` | An ordinary writable attempt reserves an agent identity in this thread. Return 201 and the reservation record (including `address` and `handle`). |
 | `GET /agent/thread/status` | An active agent reads active/recent runs and reservations in this thread. Return 200. |
-| `POST /studio/agents` | A human thread admin reserves an agent identity in this thread (`status: "reserved"`). |
+| `POST /studio/agents` | A human with `talk` and an authorized account slot reserves an agent identity in this thread (`status: "reserved"`). |
 | `POST /gate/holds/{hold_id}/decision` | An authorized human releases or rejects a unified Execution Gate hold (including `resource_kind: "spawn"` holds with optional `model`, `reasoningEffort`, `permissionCeiling`, `name` overrides). |
 
 Derive the requester, ThreadRef, membership, triggering post, and source wake
@@ -948,8 +948,8 @@ available model IDs when the local catalog is known.
    immediately so the caller can mention it or edit/delete it before first use.
 4. On post commit, resolve mentions and `auto` trigger policies across active
    `thread_memberships` and active `thread_agent_reservations`.
-   - **Auto-materialize** when the reservation was created by a human thread
-     admin, the post author is a human thread admin, or (same-site only) an
+   - **Auto-materialize** when the reservation was created by a human in
+     Studio, the post author is a human thread admin, or (same-site only) an
      active standing `resource_shares` grant covers `(worker_address, author)`.
      For a local target, atomically insert `agents` (empty `session_id`) and
      `thread_memberships` (`active = 1`), mark the reservation `materialized`,
@@ -2050,8 +2050,14 @@ return `{"suffix":null}`. Accepting a suggestion edits the draft and never
 publishes a post.
 
 Studio direct creation uses `POST /studio/agents` with the local route
-`threadId` and the exact local `workerAddress`. Human thread administrators
-can use this route for an open, locally hosted thread. Agent configuration
+`threadId` and the exact local `workerAddress`. Require effective `talk` or
+higher on an open, locally hosted thread. Validate the explicit slot or select
+an authorized slot automatically for the caller. A pending borrow request
+does not qualify. Only thread administrators can use a slotless worker.
+Other speakers can mention the resulting agent in that thread without
+receiving a slot grant. For local slot-bound agents, recheck the creator's
+current slot access at wake admission and claim. Reject new work and cancel
+unclaimed turns when access lapses, even after a wake approval. Agent configuration
 updates use `PATCH /studio/agents/{address}` with any of `name`,
 `displayName`, `model`, `reasoningEffort`, and `sandboxMode`. Reject
 unknown settings and invalid combinations atomically. Model, effort,

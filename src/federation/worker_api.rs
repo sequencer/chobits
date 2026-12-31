@@ -2391,17 +2391,18 @@ impl FederationEngine {
                         &snapshot.permission_auth.requester,
                     )
                     .await?;
-                if matches!(eval.decision, AgentAccessDecision::Reject { .. }) {
+                if let AgentAccessDecision::Reject { reason } = &eval.decision {
                     sqlx::query(
-                        "UPDATE turns SET status = 'cancelled', outcome_summary = 'Policy rejected before claim',
+                        "UPDATE turns SET status = 'cancelled', outcome_summary = $3,
                              finished_at = $2, updated_at = $2 WHERE id = $1",
                     )
                     .bind(turn_id.hyphenated().to_string())
                     .bind(now_ms)
+                    .bind(reason)
                     .execute(&mut *tx)
                     .await?;
                     sqlx::query(
-                        "UPDATE thread_wakes SET status = 'rejected', updated_at = $5
+                        "UPDATE thread_wakes SET status = 'rejected', updated_at = $5, final_summary = $6
                          WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
                     )
                     .bind(self.site_id())
@@ -2409,6 +2410,19 @@ impl FederationEngine {
                     .bind(&thread.thread_id)
                     .bind(&wake_id_str)
                     .bind(now_ms)
+                    .bind(reason)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE thread_runs SET status = 'cancelled', summary = $5, finished_at = $6
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&wake_id_str)
+                    .bind(reason)
+                    .bind(now_iso())
                     .execute(&mut *tx)
                     .await?;
                     if wake_mode == "fuse_draft"
