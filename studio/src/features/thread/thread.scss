@@ -967,14 +967,11 @@
 
   .cb-composer-restore-island {
     inline-size: 100%;
-    max-inline-size: 50rem;
-    padding-inline: $spacing-04;
-    @container gl-center (max-width: 24rem) { padding-inline: $spacing-03; }
-    @container gl-center (min-width: 34rem) { padding-inline: $spacing-06; }
-    @container gl-center (min-width: 48rem) { padding-inline: clamp(2rem, 5cqi, 4rem); }
+    // Reserve matching space on both sides so navigation never shifts the centered group.
+    padding-inline: calc(2.5rem + #{$spacing-03});
   }
 
-  .dl-avatar-col { align-self: center; padding: 0; margin-inline-end: $spacing-05; }
+  .dl-avatar-col { align-self: center; padding: 0; }
 
   .cb-composer-restore-btn, .cb-composer-jump-btn {
     block-size: 2.5rem;
@@ -982,15 +979,17 @@
     border: none;
     border-radius: 0;
     box-shadow: none;
-    background: var(--cds-layer-01);
+    background: transparent;
     backdrop-filter: none;
-    &:hover { background: var(--cds-layer-hover-01); }
-    &:active { background: var(--cds-layer-active-01); transform: none; }
+    &:hover { background: var(--cds-background-hover); }
+    &:active { background: var(--cds-background-active); transform: none; }
   }
   .cb-composer-restore-btn {
     @include type.type-style('body-compact-01');
-    flex: 1;
-    max-inline-size: 19.75rem;
+    max-inline-size: 9.875rem;
+    padding-inline: $spacing-03;
+    &:has(.cb-composer-restore-dot) { padding-inline-end: $spacing-05; }
+    border-radius: $spacing-02;
     min-inline-size: 0;
     justify-content: flex-start;
     cursor: text;
@@ -1004,16 +1003,15 @@
     .has-draft { color: var(--cds-text-primary); }
   }
   .cb-composer-jump-slot {
-    flex-shrink: 0;
+    position: absolute;
+    inset-inline-end: $spacing-03;
     margin-inline-start: 0;
     &:not(.is-hidden) { inline-size: 2.5rem; }
   }
   .cb-composer-jump-btn {
     inline-size: 2.5rem;
-    border-inline-start: 1px solid var(--cds-border-subtle-01);
-    background: var(--cds-background);
-    &:hover { background: var(--cds-background-hover); }
-    &:active { background: var(--cds-background-active); }
+    color: var(--cds-link-primary);
+    border-radius: $spacing-02;
   }
 }
 

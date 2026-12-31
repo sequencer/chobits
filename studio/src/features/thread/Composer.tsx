@@ -601,7 +601,7 @@ export const Composer = memo(function Composer({ thread, navigation }: ComposerP
           {isMobile ? (
             <><ChevronUp size={16} aria-hidden="true" />{t('restoreComposerBtn')}</>
           ) : (
-            <span className={draft.trim() ? 'has-draft' : undefined}>{draft.trim() || placeholderText}</span>
+            <span className={draft.trim() ? 'has-draft' : undefined}>{draft.trim() || t('collapsedComposerPlaceholder')}</span>
           )}
         </button>
         <div

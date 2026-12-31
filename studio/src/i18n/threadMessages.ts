@@ -112,6 +112,7 @@ export const THREAD_MESSAGES = definePairs({
   composerHintBefore: ["支持 Markdown、", "Supports Markdown, "], composerHintMiddle: [" 跨站路由，按 ", " routing, and "],
   composerHintAfter: [" 发送。", " to send."], sendMessage: ["发送消息", "Send message"],
   restoreComposerBtn: ["展开", "Expand"],
+  collapsedComposerPlaceholder: ["输入消息...", "Write a message..."],
   restoreComposerDraftBtn: ["继续输入", "Resume draft"],
   restoreComposerHint: ["展开输入框", "Expand message input"],
   scrollToTopBtn: ["回到顶部", "Scroll to top"],
