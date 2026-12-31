@@ -1837,6 +1837,33 @@ manifest in that scope refreshes the stage. Peer fetches instead satisfy
 an existing publication or pending transfer. Never infer local presence
 from a synchronized manifest alone.
 
+**Resource observations.** Babylon includes the consumed grant's non-secret
+`grantId` in the stage callback. In the same transaction as the stage, Core
+appends a `user_resource_events` row for a human Studio upload. The source
+is `studio_upload`, the source ID is the grant ID, the resource ID is the
+verified digest, and `upload_bytes` measures verified content length in bytes.
+Time is the Core commit timestamp in Unix milliseconds. A repeated callback
+for that grant and digest records one observation. A new upload grant records
+another, even for identical content. Agent uploads and peer transfers produce
+no such observation. Existing data has no reliable grant history to backfill.
+
+New producers use a stable operation ID within their site and source type,
+one row per metric and resource, and a nonnegative integer in the metric's
+native unit. Record raw measurements independently of quotas and pricing.
+
+The Blob module’s `user_blob_usage` query lists distinct local digests observed
+for each user with a live private stage, draft-backed stage or published
+attachment on that user's own post. Sum `size_bytes` per site and user for
+current logical storage. Expiration and release leave upload history intact.
+Internal transfer holds and physical deduplication do not determine user usage.
+
+**Upgrade order for grant IDs.** Pause new uploads and drain in-flight
+stage callbacks. Upgrade all Babylon instances first, then Core, and resume
+uploads once both run the same release. The previous Core ignores the extra
+`grantId` and records no observations. The new Core requires it and rejects
+callbacks from older Babylon instances. For rollback, drain uploads again
+and revert Core before Babylon. Keep the resource event table intact.
+
 **Retry.** If the upload or its acknowledgment fails, keep the draft.
 The client can request a new grant and send the selected bytes again
 from the start. Never resume a partial stream or silently reread a changed

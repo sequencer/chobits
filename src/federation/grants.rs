@@ -14,6 +14,7 @@ use crate::federation::blobs::{guess_media_type, sanitize_attachment_name, valid
 use crate::federation::crypto::sha256_hex;
 use crate::federation::db::dt_to_ms;
 use crate::federation::gc::is_site_gc_active;
+use crate::federation::resource_usage::{self, Observation};
 use crate::federation::service_boundaries::ServiceReadyState;
 use crate::federation::types::{Actor, Address, FedError, FedResult, ThreadRef, new_uuid_v4};
 use crate::federation::worker_api::AttemptTokenContext;
@@ -1374,6 +1375,27 @@ pub async fn commit_blob_stage_callback(
         .bind(req.base_commit.as_deref())
         .bind(now_ms)
         .execute(&mut *tx)
+        .await?;
+    }
+    // Record verified Studio uploads in the stage transaction. A fresh grant
+    // for identical content is a new upload, even when the stage was refreshed.
+    if req.is_human
+        && req.attempt_id.is_none()
+        && let Some(user_id) = req.user_id
+    {
+        resource_usage::record(
+            &mut tx,
+            Observation {
+                site_id: engine.site_id(),
+                user_id,
+                source_type: super::blobs::STUDIO_UPLOAD,
+                source_id: &req.grant_id,
+                metric: super::blobs::UPLOAD_BYTES,
+                resource_id: &sha,
+                quantity: req.size_bytes as i64,
+                created_at: now_ms,
+            },
+        )
         .await?;
     }
     tx.commit().await?;

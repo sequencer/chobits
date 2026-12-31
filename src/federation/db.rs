@@ -579,6 +579,11 @@ impl FedDb {
             .await
             .context("Applying sql/010_post_edits.sql")?;
 
+        sqlx::raw_sql(include_str!("../../sql/011_resource_events.sql"))
+            .execute(&mut *tx)
+            .await
+            .context("Applying sql/011_resource_events.sql")?;
+
         let wake_has_edit_seq: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('thread_wakes') WHERE name = 'trigger_edit_seq')",
         )
@@ -732,6 +737,56 @@ mod tests {
             ("waiting".into(), "waiting".into(), "released".into()),
             ("held".into(), "held".into(), "pending".into()),
         ]);
+    }
+
+    #[tokio::test]
+    async fn studio_upload_history_survives_logical_storage_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = FedDb::open(dir.path().join("usage.db").to_str().unwrap())
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            r#"INSERT INTO users(id, site_id, issuer, subject, name, address, display_name)
+               VALUES ('a','s','i','a','a','Alice','Alice'), ('b','s','i','b','b','Bob','Bob');
+               INSERT INTO blobs(site_id,sha256,media_type,size_bytes) VALUES ('s','digest','text/plain',42);
+               INSERT INTO user_resource_events VALUES
+                 ('s','a','studio_upload','1','upload_bytes','digest',42,1),
+                 ('s','a','studio_upload','2','upload_bytes','digest',42,2),
+                 ('s','b','studio_upload','3','upload_bytes','digest',42,3);
+               INSERT INTO blob_stages(id,site_id,home_site,thread_id,actor_address,sha256,name,media_type,size_bytes,staged_at)
+               VALUES ('a','s','s','','alice','digest','x','text/plain',42,1),
+                      ('b','s','s','','bob','digest','x','text/plain',42,1);
+               INSERT INTO user_thread_drafts(id,site_id,viewer_address,updated_at,attachments_json)
+               VALUES ('draft','s','alice','now','[{"sha256":"digest"}]');
+               INSERT INTO thread_posts(site_id,home_site,thread_id,seq,author,body,created_at)
+               VALUES ('s','s','t',1,'bob','','now');
+               INSERT INTO blob_post_refs(site_id,home_site,thread_id,post_seq,sha256)
+               VALUES ('s','s','t',1,'digest');"#,
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let holdings = |user| crate::federation::blobs::user_blob_usage(db.pool(), "s", user);
+        let expected = vec![("digest".to_owned(), 42)];
+        assert_eq!(holdings("a").await.unwrap(), expected);
+        assert_eq!(holdings("b").await.unwrap(), expected);
+        sqlx::query("DELETE FROM user_thread_drafts")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(holdings("a").await.unwrap().is_empty());
+        assert_eq!(holdings("b").await.unwrap(), expected);
+        sqlx::query("DELETE FROM blob_post_refs")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(holdings("b").await.unwrap().is_empty());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_resource_events")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 3);
     }
 
     #[tokio::test]

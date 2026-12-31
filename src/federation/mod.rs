@@ -24,6 +24,7 @@ pub mod studio_extras;
 pub mod studio_store;
 mod project_dashboard;
 pub mod repositories;
+mod resource_usage;
 mod thread_secrets;
 pub mod thread_sync;
 pub mod worker_api;

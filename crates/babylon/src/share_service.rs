@@ -681,6 +681,7 @@ async fn share_ingress_upload_blob(
     let manifest = state
         .core
         .commit_blob_stage(CommitBlobStageRequest {
+            grant_id: grant.grant_id,
             actor_address: grant.actor_address,
             is_human: grant.is_human,
             user_id: grant.user_id,

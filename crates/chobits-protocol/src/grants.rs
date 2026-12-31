@@ -75,6 +75,8 @@ pub struct VerifiedGrant {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitBlobStageRequest {
+    /// Non-secret ID of the consumed single-use upload grant.
+    pub grant_id: String,
     pub actor_address: String,
     pub is_human: bool,
     pub user_id: Option<Uuid>,

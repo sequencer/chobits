@@ -34,7 +34,9 @@ use babylon::share_service::{
     LocalShareService, ShareIngressState, SharePeerIngressState, share_ingress_router,
     share_peer_router,
 };
+use chobits::federation::blobs::user_blob_usage;
 use chobits::federation::crypto::sha256_hex;
+use chobits::federation::grants::{CommitBlobStageRequest, commit_blob_stage_callback};
 use chobits::federation::http::{auth_gateway_routes, peer_routes, worker_agent_routes};
 use chobits::federation::internal_rpc::{
     HttpShareClient, HttpWorkspaceClient, InternalCoreCallbackClient, InternalRpcBudgets,
@@ -679,6 +681,28 @@ async fn zero_share_calls_direct_grants_files_import_and_outage_matrix() {
         .unwrap();
     assert!(matches!(upload_replay.status().as_u16(), 401 | 403));
 
+    let observations: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT user_id, quantity FROM user_resource_events
+         WHERE site_id = 'split-site' AND source_type = 'studio_upload'
+           AND metric = 'upload_bytes' AND resource_id = $1",
+    )
+    .bind(&patch_sha)
+    .fetch_all(site.engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        observations,
+        vec![(alice.user_id.unwrap().to_string(), patch_bytes.len() as i64)]
+    );
+    let held = user_blob_usage(
+        site.engine.db.pool(),
+        "split-site",
+        &alice.user_id.unwrap().to_string(),
+    )
+    .await
+    .unwrap();
+    assert!(held.contains(&(patch_sha.clone(), patch_bytes.len() as i64)));
+
     // Download the staged/published artifact directly from Babylon using a Babylon read grant.
     let dl_grant: Value = request_studio_grant(
         &http,
@@ -1263,4 +1287,47 @@ async fn disabled_workspace_and_share_peer_spiffe_identity_isolation() {
         serve_axum_with_spiffe_mtls,
         share_peer_router,
     );
+}
+
+#[tokio::test]
+async fn stage_callback_retries_and_distinct_uploads_of_identical_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = spawn_split_site(tmp.path(), "split-site").await;
+    let alice = site
+        .engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let mut request = CommitBlobStageRequest {
+        grant_id: "first".into(),
+        actor_address: alice.address.as_canonical(),
+        is_human: true,
+        user_id: alice.user_id,
+        attempt_id: None,
+        thread: None,
+        sha256: sha256_hex(b"abc"),
+        name: "a.txt".into(),
+        media_type: "text/plain".into(),
+        size_bytes: 3,
+        format: None,
+        file_count: None,
+        base_commit: None,
+    };
+    let pool = site.engine.db.pool();
+    for (grant, expected) in [("first", 1), ("first", 1), ("second", 2)] {
+        request.grant_id = grant.into();
+        commit_blob_stage_callback(&site.engine, request.clone())
+            .await
+            .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_resource_events")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(count, expected);
+        let held = user_blob_usage(pool, "split-site", &alice.user_id.unwrap().to_string())
+            .await
+            .unwrap();
+        assert_eq!(held, vec![(request.sha256.clone(), 3)]);
+    }
+    site.abort_all();
 }

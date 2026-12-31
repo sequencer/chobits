@@ -3,6 +3,50 @@ use crate::federation::types::{Address, FedResult, SignedThreadOp};
 pub use chobits_protocol::blobs::*;
 use sqlx::{Row, SqlitePool};
 use std::str::FromStr;
+
+pub(super) const STUDIO_UPLOAD: &str = "studio_upload";
+pub(super) const UPLOAD_BYTES: &str = "upload_bytes";
+
+/// Locally present Studio uploads retained by this user's stages or posts.
+/// Return each digest and byte length once, even across multiple grants.
+pub async fn user_blob_usage(
+    pool: &SqlitePool,
+    site_id: &str,
+    user_id: &str,
+) -> FedResult<Vec<(String, i64)>> {
+    Ok(sqlx::query_as(
+        "SELECT DISTINCT e.resource_id, b.size_bytes
+         FROM user_resource_events e
+         JOIN users u ON u.site_id = e.site_id AND u.id = e.user_id
+         JOIN blobs b ON b.site_id = e.site_id AND b.sha256 = e.resource_id
+         WHERE e.site_id = $1 AND e.user_id = $2 AND e.source_type = $3 AND e.metric = $4
+         AND (
+             EXISTS (
+                 SELECT 1 FROM blob_stages s
+                 WHERE s.site_id = e.site_id AND s.sha256 = e.resource_id
+                   AND lower(s.actor_address) = lower(u.address)
+                   AND (COALESCE(s.staged_at, s.created_at) + $5 > $6
+                        OR EXISTS (SELECT 1 FROM draft_blob_stages d WHERE d.id = s.id))
+             )
+             OR EXISTS (
+                 SELECT 1 FROM blob_post_refs r
+                 JOIN thread_posts p ON p.site_id = r.site_id AND p.home_site = r.home_site
+                     AND p.thread_id = r.thread_id AND p.seq = r.post_seq
+                 WHERE r.site_id = e.site_id AND r.sha256 = e.resource_id
+                   AND lower(p.author) = lower(u.address)
+             )
+         )",
+    )
+    .bind(site_id)
+    .bind(user_id)
+    .bind(STUDIO_UPLOAD)
+    .bind(UPLOAD_BYTES)
+    .bind(BLOB_STAGE_TTL_MS)
+    .bind(chrono::Utc::now().timestamp_millis())
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Renewal duration (5 minutes) applied to an authorized expired `blob_transfer_grants` row.
 const BLOB_TRANSFER_GRANT_RENEWAL_MS: i64 = 300_000;
 
