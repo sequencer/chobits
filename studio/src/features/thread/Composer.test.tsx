@@ -708,7 +708,8 @@ async function setViewportWidth(width: number) {
   });
 }
 
-async function mountMobileComposerShell(initialWidth: number) {
+async function mountMobileComposerShell(initialWidth: number, hasNewer = false) {
+  const jumpLatest = vi.fn();
   await setViewportWidth(initialWidth);
   vi.spyOn(api, 'completeWordPrediction').mockResolvedValue({ suffix: null, confidence: 0 });
   const scrollState = { scrollHeight: 2800, clientHeight: 700, scrollTop: 2100 };
@@ -756,7 +757,7 @@ async function mountMobileComposerShell(initialWidth: number) {
         >
           chain
         </button>
-        <Composer thread={thread} />
+        <Composer thread={thread} navigation={{ hasNewer, jumpLatest }} />
         <Draft />
       </div>
     );
@@ -783,8 +784,8 @@ async function mountMobileComposerShell(initialWidth: number) {
   const wrap = () => container.querySelector<HTMLElement>('.dl-composer-wrap')!;
   const inner = () => container.querySelector<HTMLElement>('.cb-composer-inner')!;
   const restoreBtn = () => container.querySelector<HTMLButtonElement>('[data-testid="composer-restore-btn"]')!;
-  const scrollTopBtn = () => container.querySelector<HTMLButtonElement>('[data-testid="composer-scroll-top-btn"]')!;
-  const scrollTopSlot = () => container.querySelector<HTMLElement>('.cb-composer-scroll-top-slot')!;
+  const jumpBtn = () => container.querySelector<HTMLButtonElement>('[data-testid="composer-jump-btn"]')!;
+  const jumpSlot = () => container.querySelector<HTMLElement>('.cb-composer-jump-slot')!;
   const textarea = () => container.querySelector<HTMLTextAreaElement>('[data-composer-input]')!;
 
   const scrollToPos = async (nextTop: number) => {
@@ -794,7 +795,7 @@ async function mountMobileComposerShell(initialWidth: number) {
     });
   };
 
-  return { scroller, center, wrap, inner, restoreBtn, scrollTopBtn, scrollTopSlot, textarea, scrollState, scrollToPos, scrollToSpy };
+  return { jumpLatest, scroller, center, wrap, inner, restoreBtn, jumpBtn, jumpSlot, textarea, scrollState, scrollToPos, scrollToSpy };
 }
 
 it('auto-collapses the composer on large mobile scroll, restores via button, and re-opens/focuses on repeated reply to the same post', async () => {
@@ -1128,16 +1129,16 @@ it('consumes composer focus requests once across thread switches while still foc
   expect(document.activeElement).not.toBe(textarea());
 });
 
-it('shows a circular scroll-to-top button beside the collapsed mobile composer pill, jumps to top without expanding, and tucks away at the top', async () => {
+it('follows manual direction and reverses the collapsed composer button at the top and live bottom', async () => {
   const prevWidth = window.innerWidth;
   try {
-    const { scroller, wrap, restoreBtn, scrollTopBtn, scrollTopSlot, scrollState, scrollToPos, scrollToSpy } =
+    const { textarea, scroller, wrap, restoreBtn, jumpBtn, jumpSlot, scrollState, scrollToPos, scrollToSpy } =
       await mountMobileComposerShell(390);
 
     // While expanded, both island controls are non-tabbable.
     expect(restoreBtn().tabIndex).toBe(-1);
-    expect(scrollTopBtn().tabIndex).toBe(-1);
-    expect(scrollTopSlot().classList.contains('is-hidden')).toBe(true);
+    expect(jumpBtn().tabIndex).toBe(-1);
+    expect(jumpSlot().classList.contains('is-hidden')).toBe(true);
 
     // Programmatic scroll-to-top (e.g. from double-clicking Topbar) while expanded must not collapse composer.
     await act(async () => {
@@ -1146,41 +1147,92 @@ it('shows a circular scroll-to-top button beside the collapsed mobile composer p
     expect(scrollState.scrollTop).toBe(0);
     expect(wrap().classList.contains('is-mobile-collapsed')).toBe(false);
 
-    // Scroll down far enough to collapse the composer into the Dynamic Island pill + scroll-top circle.
+    // Preserve direction on the very frame that collapses the composer.
     await scrollToPos(320);
     expect(wrap().classList.contains('is-mobile-collapsed')).toBe(true);
     expect(container.querySelector('.cb-composer-restore-island')).not.toBeNull();
     expect(restoreBtn().tabIndex).toBe(0);
-    expect(scrollTopBtn().tabIndex).toBe(0);
-    expect(scrollTopBtn().getAttribute('aria-label')).toBe('回到顶部');
-    expect(scrollTopSlot().classList.contains('is-hidden')).toBe(false);
-    expect(scrollTopSlot().getAttribute('aria-hidden')).toBe('false');
+    expect(jumpBtn().tabIndex).toBe(0);
+    expect(jumpBtn().getAttribute('aria-label')).toBe('跳至最新');
+    await scrollToPos(315);
+    expect(jumpBtn().dataset.destination).toBe('latest');
+    await scrollToPos(310);
+    expect(jumpBtn().getAttribute('aria-label')).toBe('回到顶部');
+    await scrollToPos(340);
+    expect(jumpBtn().dataset.destination).toBe('latest');
+    await scrollToPos(300);
+    expect(jumpBtn().dataset.destination).toBe('top');
+    expect(jumpSlot().classList.contains('is-hidden')).toBe(false);
+    expect(jumpSlot().getAttribute('aria-hidden')).toBe('false');
 
     // Clicking the circular scroll-to-top button smoothly jumps to top: 0 and keeps the composer collapsed.
     scrollToSpy.mockClear();
     await act(async () => {
-      scrollTopBtn().click();
+      jumpBtn().click();
     });
     expect(scrollToSpy).toHaveBeenCalledWith({ top: 0, behavior: 'smooth' }, undefined);
     expect(scrollState.scrollTop).toBe(0);
     expect(wrap().classList.contains('is-mobile-collapsed')).toBe(true);
-    expect(scrollTopSlot().classList.contains('is-hidden')).toBe(true);
-    expect(scrollTopSlot().getAttribute('aria-hidden')).toBe('true');
-    expect(scrollTopBtn().tabIndex).toBe(-1);
+    expect(jumpSlot().getAttribute('aria-hidden')).toBe('false');
+    expect(jumpBtn().tabIndex).toBe(0);
     expect(restoreBtn().tabIndex).toBe(0);
-
-    // Scrolling back down while still collapsed re-surfaces the circular scroll-to-top button.
-    await scrollToPos(120);
+    expect(jumpBtn().getAttribute('aria-label')).toBe('跳至最新');
+    // Reaching the live bottom manually leaves the composer collapsed.
+    await scrollToPos(2100);
     expect(wrap().classList.contains('is-mobile-collapsed')).toBe(true);
-    expect(scrollTopSlot().classList.contains('is-hidden')).toBe(false);
-    expect(scrollTopBtn().tabIndex).toBe(0);
+    expect(document.activeElement).not.toBe(textarea());
+    expect(jumpBtn().dataset.destination).toBe('top');
+    scrollState.scrollHeight = scrollState.clientHeight;
+    await scrollToPos(0);
+    expect(jumpBtn().tabIndex).toBe(-1);
+    scrollState.scrollHeight = 2800;
+    await scrollToPos(120);
+    expect(jumpBtn().tabIndex).toBe(0);
 
     // Entering chain mode hides both controls.
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[data-testid="trigger-chain-mode"]')!.click();
     });
     expect(restoreBtn().tabIndex).toBe(-1);
-    expect(scrollTopBtn().tabIndex).toBe(-1);
+    expect(jumpBtn().tabIndex).toBe(-1);
+  } finally {
+    await setViewportWidth(prevWidth);
+  }
+});
+
+it('expands without focusing the input when tapping jump to latest', async () => {
+  const prevWidth = window.innerWidth;
+  try {
+    const { wrap, inner, textarea, jumpBtn, jumpLatest, scrollToPos } = await mountMobileComposerShell(390);
+    await scrollToPos(0);
+    expect(jumpBtn().dataset.destination).toBe('latest');
+    await act(async () => {
+      jumpBtn().dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+    });
+    expect(jumpLatest).toHaveBeenCalledTimes(1);
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(false);
+    expect(inner().hasAttribute('inert')).toBe(false);
+    expect(document.activeElement).not.toBe(textarea());
+    expect(jumpBtn().tabIndex).toBe(-1);
+  } finally {
+    await setViewportWidth(prevWidth);
+  }
+});
+
+it('restores keyboard focus when jumping to the latest messages from a historical window', async () => {
+  const prevWidth = window.innerWidth;
+  try {
+    const { jumpBtn, jumpLatest, scrollToPos, scrollState, textarea, wrap } = await mountMobileComposerShell(390, true);
+    await scrollToPos(1600);
+    await scrollToPos(2100);
+    expect(jumpBtn().dataset.destination).toBe('latest');
+    scrollState.scrollHeight = scrollState.clientHeight;
+    await scrollToPos(0);
+    expect(jumpBtn().tabIndex).toBe(0);
+    await act(async () => { jumpBtn().click(); });
+    expect(wrap().classList.contains('is-mobile-collapsed')).toBe(false);
+    expect(document.activeElement).toBe(textarea());
+    expect(jumpLatest).toHaveBeenCalledTimes(1);
   } finally {
     await setViewportWidth(prevWidth);
   }

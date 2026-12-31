@@ -853,7 +853,7 @@
         visibility 0ms linear 0ms;
     }
     .cb-composer-restore-btn,
-    .cb-composer-scroll-top-slot:not(.is-hidden) .cb-composer-scroll-top-btn { pointer-events: auto; }
+    .cb-composer-jump-slot:not(.is-hidden) .cb-composer-jump-btn { pointer-events: auto; }
   }
 }
 
@@ -954,7 +954,7 @@
   border-radius: 999px;
 }
 
-.cb-composer-scroll-top-slot {
+.cb-composer-jump-slot {
   position: relative;
   z-index: 0;
   display: inline-flex;
@@ -988,8 +988,10 @@
   }
 }
 
-.cb-composer-scroll-top-btn {
+.cb-composer-jump-btn {
   @include floating-island-surface;
+  svg { transition: transform $duration-moderate-02 motion(standard, expressive); }
+  &[data-destination='latest'] svg { transform: rotate(180deg); }
   appearance: none;
   display: inline-flex;
   align-items: center;
@@ -1295,7 +1297,7 @@ html[data-vv-keyboard='true'] {
     .cb-composer-dock-shelf, .cb-composer-inner, .cb-composer-restore-dock { transition: none; }
   }
   .cb-composer-dock-shelf, .cb-composer-inner, .cb-composer-restore-dock,
-  .cb-composer-restore-btn, .cb-composer-scroll-top-slot, .cb-composer-scroll-top-btn,
+  .cb-composer-restore-btn, .cb-composer-jump-slot, .cb-composer-jump-btn, .cb-composer-jump-btn svg,
   .dl-composer-wrap .dl-row > .dl-avatar-col, .dl-composer-wrap .dl-refs-stack,
   .dl-composer-wrap .gl-editor-body, .dl-composer-wrap .cb-composer-atts,
   .dl-composer-wrap .cb-whisper-bar, .dl-composer-wrap .cb-composer-readonly,

@@ -36,6 +36,7 @@ import { MarkdownBody } from '../../lib/markdownRenderer';
 import { rememberStagedMediaBlob } from '../../lib/mediaPreview';
 import { runProgrammaticScroll, scrollElementToTop } from '../../lib/programmaticScroll';
 import { extractPlainSnippet, extractPostQuotes, formatStructuredQuoteBlock } from '../../lib/threadStream';
+import type { ThreadNavigation } from './ThreadTimeline';
 import { useMobileComposerCollapse } from '../../lib/useMobileComposerScroll';
 import { extractSiteFromAddress, formatWorkspaceLink } from '../../lib/workspaceLink';
 import type { Attachment, ComposerQuoteItem, Thread, WakeEntry, WorkspaceFile } from '../../types/models';
@@ -44,7 +45,7 @@ import { PostAttachments } from './PostAttachments';
 import '../../styles/carbon-tooltip.scss';
 import './thread.scss';
 
-export interface ComposerProps { thread: Thread; }
+export interface ComposerProps { thread: Thread; navigation?: ThreadNavigation | null; }
 
 const EMPTY_ATTACHMENTS: Attachment[] = [];
 const EMPTY_QUOTES: ComposerQuoteItem[] = [];
@@ -57,7 +58,7 @@ const WAKE_REASON_KEY: Record<WakeEntry['reason'], 'reasonMention' | 'reasonAuto
   mention: 'reasonMention', 'auto-subscribe': 'reasonAutoSubscribe', subscriber: 'reasonSubscriber',
 };
 
-export const Composer = memo(function Composer({ thread }: ComposerProps) {
+export const Composer = memo(function Composer({ thread, navigation }: ComposerProps) {
   const draft = useStudioChannelSelector('draft', (s) => s.composerDraftByThread[thread.id] ?? '');
   const {
     viewer, completionModel, identities, attachments, replyTarget, pendingQuotes,
@@ -153,9 +154,10 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
 
   const {
     isCollapsed: isMobileCollapsed,
-    canScrollToTop,
+    destination,
     restore: handleRestoreComposer,
   } = useMobileComposerCollapse({
+    hasNewer: navigation?.hasNewer ?? false,
     threadId: thread.id,
     canTalk,
     isChainMode,
@@ -335,11 +337,17 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     [registerComposerTextarea],
   );
 
-  const handleScrollToTop = useCallback((e: ReactMouseEvent<HTMLButtonElement>) => {
+  const handleJump = useCallback((e: ReactMouseEvent<HTMLButtonElement>) => {
+    if (destination === 'latest' && navigation) {
+      navigation.jumpLatest();
+      handleRestoreComposer(e);
+      return;
+    }
+    if (destination !== 'top') return;
     if (e.detail > 0) e.currentTarget.blur();
     const scroller = getScroller();
     if (scroller) scrollElementToTop(scroller);
-  }, [getScroller]);
+  }, [destination, getScroller, handleRestoreComposer, navigation]);
 
   const chainExitDock = (
     <div className="cb-chain-exit-dock" data-carbon-surface-state={isChainMode ? 'enter' : 'exit'} aria-hidden={!isChainMode}>
@@ -567,7 +575,8 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     hasReplyTarget ||
     pendingQuotes.length > 0;
 
-  const showScrollToTop = isMobileCollapsed && canScrollToTop;
+  const showJump = destination === 'top' || (destination === 'latest' && !!navigation);
+  const jumpLabel = t(destination === 'latest' ? 'jumpLatest' : 'scrollToTopBtn');
 
   const mobileRestoreDock = (
     <div
@@ -576,7 +585,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
       data-carbon-surface-state={isMobileCollapsed ? 'enter' : 'exit'}
       aria-hidden={!isMobileCollapsed}
     >
-      <div className={`cb-composer-restore-island${showScrollToTop ? ' has-scroll-top' : ''}`}>
+      <div className="cb-composer-restore-island">
         <button
           type="button"
           className="cb-composer-restore-btn"
@@ -591,17 +600,18 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
           {t('restoreComposerBtn')}
         </button>
         <div
-          className={`cb-composer-scroll-top-slot${showScrollToTop ? '' : ' is-hidden'}`}
-          aria-hidden={!showScrollToTop}
+          className={`cb-composer-jump-slot${showJump ? '' : ' is-hidden'}`}
+          aria-hidden={!showJump}
         >
           <button
             type="button"
-            className="cb-composer-scroll-top-btn"
-            aria-label={t('scrollToTopBtn')}
-            tabIndex={showScrollToTop ? 0 : -1}
-            title={t('scrollToTopBtn')}
-            data-testid="composer-scroll-top-btn"
-            onClick={handleScrollToTop}
+            className="cb-composer-jump-btn"
+            aria-label={jumpLabel}
+            tabIndex={showJump ? 0 : -1}
+            title={jumpLabel}
+            data-destination={destination}
+            data-testid="composer-jump-btn"
+            onClick={handleJump}
           >
             <ArrowUp size={18} aria-hidden="true" />
           </button>

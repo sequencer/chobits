@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import '../../lib/carbonSetup';
-import { act } from 'react';
+import { act, createRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -18,7 +18,7 @@ import { scrollElementToTop } from '../../lib/programmaticScroll';
 import type { StreamTimelineUnit } from '../../lib/threadStream';
 import type { Thread, ThreadPostItem } from '../../types/models';
 import { ScrollAnchorBoundary } from './ScrollAnchorBoundary';
-import { ThreadTimeline } from './ThreadTimeline';
+import { ThreadTimeline, type ThreadNavigation } from './ThreadTimeline';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -163,6 +163,7 @@ describe('ScrollAnchorBoundary & ThreadTimeline scroll stability', () => {
 
   function landingFixture(thread: Thread, backend?: Partial<StudioApi>, post?: number) {
     const inputs = createStudioInputs();
+    const navigation = createRef<ThreadNavigation>();
     function Timeline({ current }: { current: Thread }) {
       const state = useStudio();
       const actions = useStudioActions();
@@ -170,7 +171,7 @@ describe('ScrollAnchorBoundary & ThreadTimeline scroll stability', () => {
         <StudioSubscriptions inputs={inputs} actions={{ ...actions, ...backend }} state={{
           ...state, backendConnected: !!backend, scrollTargetSeq: post ? { nonce: 1, seq: post } : null,
         }}>
-          <ThreadTimeline thread={current} />
+          <ThreadTimeline thread={current} navigationRef={navigation} />
         </StudioSubscriptions>
       );
     }
@@ -191,7 +192,7 @@ describe('ScrollAnchorBoundary & ThreadTimeline scroll stability', () => {
         </I18nProvider>,
       );
     });
-    return { render, geometry, scrollTo };
+    return { render, geometry, scrollTo, navigation };
   }
 
   it.each([
@@ -220,6 +221,26 @@ describe('ScrollAnchorBoundary & ThreadTimeline scroll stability', () => {
     expect(scrollTo).not.toHaveBeenCalled();
     await render(full);
     expect(scrollTo).toHaveBeenCalledExactlyOnceWith(geometry.scrollHeight);
+  });
+
+  it('lets the composer restore the live tail from an older page before scrolling', async () => {
+    const full = { ...makeThread('th-mobile-jump', 100), readUpToSeq: 100, firstUnreadSeq: null };
+    const returnToLatest = vi.fn();
+    const { render, geometry, scrollTo, navigation } = landingFixture(full, { returnToLatest });
+    await render(full);
+    expect(navigation.current?.hasNewer).toBe(false);
+    geometry.scrollTop = 0;
+    await act(async () => { host.dispatchEvent(new Event('scroll')); });
+    scrollTo.mockClear();
+    await render({ ...full, postHistory: { hasEarlier: false, endSeq: 35, includeFolded: false } });
+    expect(navigation.current?.hasNewer).toBe(true);
+    expect(returnToLatest).not.toHaveBeenCalled();
+    await act(async () => { navigation.current!.jumpLatest(); });
+    expect(returnToLatest).toHaveBeenCalledExactlyOnceWith(full.id);
+    expect(scrollTo).not.toHaveBeenCalled();
+    await render(full);
+    expect(scrollTo).toHaveBeenCalledExactlyOnceWith(geometry.scrollHeight);
+    expect(navigation.current?.hasNewer).toBe(false);
   });
 
   it('reveals the first unread outside the default eight replies with context', async () => {

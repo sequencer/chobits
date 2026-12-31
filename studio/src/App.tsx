@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { ThreadNavigation } from './features/thread/ThreadTimeline';
 import type { CSSProperties, JSX } from 'react';
 import {
   Content,
@@ -369,6 +370,7 @@ function StudioWorkspaceShell(): JSX.Element {
     setPanel(mobileAuxRightOpen ? null : { ...panelRoute, kind: 'wiki-toc' });
   };
 
+  const [threadNavigation, setThreadNavigation] = useState<ThreadNavigation | null>(null);
   const leftScrollRef = useRef<HTMLDivElement | null>(null);
   const rightScrollRef = useRef<HTMLDivElement | null>(null);
 
@@ -466,7 +468,7 @@ function StudioWorkspaceShell(): JSX.Element {
                               <ThreadSummaryBox key={activeThread.id} thread={activeThread} />
                             </div>
                           )}
-                          <ThreadTimeline thread={activeThread} />
+                          <ThreadTimeline thread={activeThread} navigationRef={setThreadNavigation} />
                         </>
                       ) : (
                         <Suspense fallback={null}>
@@ -479,7 +481,7 @@ function StudioWorkspaceShell(): JSX.Element {
                       )}
                     </div>
                   </div>
-                  {activeThread && <Composer key={activeThread.id} thread={activeThread} />}
+                  {activeThread && <Composer key={activeThread.id} thread={activeThread} navigation={threadNavigation} />}
                 </div>
               )}
               </Suspense>

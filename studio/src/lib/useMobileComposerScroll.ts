@@ -13,7 +13,21 @@ export const COLLAPSE_VIEWPORT_RATIO = 0.28;
 export const FALLBACK_COLLAPSE_SCROLL_PX = 200;
 export const GESTURE_IDLE_RESET_MS = 450;
 export const DIRECTION_REVERSAL_TOLERANCE_PX = 8;
-export const SCROLL_TOP_SHOW_THRESHOLD_PX = 32;
+type ScrollDestination = 'top' | 'latest' | null;
+type ScrollEdge = 'start' | 'end' | 'both' | null;
+
+function scrollEdge(top: number, max: number): ScrollEdge {
+  if (max <= 1) return 'both';
+  if (top <= 1) return 'start';
+  return max - top <= 1 ? 'end' : null;
+}
+
+function scrollDestination(edge: ScrollEdge, direction: -1 | 0 | 1, hasNewer: boolean): ScrollDestination {
+  if (edge === 'both') return hasNewer ? 'latest' : null;
+  if (edge === 'start') return 'latest';
+  if (edge === 'end') return hasNewer ? 'latest' : 'top';
+  return direction === 1 ? 'latest' : 'top';
+}
 
 export interface MobileComposerScrollState {
   lastScrollTop: number;
@@ -148,27 +162,17 @@ export function stepMobileComposerScroll(
 
   const netDisplacement = direction === 1 ? clampedTop - anchorTop : anchorTop - clampedTop;
   const threshold = computeCollapseScrollThreshold(sample.clientHeight);
-  if (netDisplacement >= threshold) {
-    return {
-      nextState: createMobileComposerScrollState({
-        lastScrollTop: clampedTop,
-        lastScrollHeight: sample.scrollHeight,
-        lastTimestamp: timestamp,
-      }),
-      shouldCollapse: true,
-    };
-  }
-
+  const shouldCollapse = netDisplacement >= threshold;
   return {
     nextState: {
       lastScrollTop: clampedTop,
       lastScrollHeight: sample.scrollHeight,
       lastTimestamp: timestamp,
       direction,
-      anchorTop,
+      anchorTop: shouldCollapse ? clampedTop : anchorTop,
       extremumTop,
     },
-    shouldCollapse: false,
+    shouldCollapse,
   };
 }
 
@@ -180,6 +184,7 @@ function nowMs(): number {
 
 export interface UseMobileComposerCollapseOptions {
   threadId: string;
+  hasNewer: boolean;
   canTalk: boolean;
   isChainMode: boolean;
   focusIntentNonce: number;
@@ -191,7 +196,7 @@ export interface UseMobileComposerCollapseOptions {
 
 export interface MobileComposerCollapseBinding {
   isCollapsed: boolean;
-  canScrollToTop: boolean;
+  destination: ScrollDestination;
   restore: (e?: ReactMouseEvent<HTMLButtonElement>) => void;
 }
 
@@ -202,6 +207,7 @@ export interface MobileComposerCollapseBinding {
  */
 export function useMobileComposerCollapse({
   threadId,
+  hasNewer,
   canTalk,
   isChainMode,
   focusIntentNonce,
@@ -215,7 +221,8 @@ export function useMobileComposerCollapse({
   const enabled = isMobile && canTalk && !isChainMode;
 
   const [collapsedAt, setCollapsedAt] = useState<{ threadId: string; intentNonce: number } | null>(null);
-  const [canScrollToTop, setCanScrollToTop] = useState(false);
+  const [edge, setEdge] = useState<ScrollEdge>('both');
+  const [direction, setDirection] = useState<MobileComposerScrollState['direction']>(0);
   const isCollapsed =
     enabled &&
     collapsedAt !== null &&
@@ -290,6 +297,12 @@ export function useMobileComposerCollapse({
     setCollapsedAt(null);
   }, []);
 
+  const readPosition = useCallback((scroller: HTMLElement) => {
+    const { clampedTop, maxScrollTop } = clampScroll(scroller.scrollTop, scroller.scrollHeight, scroller.clientHeight);
+    setEdge(scrollEdge(clampedTop, maxScrollTop));
+    return clampedTop;
+  }, []);
+
   useEffect(() => {
     if (!enabled || typeof window === 'undefined') {
       stateRef.current = createMobileComposerScrollState();
@@ -302,14 +315,7 @@ export function useMobileComposerCollapse({
       return undefined;
     }
 
-    const syncCanScrollToTop = (clampedTop: number) => {
-      const next = clampedTop > SCROLL_TOP_SHOW_THRESHOLD_PX;
-      setCanScrollToTop((prev) => (prev === next ? prev : next));
-    };
-
-    const reanchor = (timestamp = nowMs()) => {
-      const { clampedTop } = clampScroll(scroller.scrollTop, scroller.scrollHeight, scroller.clientHeight);
-      syncCanScrollToTop(clampedTop);
+    const reanchor = (timestamp = nowMs(), clampedTop = readPosition(scroller)) => {
       stateRef.current = createMobileComposerScrollState({
         lastScrollTop: clampedTop,
         lastScrollHeight: scroller.scrollHeight,
@@ -320,27 +326,16 @@ export function useMobileComposerCollapse({
     reanchor();
 
     const tracker = createProgrammaticScrollTracker(scroller, {
-      onProgrammatic: (_event, clampedTop) => {
-        syncCanScrollToTop(clampedTop);
-        reanchor();
-      },
-      onCancel: () => {
-        reanchor();
-      },
+      onProgrammatic: () => reanchor(),
+      onCancel: () => reanchor(),
     });
 
     const onScroll = (event: Event) => {
       const timestamp = nowMs();
-      const { clampedTop } = clampScroll(scroller.scrollTop, scroller.scrollHeight, scroller.clientHeight);
-      syncCanScrollToTop(clampedTop);
-
-      if (tracker.consumeScroll(clampedTop, event)) {
-        reanchor(timestamp);
-        return;
-      }
-
-      if (isCollapsedRef.current || !canAutoCollapseRef.current()) {
-        reanchor(timestamp);
+      const clampedTop = readPosition(scroller);
+      const collapsed = isCollapsedRef.current;
+      if (tracker.consumeScroll(clampedTop, event) || (!collapsed && !canAutoCollapseRef.current())) {
+        reanchor(timestamp, clampedTop);
         return;
       }
 
@@ -351,7 +346,8 @@ export function useMobileComposerCollapse({
         timestamp,
       });
       stateRef.current = nextState;
-      if (shouldCollapse) {
+      if ((collapsed || shouldCollapse) && nextState.direction !== 0) setDirection(nextState.direction);
+      if (!collapsed && shouldCollapse) {
         setCollapsedAt({ threadId: threadIdRef.current, intentNonce: intentNonceRef.current });
       }
     };
@@ -361,7 +357,19 @@ export function useMobileComposerCollapse({
       tracker.dispose();
       scroller.removeEventListener('scroll', onScroll);
     };
-  }, [enabled, getScroller, threadId]);
+  }, [enabled, getScroller, readPosition, threadId]);
 
-  return { isCollapsed, canScrollToTop: enabled && canScrollToTop, restore };
+  // Content and viewport resizes can move an edge without emitting a scroll event.
+  useIsomorphicLayoutEffect(() => {
+    if (!isCollapsed || typeof ResizeObserver === 'undefined') return;
+    const scroller = getScroller();
+    if (!scroller) return;
+    const observer = new ResizeObserver(() => readPosition(scroller));
+    observer.observe(scroller);
+    if (scroller.firstElementChild) observer.observe(scroller.firstElementChild);
+    return () => observer.disconnect();
+  }, [isCollapsed, getScroller, readPosition]);
+
+  const destination = isCollapsed ? scrollDestination(edge, direction, hasNewer) : null;
+  return { isCollapsed, destination, restore };
 }

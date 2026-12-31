@@ -1,6 +1,6 @@
 import {
-  memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
-  type MouseEvent as ReactMouseEvent,
+  memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
+  type MouseEvent as ReactMouseEvent, type Ref,
 } from 'react';
 import {
   Button, InlineLoading, InlineNotification, Layer, Tag, Tile,
@@ -57,7 +57,15 @@ import '../../styles/carbon-inline-loading.scss';
 import '../../styles/carbon-tabs.scss';
 import './thread.scss';
 
-export interface ThreadTimelineProps { thread: Thread; }
+export interface ThreadNavigation {
+  hasNewer: boolean;
+  jumpLatest(): void;
+}
+
+export interface ThreadTimelineProps {
+  thread: Thread;
+  navigationRef?: Ref<ThreadNavigation>;
+}
 
 interface PendingSelectionQuote { seq: number; text: string; top: number; left: number; }
 type FuseCompatibility = 'none' | 'compatible' | 'incompatible' | 'ineligible';
@@ -705,11 +713,11 @@ function useMarkVisibleThreadRead(
   }, [getScroller, latestSeq, markThreadRead, threadId]);
 }
 
-export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTimelineProps) {
-  return <ThreadStream key={thread.id} thread={thread} />;
+export const ThreadTimeline = memo(function ThreadTimeline(props: ThreadTimelineProps) {
+  return <ThreadStream key={props.thread.id} {...props} />;
 });
 
-function ThreadStream({ thread }: ThreadTimelineProps) {
+function ThreadStream({ thread, navigationRef }: ThreadTimelineProps) {
   const actions = useStudioActions();
   const t = useSliceT(THREAD_MESSAGES);
   const git = useSliceT(REPOSITORY_MESSAGES);
@@ -931,7 +939,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     setReplyWindow((prev) => moveReplyWindow(streamData, prev, direction));
   }, [canLoadEarlier, detached, fetchPage, paging, range.newer, streamData]);
 
-  const jumpLatest = () => {
+  const jumpLatest = useCallback(() => {
     pageRequest.current++;
     landingStartedRef.current = true;
     unreadLandingRef.current = null;
@@ -943,7 +951,10 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
     jumpLatestRef.current = true;
     setPendingScrollSeq(null);
     setReplyWindow({ ...LATEST_REPLIES });
-  };
+  }, [actions, paging, thread.id, thread.postHistory]);
+
+  const hasNewer = detached || range.newer > 0;
+  useImperativeHandle(navigationRef, () => ({ hasNewer, jumpLatest }), [hasNewer, jumpLatest]);
 
   // Only move in the reader's scroll direction. Programmatic anchor corrections
   // and programmatic jumps (such as scroll-to-top) update lastScrollTopRef
@@ -1569,7 +1580,7 @@ function ThreadStream({ thread }: ThreadTimelineProps) {
                   onClick={() => moveWindow('newer')}>{t('loadNewerPostsBtn')}</Button>
               </div>
             )}
-            {(detached || range.newer > 0) && (
+            {hasNewer && (
               <div className="dl-jump-latest" aria-live="polite">
                 <Button kind="primary" size="sm" onClick={jumpLatest} data-testid="jump-latest">
                   {detached ? t('jumpLatest') : t('jumpLatestCount', { count: range.newer })}
