@@ -38,6 +38,7 @@ import { runProgrammaticScroll, scrollElementToTop } from '../../lib/programmati
 import { extractPlainSnippet, extractPostQuotes, formatStructuredQuoteBlock } from '../../lib/threadStream';
 import type { ThreadNavigation } from './ThreadTimeline';
 import { useIsMobileViewport } from '../../lib/panelSizing';
+import { useComposerTypeToFocus } from '../../lib/useComposerTypeToFocus';
 import { useComposerCollapse } from '../../lib/useComposerCollapse';
 import { extractSiteFromAddress, formatWorkspaceLink } from '../../lib/workspaceLink';
 import type { Attachment, ComposerQuoteItem, Thread, WakeEntry, WorkspaceFile } from '../../types/models';
@@ -168,6 +169,7 @@ export const Composer = memo(function Composer({ thread, navigation }: ComposerP
     composerInnerRef,
     textareaRef,
     canAutoCollapse: () => {
+      if (!isMobile && textareaRef.current === document.activeElement) return false;
       if (
         mentionOpen ||
         slashOpen ||
@@ -186,6 +188,8 @@ export const Composer = memo(function Composer({ thread, navigation }: ComposerP
       return true;
     },
   });
+
+  useComposerTypeToFocus({ enabled: !isMobile && isCollapsed, restore: handleRestoreComposer });
 
   useIsomorphicLayoutEffect(() => {
     const el = textareaRef.current;
@@ -520,7 +524,7 @@ export const Composer = memo(function Composer({ thread, navigation }: ComposerP
       else if (replyTarget) { e.preventDefault(); actions.setReplyTarget(thread.id, null); }
       else if (pendingQuotes.length > 0) { e.preventDefault(); actions.clearComposerQuotes(thread.id); }
       else if (silentMode) { e.preventDefault(); setSilentMode(false); }
-      else if (draft.trim()) { e.preventDefault(); e.currentTarget.blur(); }
+      else if (!isMobile || draft.trim()) { e.preventDefault(); e.currentTarget.blur(); }
     }
   };
 

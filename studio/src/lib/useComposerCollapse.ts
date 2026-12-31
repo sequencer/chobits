@@ -267,7 +267,7 @@ export function useComposerCollapse({
     }
   }, [canTalk, consumeComposerFocusRequest, focusIntentNonce, isChainMode, textareaRef, threadId]);
 
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     if (!isCollapsed && pendingRestoreFocusRef.current) {
       pendingRestoreFocusRef.current = false;
       focusNoScroll(textareaRef.current);

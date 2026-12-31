@@ -1046,6 +1046,106 @@ it('does not collapse when ThreadTimeline performs an internal jumpToPostInMain 
   }
 });
 
+it('keeps a focused desktop editor open during reading and resumes at the caret on typing', async () => {
+  const prevWidth = window.innerWidth;
+  try {
+    const { inner, textarea, scrollToPos } = await mountComposerShell(1280);
+    const editor = textarea();
+    await act(async () => {
+      editor.focus();
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(editor, 'abcd');
+      editor.dispatchEvent(new InputEvent('input', { bubbles: true }));
+      editor.setSelectionRange(2, 2);
+    });
+    await scrollToPos(1600);
+    expect(document.activeElement).toBe(editor);
+    expect(inner().hasAttribute('inert')).toBe(false);
+
+    await act(async () => { editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    expect(document.activeElement).not.toBe(editor);
+    await scrollToPos(1100);
+    expect(inner().hasAttribute('inert')).toBe(true);
+    const key = new KeyboardEvent('keydown', { key: 'X', shiftKey: true, bubbles: true, cancelable: true });
+    await act(async () => {
+      document.body.dispatchEvent(key);
+      // Focus must change before the browser runs the default text insertion.
+      expect(document.activeElement).toBe(editor);
+      expect(key.defaultPrevented).toBe(false);
+    });
+    expect(editor.selectionStart).toBe(2);
+    expect(editor.value).toBe('abcd');
+  } finally {
+    await setViewportWidth(prevWidth);
+  }
+});
+
+it('leaves shortcuts, navigation, other controls and visible dialogs alone, then accepts an IME start', async () => {
+  const prevWidth = window.innerWidth;
+  const search = document.body.appendChild(document.createElement('input'));
+  const dialog = document.createElement('div');
+  dialog.setAttribute('aria-modal', 'true');
+  const press = (key: string, options: KeyboardEventInit = {}) =>
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, ...options }));
+  try {
+    const { inner, textarea, scrollToPos } = await mountComposerShell(1280);
+    await scrollToPos(1500);
+    await act(async () => {
+      press(' ');
+      press('ArrowUp');
+      press('Enter');
+      press('k', { ctrlKey: true });
+      press('a', { altKey: true });
+      press('c', { metaKey: true });
+      expect(inner().hasAttribute('inert')).toBe(true);
+      search.focus();
+      press('x');
+      expect(document.activeElement).toBe(search);
+      search.blur();
+      document.body.appendChild(dialog);
+      press('a');
+      expect(inner().hasAttribute('inert')).toBe(true);
+      dialog.style.visibility = 'hidden';
+      press('Process');
+    });
+    expect(document.activeElement).toBe(textarea());
+  } finally {
+    dialog.remove();
+    search.remove();
+    await setViewportWidth(prevWidth);
+  }
+});
+
+it('rechecks the same modal when its ancestor is hidden and shown again', async () => {
+  const prevWidth = window.innerWidth;
+  const host = document.body.appendChild(document.createElement('div'));
+  const dialog = host.appendChild(document.createElement('div'));
+  dialog.setAttribute('aria-modal', 'true');
+  const type = () => act(async () => {
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }));
+  });
+  try {
+    const { inner, textarea, scrollToPos } = await mountComposerShell(1280);
+    await scrollToPos(1500);
+    await type();
+    expect(inner().hasAttribute('inert')).toBe(true);
+
+    host.style.display = 'none';
+    await type();
+    expect(document.activeElement).toBe(textarea());
+    await act(async () => { textarea().blur(); });
+    await scrollToPos(1100);
+    expect(inner().hasAttribute('inert')).toBe(true);
+
+    host.style.display = '';
+    await type();
+    expect(inner().hasAttribute('inert')).toBe(true);
+    expect(document.activeElement).not.toBe(textarea());
+  } finally {
+    host.remove();
+    await setViewportWidth(prevWidth);
+  }
+});
+
 it('opens and focuses a collapsed editor from the site console without changing the draft', async () => {
   const prevUrl = window.location.href
   const prevWidth = window.innerWidth;
@@ -1073,6 +1173,8 @@ it('keeps the mobile keyboard closed on tap and focuses on keyboard activation',
   try {
     const { restoreBtn, textarea, scrollToPos, inner } = await mountComposerShell(390);
     await scrollToPos(1500);
+    await act(async () => { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true })); });
+    expect(inner().hasAttribute('inert')).toBe(true);
     await act(async () => {
       restoreBtn().dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
     });
