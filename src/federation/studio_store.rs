@@ -4408,7 +4408,12 @@ impl FederationEngine {
                         (SELECT json_group_array(json(event_json) ORDER BY activity_seq)
                          FROM run_activities WHERE attempt_id = a.id)
                     END AS events,
-                    CASE WHEN r.status = 'failed' THEN {CODEX_ERROR_TAIL} END AS codex_error_tail
+                    CASE WHEN r.status = 'failed' THEN {CODEX_ERROR_TAIL} END AS codex_error_tail,
+                    (SELECT json_group_array(p.seq ORDER BY p.seq)
+                     FROM thread_posts p
+                     WHERE p.site_id = r.site_id AND p.home_site = r.home_site
+                       AND p.thread_id = r.thread_id AND p.source_wake_id = r.wake_id) AS produced_post_seqs,
+                    json_extract(t.input_snapshot, '$.payload.metadata.coalesced_post_seqs') AS coalesced_post_seqs
              FROM thread_runs r
              LEFT JOIN turns t
                ON t.site_id = r.site_id AND t.home_site = r.home_site
@@ -4436,6 +4441,21 @@ impl FederationEngine {
                         )
                     })
                     .flatten();
+                let produced_post_seq: Option<i64> = r.get(13);
+                let mut produced_post_seqs: Vec<i64> = r
+                    .get::<Option<&str>, _>("produced_post_seqs")
+                    .and_then(|raw| serde_json::from_str::<Vec<i64>>(raw).ok())
+                    .unwrap_or_default();
+                if let Some(seq) = produced_post_seq
+                    && !produced_post_seqs.contains(&seq)
+                {
+                    produced_post_seqs.push(seq);
+                    produced_post_seqs.sort_unstable();
+                }
+                let coalesced_post_seqs: Vec<i64> = r
+                    .get::<Option<&str>, _>("coalesced_post_seqs")
+                    .and_then(|raw| serde_json::from_str::<Vec<i64>>(raw).ok())
+                    .unwrap_or_default();
                 let mut obj = json!({
                     "runId": r.get::<String, _>(0),
                     "wakeId": r.get::<Option<String>, _>(1),
@@ -4451,7 +4471,7 @@ impl FederationEngine {
                     "finishedAt": r.get::<Option<String>, _>(10),
                     "duration": r.get::<String, _>(11),
                     "summary": summary,
-                    "producedPostSeq": r.get::<Option<i64>, _>(13),
+                    "producedPostSeq": produced_post_seq,
                     "turnStatus": r.get::<Option<String>, _>("turn_status"),
                     "attemptId": r.get::<Option<String>, _>("attempt_id"),
                     "attemptStatus": r.get::<Option<String>, _>("attempt_status"),
@@ -4465,6 +4485,12 @@ impl FederationEngine {
                     "lastFrameSeq": r.get::<i64, _>("last_frame_seq"),
                     "events": parse_json(r.get("events"))?,
                 });
+                if !produced_post_seqs.is_empty() {
+                    obj["producedPostSeqs"] = json!(produced_post_seqs);
+                }
+                if coalesced_post_seqs.len() > 1 {
+                    obj["coalescedPostSeqs"] = json!(coalesced_post_seqs);
+                }
                 if let Some(fi) = failure_info {
                     obj["failureInfo"] = serde_json::to_value(fi)?;
                 }

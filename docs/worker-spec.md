@@ -1105,6 +1105,18 @@ Scrub worker credentials including token file paths and proxy credentials.
 The worker retains the attempt token outside the child. Scope access to the
 local bridge to this attempt.
 
+For a bound account, use the slot home and its private XDG directories
+(including a mode 0700 runtime directory) for login, quota, model discovery,
+turns and side queries. Exclude inherited provider keys and the desktop
+keyring. Leave the default environment available to unbound turns only.
+AGY checks the identity reported by the CLI against the slot binding saved
+at successful login. Missing or mismatched bindings require a fresh login.
+
+Stage each login separately until the site accepts the intended slot.
+Discard rejected logins without changing the active home. On replacement,
+invalidate the slot's live children and pending balance probes. Only preserve
+session files for the same verified identity.
+
 ### 5.2 Filesystem masking and child cleanup
 
 By default, run the harness directly as the worker account in the selected
@@ -1179,11 +1191,10 @@ to every turn, including side queries.
 | Antigravity | `--mode auto --dangerously-skip-permissions` |
 | Claude Code | `--permission-mode bypassPermissions --dangerously-skip-permissions` |
 
-The `agy-chan` and `claude-chan` adapters default to pooled interactive PTYs
-with loopback hooks and JSONL output. Claude uses inline settings for session
-and tool events. Antigravity uses its bridge plugin with `transcript.jsonl` as
-the primary cursor and lazy indexed lookups into `transcript_full.jsonl` when
-fields are truncated. Set `CHOBITS_AGY_TRANSPORT=pipe` or
+Antigravity defaults to pooled `agy acp` sessions. Select
+`CHOBITS_AGY_TRANSPORT=pty` for the interactive bridge plugin.
+Claude defaults to pooled interactive PTYs with loopback hooks and inline
+settings for session and tool events. Set `CHOBITS_AGY_TRANSPORT=pipe` or
 `CHOBITS_CLAUDE_TRANSPORT=pipe` for one-shot text input and streaming JSON. In
 Antigravity pipe mode resume with `--conversation <session_id>` and omit bare
 `--print`.
@@ -1194,10 +1205,13 @@ Use the server-issued `metadata.wake_mode`. Ordinary turns use `thread_wake`.
 Side queries use `summary_refresh`, `fuse_draft`, `next_prompt`, or `quote_ask`.
 Text from a participant cannot change the mode.
 
-A summary refresh requests minimized reasoning effort across all worker
-adapters (`codex-chan` passes `effort: "low"`, `claude-chan` passes
-`--effort low`, `omp-chan` passes `--thinking low`, and `agy-chan` selects the
-lowest supported suffixed model variant such as `*-low` or `--effort low`).
+For a batched ordinary turn, `metadata.coalesced_post_seqs` lists the
+trigger posts in ascending order. Address all of them in the same execution.
+The worker can publish several replies to different posts in that run.
+
+Summary and next-prompt requests minimize effort when supported choices
+are known. AGY selects the lowest reported variant of a model family.
+Omit the effort override when there is no reported choice.
 When the request asks for a title, begin the Markdown summary with a single
 `# <title>` line of at most 80 characters followed by the summary body.
 For example, `# SQLite writer contention` can precede a paragraph describing
@@ -1227,11 +1241,11 @@ no incoming work. Only a clean completion is eligible for reuse.
 struct WarmSessionPool:
     max_warm_sessions: int
     session_idle_ttl_secs: int
-    slots: LRU_Map<key = ((site, id), session_id, effective_permission, working_dir, model_hint, reasoning_effort_hint), child = WarmChild>
+    slots: LRU_Map<key = ((site, id), account_slot_id, session_id, effective_permission, working_dir, model_hint, reasoning_effort_hint), child = WarmChild>
 
-    function acquire(conv_addr: Address, session_id: string, perm: Permission, working_dir: Path, model_hint: string?, effort_hint: string?) -> ChildProcess:
+    function acquire(conv_addr: Address, account_slot_id: string?, session_id: string, perm: Permission, working_dir: Path, model_hint: string?, effort_hint: string?) -> ChildProcess:
         identity = (conv_addr.site, conv_addr.id)   // Excludes mutable <name>
-        key = (identity, session_id, perm, working_dir, model_hint ?? "", effort_hint ?? "")
+        key = (identity, account_slot_id, session_id, perm, working_dir, model_hint ?? "", effort_hint ?? "")
         if key in slots and slots[key].is_alive():
             return pop slots[key]   // Warm-Idle -> Active
 

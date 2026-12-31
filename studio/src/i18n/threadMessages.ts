@@ -89,6 +89,7 @@ export const THREAD_MESSAGES = definePairs({
   inspectRun: ["查看运行详情", "Inspect run"], cancelRun: ["中止运行", "Cancel"], confirmCancelRun: ["确认中止运行", "Confirm cancellation"],
   runInlineMeta: ["触发 #{seq} · {events} 个事件 · {duration}", "trigger #{seq} · {events} events · {duration}"],
   runToolsMeta: ["触发 #{seq} · {tools} 次工具 · {duration}", "trigger #{seq} · {tools} tools · {duration}"],
+  runBatchedTriggers: ["合并触发 {seqs}", "batched {seqs}"],
   liveToolCount: ["{count} 次工具调用", "{count} tools"], expandToolCalls: ["展开执行步骤", "Show steps"], collapseToolCalls: ["收起执行步骤", "Hide steps"],
   runIdBadge: ["运行 {runId}", "Run {runId}"], triggerSeqBadge: ["触发 #{seq}", "Trigger #{seq}"], runStartedLabel: ["开始时间", "Started"],
   runSummaryLabel: ["摘要", "Summary"], runExecutionLabel: ["执行情况", "Execution"],

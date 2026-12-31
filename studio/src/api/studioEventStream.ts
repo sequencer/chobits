@@ -285,6 +285,8 @@ export function useStudioEventStream({
                   events: Array.isArray(ru.events) ? ru.events : (merged ?? activity).events,
                   lastActivitySeq: Array.isArray(ru.events) ? ru.events.length : (merged ?? activity).lastActivitySeq,
                   producedPostSeq: ru.producedPostSeq ?? item.producedPostSeq,
+                  producedPostSeqs: Array.isArray(ru.producedPostSeqs) ? ru.producedPostSeqs : item.producedPostSeqs,
+                  coalescedPostSeqs: Array.isArray(ru.coalescedPostSeqs) ? ru.coalescedPostSeqs : item.coalescedPostSeqs,
                   rawFrames: resetFrames ? [] : item.rawFrames,
                   lastFrameSeq: resetFrames
                     ? (ru.lastFrameSeq ?? 0)

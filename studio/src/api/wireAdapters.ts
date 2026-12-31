@@ -360,6 +360,12 @@ export function normalizeRunFromWire(raw: unknown): ThreadRunItem {
     ...(Array.isArray(obj.events) ? appendRunActivity({ events: [] }, 1, obj.events) ?? { events: [] } : { events: [] }),
     ...(typeof obj.lastActivitySeq === 'number' ? { lastActivitySeq: obj.lastActivitySeq } : {}),
     ...(typeof obj.producedPostSeq === 'number' ? { producedPostSeq: obj.producedPostSeq } : {}),
+    ...(Array.isArray(obj.producedPostSeqs)
+      ? { producedPostSeqs: obj.producedPostSeqs.filter((n): n is number => typeof n === 'number') }
+      : {}),
+    ...(Array.isArray(obj.coalescedPostSeqs)
+      ? { coalescedPostSeqs: obj.coalescedPostSeqs.filter((n): n is number => typeof n === 'number') }
+      : {}),
     ...(typeof obj.lastFrameSeq === 'number' ? { lastFrameSeq: obj.lastFrameSeq } : {}),
     ...(Array.isArray(obj.rawFrames) ? { rawFrames: obj.rawFrames as ThreadRunItem['rawFrames'] } : {}),
     ...(isRecord(obj.usage) ? { usage: normalizeUsage(obj.usage) } : {}),

@@ -626,6 +626,22 @@ fn format_thread_wake_context_with_dir(
         let sender = (!snap.from.trim().is_empty())
             .then(|| participants.short(&snap.from))
             .unwrap_or("unknown");
+        if let Some(seqs) = meta
+            .and_then(|m| m.get("coalesced_post_seqs"))
+            .and_then(Value::as_array)
+        {
+            let formatted: Vec<String> = seqs
+                .iter()
+                .filter_map(Value::as_i64)
+                .map(|s| format!("#{s}"))
+                .collect();
+            if formatted.len() > 1 {
+                lines.push(format!(
+                    "Batched mentions: {} (earlier mentions appear in <thread_history>; address all of them in this turn)",
+                    formatted.join(", ")
+                ));
+            }
+        }
         let edit_suffix = meta_i64(meta, "edit_seq")
             .filter(|&e| e > 0)
             .map(|e| format!(" (edit #{e})"))
@@ -1420,5 +1436,26 @@ mod tests {
         assert!(prompt.contains("<post_edit seq=\"4\" edit=\"1\" editor=\"bob\""), "{prompt}");
         assert!(prompt.contains("Amended requirements for post 4."), "{prompt}");
         assert!(prompt.contains("erza blob download amended.patch"), "{prompt}");
+    }
+
+    #[test]
+    fn prompt_renders_batched_mentions_metadata() {
+        let claimed = sample_claimed_turn(
+            "@planner Also include the migration notes.",
+            json!({
+                "thread_iid": 24,
+                "thread_title": "Batched wakes",
+                "post_seq": 7,
+                "coalesced_post_seqs": [5, 6, 7],
+                "wake_mode": "thread_wake",
+                "permission": "workspace-write"
+            }),
+            "tok-batch",
+        );
+        let prompt = build_turn_prompt("http://127.0.0.1:8787", &claimed);
+        assert!(
+            prompt.contains("Batched mentions: #5, #6, #7 (earlier mentions appear in <thread_history>; address all of them in this turn)"),
+            "{prompt}"
+        );
     }
 }

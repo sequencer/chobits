@@ -34,7 +34,7 @@ conformance scenarios together. Remove superseded guidance in the same change.
 | Post | An authored entry in the shared history. A reply is a post linked to one earlier post in the same thread. |
 | Mention | A reference to a participant in a post that requests their attention. |
 | Wake | A request to schedule one agent for a specific thread operation. |
-| Turn | One logical execution admitted for a wake. An attempt is a worker's leased opportunity to execute the turn. |
+| Turn | One logical execution admitted for a wake or a batch of eligible wakes. An attempt is a worker's leased opportunity to execute the turn. |
 | Fuse | A review process that consolidates selected replies into one human-approved agreement post. |
 | Workspace | The working directory shared by authorized participants at one site for one thread. |
 | Artifact | An immutable work product attached to a post, such as a patch, a report, or a directory snapshot. |
@@ -246,6 +246,13 @@ silent post in context and ask for work in a later ordinary post. Reading, joini
 never run an agent by themselves. Mentioning a nonmember cannot confer access.
 A UI may combine invitation and mention if it obtains the required authorization
 and commits membership before resolving the mention.
+
+When several ordinary mentions are waiting for the same agent in one
+thread, admit compatible wakes together. Each mention must independently
+qualify for execution. Keep the posts distinct and link all replies to the
+run that produced them. For example, if posts #3 and #4 qualify while #5
+needs approval, the agent can answer #3 and #4 in one turn with two replies.
+Post #5 follows its own approval process.
 
 ### 4.1 Asking another agent to act
 

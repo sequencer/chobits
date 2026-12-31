@@ -840,11 +840,19 @@ impl FederationEngine {
         .fetch_all(&mut *tx)
         .await?;
 
-        for w in wakes {
-            let wake_id: String = w.try_get("wake_id")?;
+        let mut coalesced_skip_wakes: BTreeSet<String> = BTreeSet::new();
+        let mut coalesced_sse_updates: Vec<(String, String)> = Vec::new();
+        let mut promoted_coalesced_sse_updates: Vec<(String, Vec<i64>)> = Vec::new();
+        let mut notify_outbox_after = false;
+
+        for (wake_idx, w) in wakes.iter().enumerate() {
+            let mut wake_id: String = w.try_get("wake_id")?;
+            if coalesced_skip_wakes.contains(&wake_id) {
+                continue;
+            }
             let target_mid: String = w.try_get("target_membership_id")?;
             let target_addr_str: String = w.try_get("target_address")?;
-            let trigger_seq: Option<i64> = w.try_get("trigger_post_seq")?;
+            let mut trigger_seq: Option<i64> = w.try_get("trigger_post_seq")?;
             let trigger_edit_seq: i64 = w.try_get::<i64, _>("trigger_edit_seq").unwrap_or(0);
             let wake_mode: String = w.try_get("wake_mode")?;
             let requester_str: String = w.try_get("requester_address")?;
@@ -1196,7 +1204,7 @@ impl FederationEngine {
                 self.config.default_worker_permission.as_deref(),
             );
             let is_ephemeral = is_ephemeral_wake_mode(&wake_mode);
-            let input_hash = compute_wake_input_hash_with_edit(
+            let mut input_hash = compute_wake_input_hash_with_edit(
                 &wake_id,
                 &wake_mode,
                 trigger_seq,
@@ -1456,6 +1464,229 @@ impl FederationEngine {
                     } else {
                         released_ceiling
                     };
+                }
+            }
+
+            // Batch additional waiting same-thread wakes targeting this exact agent into one turn
+            // when admitting a brand-new queued turn (never bypassing Execution Gate holds or edits,
+            // and never coalescing wakes bound to a specific Execution Gate hold approval).
+            let mut coalesced_post_seqs: Vec<i64> = Vec::new();
+            if active_turn_for_steer.is_none()
+                && !gate_approved
+                && wake_mode == "thread_wake"
+                && trigger_edit_seq == 0
+                && let Some(first_seq) = trigger_seq
+            {
+                struct CoalescedCandidate {
+                    wake_id: String,
+                    trigger_seq: i64,
+                    trigger_from: Address,
+                    trigger_text: String,
+                    trigger_in_reply_to: Option<i64>,
+                    trigger_attachments: Vec<AttachmentManifest>,
+                    hop_depth: i64,
+                    input_hash: String,
+                }
+                let mut candidates: Vec<CoalescedCandidate> = Vec::new();
+                for sw in &wakes[wake_idx + 1..] {
+                    let sw_id: String = sw.try_get("wake_id")?;
+                    if coalesced_skip_wakes.contains(&sw_id) {
+                        continue;
+                    }
+                    let sw_mid: String = sw.try_get("target_membership_id")?;
+                    let sw_addr: String = sw.try_get("target_address")?;
+                    let sw_mode: String = sw.try_get("wake_mode")?;
+                    let sw_edit: i64 = sw.try_get::<i64, _>("trigger_edit_seq").unwrap_or(0);
+                    let sw_exp: Option<i64> = sw.try_get("expires_at")?;
+                    let Some(sw_seq) = sw.try_get::<Option<i64>, _>("trigger_post_seq")? else {
+                        continue;
+                    };
+                    if sw_mode != "thread_wake"
+                        || sw_edit != 0
+                        || sw_mid != target_mid
+                        || !sw_addr.eq_ignore_ascii_case(&target_addr_str)
+                        || sw_exp.is_some_and(|exp| exp <= now_ms)
+                    {
+                        continue;
+                    }
+                    let sw_prow = sqlx::query(
+                        "SELECT author, in_reply_to, body, attachments_json, hop_depth, fused_into_seq
+                         FROM thread_posts
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND seq = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(sw_seq)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    let Some(sw_pr) = sw_prow else {
+                        continue;
+                    };
+                    if sw_pr.try_get::<Option<i64>, _>("fused_into_seq")?.is_some() {
+                        continue;
+                    }
+                    let sw_req_str: String = sw.try_get("requester_address")?;
+                    let sw_from = Address::from_str(&sw_pr.try_get::<String, _>("author")?)
+                        .or_else(|_| Address::from_str(&sw_req_str))
+                        .unwrap_or_else(|_| target_addr.clone());
+                    let sw_text: String = sw_pr.try_get("body")?;
+                    let sw_in_reply_to: Option<i64> = sw_pr.try_get("in_reply_to")?;
+                    let sw_atts: Vec<AttachmentManifest> =
+                        serde_json::from_str(&sw_pr.try_get::<String, _>("attachments_json")?)
+                            .unwrap_or_default();
+                    let sw_hop: i64 = sw_pr.try_get("hop_depth")?;
+                    let sw_req_payload: String = sw.try_get("request_payload_json")?;
+                    let sw_hash = compute_wake_input_hash_with_edit(
+                        &sw_id,
+                        &sw_mode,
+                        Some(sw_seq),
+                        0,
+                        &sw_from,
+                        &sw_text,
+                        &sw_atts,
+                        &sw_req_payload,
+                    )?;
+                    let sw_eval = self
+                        .evaluate_wake_gate_tx(&mut *tx, &target_addr, &worker_addr, &sw_from)
+                        .await?;
+                    let sw_hold = sqlx::query("SELECT 1
+                         FROM execution_holds
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&sw_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if sw_hold.is_some()
+                        || !matches!(sw_eval.decision, AgentAccessDecision::Allow { .. })
+                        || configured_perm != effective_perm
+                    {
+                        continue;
+                    }
+                    candidates.push(CoalescedCandidate {
+                        wake_id: sw_id,
+                        trigger_seq: sw_seq,
+                        trigger_from: sw_from,
+                        trigger_text: sw_text,
+                        trigger_in_reply_to: sw_in_reply_to,
+                        trigger_attachments: sw_atts,
+                        hop_depth: sw_hop,
+                        input_hash: sw_hash,
+                    });
+                }
+
+                if let Some(promoted) = candidates.pop() {
+                    let mut seqs = vec![first_seq];
+                    let mut superseded_wakes = vec![wake_id.clone()];
+                    let mut max_hop = trigger_hop_depth.max(promoted.hop_depth);
+                    for mid in candidates {
+                        seqs.push(mid.trigger_seq);
+                        max_hop = max_hop.max(mid.hop_depth);
+                        coalesced_skip_wakes.insert(mid.wake_id.clone());
+                        superseded_wakes.push(mid.wake_id);
+                    }
+                    seqs.push(promoted.trigger_seq);
+                    seqs.sort_unstable();
+                    seqs.dedup();
+                    coalesced_post_seqs = seqs;
+                    coalesced_skip_wakes.insert(promoted.wake_id.clone());
+
+                    let batch_summary = format!("Batched into #{}", promoted.trigger_seq);
+                    let is_home = thread.home_site == self.site_id();
+                    let batch_now = Utc::now();
+                    for sup_wid in superseded_wakes {
+                        sqlx::query(
+                            "UPDATE thread_wakes
+                             SET status = 'completed',
+                                 final_publication_status = 'silent',
+                                 final_summary = $5,
+                                 updated_at = $6
+                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                               AND wake_id = $4 AND status = 'waiting'",
+                        )
+                        .bind(self.site_id())
+                        .bind(&thread.home_site)
+                        .bind(&thread.thread_id)
+                        .bind(&sup_wid)
+                        .bind(&batch_summary)
+                        .bind(now_ms)
+                        .execute(&mut *tx)
+                        .await?;
+                        sqlx::query(
+                            "UPDATE thread_runs
+                             SET status = 'completed',
+                                 publication_status = 'silent',
+                                 summary = $5,
+                                 finished_at = $6
+                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                        )
+                        .bind(self.site_id())
+                        .bind(&thread.home_site)
+                        .bind(&thread.thread_id)
+                        .bind(&sup_wid)
+                        .bind(&batch_summary)
+                        .bind(&now_str)
+                        .execute(&mut *tx)
+                        .await?;
+                        if is_home {
+                            let _ = self
+                                .record_home_run_update_tx(&mut *tx, thread, &sup_wid)
+                                .await;
+                            notify_outbox_after = true;
+                        } else if let Some(wr) = sqlx::query(
+                            "UPDATE thread_wakes SET last_run_seq = last_run_seq + 1, updated_at = $5
+                             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
+                             RETURNING last_run_seq, target_membership_id",
+                        )
+                        .bind(self.site_id())
+                        .bind(&thread.home_site)
+                        .bind(&thread.thread_id)
+                        .bind(&sup_wid)
+                        .bind(now_ms)
+                        .fetch_optional(&mut *tx)
+                        .await?
+                        {
+                            let run_seq: i64 = wr.try_get("last_run_seq")?;
+                            let s_mid: String = wr.try_get("target_membership_id")?;
+                            let op = ThreadOpPayload {
+                                version: PROTOCOL_VERSION,
+                                operation_id: new_uuid_v4(),
+                                origin_site: self.site_id().to_owned(),
+                                destination_site: thread.home_site.clone(),
+                                thread: thread.clone(),
+                                actor: None,
+                                membership_id: Uuid::parse_str(&s_mid).ok(),
+                                kind: "run".into(),
+                                issued_at: batch_now,
+                                body: json!({
+                                    "wake_id": sup_wid,
+                                    "run_seq": run_seq,
+                                    "final": true,
+                                    "status": "completed",
+                                    "final_text": "",
+                                    "summary": batch_summary,
+                                    "attachments": [],
+                                }),
+                            };
+                            self.enqueue_peer_op_tx(&mut *tx, "/threads/run", op).await?;
+                            notify_outbox_after = true;
+                        }
+                        coalesced_sse_updates.push((sup_wid, batch_summary.clone()));
+                    }
+
+                    wake_id = promoted.wake_id;
+                    trigger_seq = Some(promoted.trigger_seq);
+                    trigger_from = promoted.trigger_from;
+                    trigger_text = promoted.trigger_text;
+                    trigger_in_reply_to = promoted.trigger_in_reply_to;
+                    trigger_attachments = promoted.trigger_attachments;
+                    trigger_hop_depth = max_hop;
+                    input_hash = promoted.input_hash;
+                    promoted_coalesced_sse_updates
+                        .push((wake_id.clone(), coalesced_post_seqs.clone()));
                 }
             }
 
@@ -1892,6 +2123,9 @@ impl FederationEngine {
                 }
             }
             meta.insert("in_reply_to".into(), json!(trigger_in_reply_to));
+            if coalesced_post_seqs.len() > 1 {
+                meta.insert("coalesced_post_seqs".into(), json!(coalesced_post_seqs));
+            }
             meta.insert("wake_mode".into(), json!(wake_mode));
             meta.insert("hop_depth".into(), json!(trigger_hop_depth));
             meta.insert(
@@ -2063,10 +2297,150 @@ impl FederationEngine {
         }
 
         pending.commit(self, tx).await?;
+        if notify_outbox_after {
+            self.notify_outbox();
+        }
+        if !coalesced_sse_updates.is_empty() || !promoted_coalesced_sse_updates.is_empty() {
+            let local_tid: String = sqlx::query_scalar(
+                "SELECT local_id FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 LIMIT 1",
+            )
+            .bind(self.site_id())
+            .bind(&thread.home_site)
+            .bind(&thread.thread_id)
+            .fetch_optional(self.db.pool())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| thread.thread_id.clone());
+            for (sup_wid, summary) in coalesced_sse_updates {
+                if let Some(rid) = sqlx::query_scalar::<_, String>(
+                    "SELECT run_id FROM thread_runs
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4 LIMIT 1",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(&sup_wid)
+                .fetch_optional(self.db.pool())
+                .await
+                .ok()
+                .flatten()
+                {
+                    self.publish_studio_event_with_audience(
+                        "run_updated",
+                        Some(&local_tid),
+                        None,
+                        &json!({
+                            "runId": rid,
+                            "homeSite": thread.home_site,
+                            "threadId": thread.thread_id,
+                            "localThreadId": local_tid,
+                            "status": "completed",
+                            "publicationStatus": "silent",
+                            "summary": summary,
+                        }),
+                        crate::federation::EventAudience::Thread(thread.clone()),
+                    );
+                }
+            }
+            for (prom_wid, seqs) in promoted_coalesced_sse_updates {
+                if let Some(rid) = sqlx::query_scalar::<_, String>(
+                    "SELECT run_id FROM thread_runs
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4 LIMIT 1",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(&prom_wid)
+                .fetch_optional(self.db.pool())
+                .await
+                .ok()
+                .flatten()
+                {
+                    self.publish_studio_event_with_audience(
+                        "run_updated",
+                        Some(&local_tid),
+                        None,
+                        &json!({
+                            "runId": rid,
+                            "homeSite": thread.home_site,
+                            "threadId": thread.thread_id,
+                            "localThreadId": local_tid,
+                            "coalescedPostSeqs": seqs,
+                        }),
+                        crate::federation::EventAudience::Thread(thread.clone()),
+                    );
+                }
+            }
+        }
         for h in notify_harnesses {
             self.notify_turn_queued_for_harness(&h);
         }
         Ok(admitted)
+    }
+
+    /// Broadcast updated `producedPostSeqs` on `run_updated` whenever a running agent publishes
+    /// an incremental reply via `erza thread reply` (`/agent/v1/reply`).
+    pub(crate) async fn publish_run_produced_posts_sse(
+        &self,
+        thread: &ThreadRef,
+        local_tid: &str,
+        wake_id: &str,
+    ) {
+        let Ok(Some(run_row)) = sqlx::query(
+            "SELECT run_id, produced_post_seq FROM thread_runs
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4 LIMIT 1",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(wake_id)
+        .fetch_optional(self.db.pool())
+        .await
+        else {
+            return;
+        };
+        let rid: String = run_row.get("run_id");
+        let produced_post_seq: Option<i64> = run_row.get("produced_post_seq");
+        let mut produced_seqs: Vec<i64> = sqlx::query_scalar(
+            "SELECT seq FROM thread_posts
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+               AND source_wake_id = $4
+             ORDER BY seq ASC",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .bind(wake_id)
+        .fetch_all(self.db.pool())
+        .await
+        .unwrap_or_default();
+        if let Some(seq) = produced_post_seq
+            && !produced_seqs.contains(&seq)
+        {
+            produced_seqs.push(seq);
+            produced_seqs.sort_unstable();
+        }
+        if produced_seqs.is_empty() {
+            return;
+        }
+        let mut payload = json!({
+            "runId": rid,
+            "homeSite": thread.home_site,
+            "threadId": thread.thread_id,
+            "localThreadId": local_tid,
+            "producedPostSeqs": produced_seqs,
+        });
+        if let Some(first_seq) = produced_post_seq.or_else(|| produced_seqs.first().copied()) {
+            payload["producedPostSeq"] = json!(first_seq);
+        }
+        self.publish_studio_event_with_audience(
+            "run_updated",
+            Some(local_tid),
+            None,
+            &payload,
+            crate::federation::EventAudience::Thread(thread.clone()),
+        );
     }
 
     /// Worker claim with 1-process-per-harness ownership lease and long-poll wakeup (`worker-spec.md` §3.1).
@@ -4145,6 +4519,28 @@ impl FederationEngine {
                 }
                 if let Some(seq) = produced_post_seq_sse {
                     payload["producedPostSeq"] = json!(seq);
+                }
+                let mut produced_seqs_sse: Vec<i64> = sqlx::query_scalar(
+                    "SELECT seq FROM thread_posts
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
+                       AND source_wake_id = $4
+                     ORDER BY seq ASC",
+                )
+                .bind(self.site_id())
+                .bind(&thread.home_site)
+                .bind(&thread.thread_id)
+                .bind(&wake_id_str)
+                .fetch_all(self.db.pool())
+                .await
+                .unwrap_or_default();
+                if let Some(seq) = produced_post_seq_sse
+                    && !produced_seqs_sse.contains(&seq)
+                {
+                    produced_seqs_sse.push(seq);
+                    produced_seqs_sse.sort_unstable();
+                }
+                if !produced_seqs_sse.is_empty() {
+                    payload["producedPostSeqs"] = json!(produced_seqs_sse);
                 }
                 if let Some(u) = usage_snapshot.as_ref() {
                     payload["usage"] = json!(u);

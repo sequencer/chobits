@@ -8583,3 +8583,341 @@ async fn e2e_post_edit_append_only_steer_supersede_cancel_and_history() {
         h.abort();
     }
 }
+
+#[tokio::test]
+async fn queued_same_thread_wakes_batch_and_track_multiple_produced_replies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "batch-site", |_| {}).await;
+    poll_idle_worker(&engine, "codex").await;
+
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let bob = engine
+        .ensure_human_user("idp", "sub-bob", "bob", "Bob")
+        .await
+        .unwrap();
+    engine
+        .grant_console_admin(&alice.address.as_canonical())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT OR REPLACE INTO gate_policy (site_id, gate_cross_harness, gate_cross_site, updated_at)
+         VALUES ('batch-site', 0, 0, 0)",
+    )
+    .execute(engine.db.pool())
+    .await
+    .unwrap();
+
+    let th = engine
+        .create_studio_thread(
+            &alice,
+            CreateThreadReq {
+                title: "Wake Batching + Multi-Reply E2E".into(),
+                body: Some("Opening post".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tid = th["threadId"].as_str().unwrap().to_owned();
+
+    let inv = engine
+        .create_invitation(
+            &alice,
+            &tid,
+            chobits::federation::studio_store::CreateInvitationReq {
+                invitee: bob.address.as_canonical(),
+                role: "talk".into(),
+                disclose_history_confirmed: true,
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .decide_invitation(&bob, inv["invitationId"].as_str().unwrap(), "accept")
+        .await
+        .unwrap();
+
+    let ag = engine
+        .spawn_direct_agent(
+            &alice,
+            SpawnAgentDirectReq {
+                thread_id: tid.clone(),
+                harness: Some("codex".into()),
+                name: Some("coder".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ag_addr = ag["address"].as_str().unwrap().to_owned();
+
+    // Put a hold rule on @coder for Bob so Bob's mention cannot bypass Execution Gate via batching.
+    engine
+        .upsert_agent_policy(&AgentPolicyRule {
+            agent_address: ag_addr.clone(),
+            access_mode: "mesh".into(),
+            allow: vec![alice.address.as_canonical()],
+            hold: vec![bob.address.as_canonical()],
+            approvers: vec![alice.address.as_canonical()],
+            sharable: false,
+            unmatched_action: "hold".into(),
+        })
+        .await
+        .unwrap();
+
+    // 1. Alice posts #2 -> worker claims with supports_steer: false so subsequent mentions queue.
+    engine
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                body: Some(format!("@{ag_addr} initial task")),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+
+    let wc = WorkerClient::new(url.clone(), engine.config.worker_token.clone()).unwrap();
+    let worker_inst = Uuid::new_v4();
+    let claimed1 = wc
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-batch".into(),
+            worker_instance_id: worker_inst,
+            harness: "codex".into(),
+            supports_steer: false,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("worker must claim initial turn");
+    wc.checkpoint(
+        claimed1.attempt_id,
+        &CheckpointRequest::Running {
+            checkpoint_seq: 0,
+            lease_seconds: 60,
+            acked_steer_seq: 0,
+            session_id: claimed1.harness_binding.session_id.clone(),
+            raw_frames: vec![],
+            status_events: vec![],
+            usage: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 2. While #2 is running (non-steerable), Alice posts #3 and #4, and Bob posts #5 (needs hold).
+    let p3 = engine
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                body: Some(format!("@{ag_addr} follow-up one")),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let p4 = engine
+        .submit_studio_post(
+            &alice,
+            &tid,
+            SubmitPostReq {
+                body: Some(format!("@{ag_addr} follow-up two")),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    let p5 = engine
+        .submit_studio_post(
+            &bob,
+            &tid,
+            SubmitPostReq {
+                body: Some(format!("@{ag_addr} bob gated request")),
+                ..Default::default()
+            },
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(p3["seq"].as_i64(), Some(3));
+    assert_eq!(p4["seq"].as_i64(), Some(4));
+    assert_eq!(p5["seq"].as_i64(), Some(5));
+
+    // 3. Complete turn #1 -> #3 and #4 must batch into one turn, while #5 stays held (not bypassed).
+    wc.checkpoint(
+        claimed1.attempt_id,
+        &CheckpointRequest::Completed {
+            checkpoint_seq: 1,
+            acked_steer_seq: 0,
+            harness_binding: HarnessBinding {
+                session_id: "sess-1".into(),
+                harness: "codex".into(),
+                worker_id: "w-batch".into(),
+                permission: "workspace-write".into(),
+            },
+            final_text: "[NO_REPLY]".into(),
+            summary: "done 1".into(),
+            raw_frames: vec![],
+            status_events: vec![],
+            usage: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let claimed2 = wc
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-batch".into(),
+            worker_instance_id: worker_inst,
+            harness: "codex".into(),
+            supports_steer: false,
+            lease_seconds: 60,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("worker must claim batched turn for #3+#4");
+
+    assert_eq!(
+        claimed2.input_snapshot.payload.metadata["post_seq"].as_i64(),
+        Some(4),
+        "promoted wake must be newest coalesced post #4"
+    );
+    let coalesced: Vec<i64> = serde_json::from_value(
+        claimed2.input_snapshot.payload.metadata["coalesced_post_seqs"].clone(),
+    )
+    .unwrap();
+    assert_eq!(coalesced, vec![3, 4], "only Alice's #3 and #4 may batch; Bob's #5 must not");
+    assert!(
+        claimed2.input_snapshot.thread_context.iter().any(|p| p.seq == 3),
+        "batched turn thread_context must include coalesced post #3"
+    );
+
+    // Bob's #5 wake must NOT have been batched or bypassed: it stays waiting while #3+#4 runs.
+    let bob_wake_status: String = sqlx::query_scalar(
+        "SELECT status FROM thread_wakes
+         WHERE site_id = 'batch-site' AND thread_id = $1 AND trigger_post_seq = 5",
+    )
+    .bind(&tid)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(bob_wake_status, "waiting", "Bob's post #5 must stay waiting behind #3+#4");
+
+    // 4. During the batched turn, agent publishes two replies via /agent/v1/reply and finishes silently.
+    wc.checkpoint(
+        claimed2.attempt_id,
+        &CheckpointRequest::Running {
+            checkpoint_seq: 0,
+            lease_seconds: 60,
+            acked_steer_seq: 0,
+            session_id: claimed2.harness_binding.session_id.clone(),
+            raw_frames: vec![],
+            status_events: vec![],
+            usage: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let http = reqwest::Client::new();
+    let r1: Value = http
+        .post(format!("{url}/agent/v1/reply"))
+        .bearer_auth(&claimed2.agent_token)
+        .header("Idempotency-Key", "reply-1")
+        .json(&json!({ "body": "First progress reply for #3" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let r2: Value = http
+        .post(format!("{url}/agent/v1/reply"))
+        .bearer_auth(&claimed2.agent_token)
+        .header("Idempotency-Key", "reply-2")
+        .json(&json!({ "body": "Second final reply for #4" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let r1_seq = r1["seq"].as_i64().unwrap();
+    let r2_seq = r2["seq"].as_i64().unwrap();
+    assert_ne!(r1_seq, r2_seq);
+
+    wc.checkpoint(
+        claimed2.attempt_id,
+        &CheckpointRequest::Completed {
+            checkpoint_seq: 1,
+            acked_steer_seq: 0,
+            harness_binding: HarnessBinding {
+                session_id: "sess-1".into(),
+                harness: "codex".into(),
+                worker_id: "w-batch".into(),
+                permission: "workspace-write".into(),
+            },
+            final_text: "[NO_REPLY]".into(),
+            summary: "replied twice".into(),
+            raw_frames: vec![],
+            status_events: vec![],
+            usage: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 5. Verify Studio thread detail reports coalescedPostSeqs, Batched into #4, and both producedPostSeqs.
+    let detail = engine.get_studio_thread_detail(&alice, &tid, false).await.unwrap();
+    let runs = detail["runs"].as_array().unwrap();
+
+    let run3 = runs
+        .iter()
+        .find(|r| r["triggeredBySeq"].as_i64() == Some(3))
+        .expect("run for #3");
+    assert_eq!(run3["status"].as_str(), Some("completed"));
+    assert_eq!(run3["publicationStatus"].as_str(), Some("silent"));
+    assert_eq!(run3["summary"].as_str(), Some("Batched into #4"));
+
+    let run4 = runs
+        .iter()
+        .find(|r| r["triggeredBySeq"].as_i64() == Some(4))
+        .expect("run for #4");
+    assert_eq!(run4["coalescedPostSeqs"], json!([3, 4]));
+    assert_eq!(run4["producedPostSeqs"], json!([r1_seq, r2_seq]));
+
+    // Once #3+#4 completes, Bob's #5 wake is evaluated and held by Execution Gate (never bypassed).
+    let bob_holds: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM execution_holds
+         WHERE site_id = 'batch-site' AND thread_id = $1 AND trigger_post_seq = 5 AND status = 'pending'",
+    )
+    .bind(&tid)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(bob_holds, 1, "Bob's post #5 must be held by Execution Gate after #3+#4 finishes");
+
+    for h in handles {
+        h.abort();
+    }
+}

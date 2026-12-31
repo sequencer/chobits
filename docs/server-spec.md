@@ -1007,6 +1007,14 @@ Apply this rule to ordinary wakes, automatic steering and ephemeral requests.
 A release grants access only to the requested agent. Spawn authorization
 remains scoped to the worker and account borrowing is separate.
 
+Before queuing a new ordinary turn, group waiting unedited mentions for the
+same thread and target membership with matching permissions. Evaluate every
+request independently. Exclude expired wakes, folded posts, side queries and
+wakes tied to an approval. The last eligible wake anchors the turn. Complete
+earlier runs silently and retain their links to the batch. Studio reports
+the sorted input post numbers in `coalescedPostSeqs` and all reply numbers
+in `producedPostSeqs`. Preserve the singular reply field for older clients.
+
 On upgrade retire unexpired pending worker prompts for existing agents.
 Return affected held wakes to admission only when no other blocking hold
 remains. Preserve prior decisions and expiry handling.

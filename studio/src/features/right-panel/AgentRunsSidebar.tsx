@@ -546,11 +546,16 @@ function RunDetails({ thread, selectedRun, onActionError }: AgentRunsSidebarProp
             <Button kind="ghost" size="sm" onClick={() => actions.openThread(thread.id, selectedRun.triggeredBySeq)}>
               {tp('runTriggerPostLink', { seq: selectedRun.triggeredBySeq })}
             </Button>
-            {selectedRun.producedPostSeq !== undefined && (
-              <Button kind="ghost" size="sm" onClick={() => actions.openThread(thread.id, selectedRun.producedPostSeq!)}>
-                {tp('runOutputPostLink', { seq: selectedRun.producedPostSeq })}
+            {Array.from(
+              new Set([
+                ...(selectedRun.producedPostSeqs ?? []),
+                ...(selectedRun.producedPostSeq == null ? [] : [selectedRun.producedPostSeq]),
+              ]),
+            ).map((seq) => (
+              <Button key={seq} kind="ghost" size="sm" onClick={() => actions.openThread(thread.id, seq)}>
+                {tp('runOutputPostLink', { seq })}
               </Button>
-            )}
+            ))}
           </div>
         }
       >
