@@ -528,6 +528,10 @@ async fn serve_axum_connect_info_until(
 #[cfg(test)]
 mod tests {
     use super::resolve_studio_dist;
+    use chobits::federation::http::studio_static_routes;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
 
     #[test]
     fn studio_dist_resolution_checks_index_html() {
@@ -542,6 +546,47 @@ mod tests {
         assert_eq!(
             resolve_studio_dist(Some(&root)),
             Some((root.clone(), index))
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn studio_static_never_pins_an_old_build() {
+        let root =
+            std::env::temp_dir().join(format!("chobits-static-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(root.join("index.html"), "<!doctype html>").unwrap();
+        std::fs::write(root.join("assets/app-12345678.js"), "1").unwrap();
+        let app = studio_static_routes(Some((root.clone(), root.join("index.html"))), None);
+        let get = async |path: &str| {
+            let req = Request::get(path)
+                .header("if-modified-since", "Fri, 01 Jan 2100 00:00:00 GMT")
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            let cache = resp.headers()["cache-control"].to_str().unwrap().to_owned();
+            (resp.status(), cache)
+        };
+        for page in ["/", "/threads/th-1"] {
+            assert_eq!(get(page).await, (StatusCode::OK, "no-store".to_owned()));
+        }
+        assert_eq!(
+            get("/assets/gone-12345678.js").await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        let hit = Request::get("/assets/app-12345678.js")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(hit).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            resp.headers()["cache-control"]
+                .to_str()
+                .unwrap()
+                .contains("immutable")
         );
 
         let _ = std::fs::remove_dir_all(&root);

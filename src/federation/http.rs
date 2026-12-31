@@ -61,6 +61,28 @@ use tokio_stream::wrappers::ReceiverStream;
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
+async fn studio_cache_headers(mut req: Request, next: Next) -> Response {
+    let hashed = req.uri().path().starts_with("/assets/");
+    if !hashed {
+        req.headers_mut().remove(header::IF_MODIFIED_SINCE);
+    }
+    let mut resp = next.run(req).await;
+    let ok = resp.status().is_success();
+    let headers = resp.headers_mut();
+    if !hashed {
+        headers.remove(header::LAST_MODIFIED);
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static(if hashed && ok {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-store"
+        }),
+    );
+    resp
+}
+
 async fn unmounted_studio_root() -> impl IntoResponse {
     (
         StatusCode::OK,
@@ -101,7 +123,10 @@ pub fn studio_static_routes(
         .route("/internal/{*rest}", any(static_surface_not_found));
     match studio_dist {
         Some((dir, index)) => {
-            router.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)))
+            router
+                .nest_service("/assets", ServeDir::new(dir.join("assets")))
+                .fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)))
+                .layer(middleware::from_fn(studio_cache_headers))
         }
         None => {
             router = router.route("/", get(unmounted_studio_root));
