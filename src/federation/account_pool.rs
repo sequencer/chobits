@@ -6,6 +6,7 @@ use crate::federation::crypto::{
     canonical_hash, extract_raw_json_member, verify_signed_peer_slot_sync_verbatim,
 };
 use crate::federation::db::{dt_to_ms, parse_json, to_json};
+use crate::federation::gate::HoldEventNotice;
 use crate::federation::site_registry::UpsertSiteResource;
 use crate::federation::studio_replay::EventAudience;
 use crate::federation::types::{
@@ -2284,17 +2285,22 @@ impl FederationEngine {
 
         // Invalidate pending borrow holds for this slot.
         let slot_res = slot_resource_address(slot_id, self.site_id())?;
-        sqlx::query(
+        let inv_rows = sqlx::query(
             "UPDATE execution_holds
              SET status = 'invalidated', decided_by = $3, decided_at = $4
-             WHERE site_id = $1 AND target_address = $2 AND status = 'pending'",
+             WHERE site_id = $1 AND target_address = $2 AND status = 'pending'
+             RETURNING id, home_site, thread_id, approvers_json, requester_address",
         )
         .bind(self.site_id())
         .bind(slot_res.as_canonical())
         .bind(actor.address.as_canonical())
         .bind(now_ms)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
+        let mut hold_events = Vec::with_capacity(inv_rows.len());
+        for r in &inv_rows {
+            hold_events.push(HoldEventNotice::invalidated(r)?);
+        }
 
         let updated_row = self
             .load_worker_account_row_tx(&mut tx, slot_id)
@@ -2314,6 +2320,7 @@ impl FederationEngine {
             )
             .await?;
         tx.commit().await?;
+        self.publish_hold_events(&hold_events).await;
 
         // Enqueue worker logout command so the worker wipes credentials on disk.
         self.account_pool.enqueue_command(
@@ -3961,6 +3968,7 @@ impl FederationEngine {
         let slot_res = slot_resource_address(&payload.slot_id, &payload.origin_site)?;
 
         let mut tx = self.db.begin_write().await?;
+        let mut hold_events: Vec<HoldEventNotice> = Vec::new();
         match payload.action.as_str() {
             "revoke" => {
                 sqlx::query(
@@ -3982,16 +3990,20 @@ impl FederationEngine {
                 .execute(&mut *tx)
                 .await?;
 
-                sqlx::query(
+                let inv_rows = sqlx::query(
                     "UPDATE execution_holds
                      SET status = 'invalidated', decided_by = 'peer-revoke', decided_at = $3
-                     WHERE site_id = $1 AND target_address = $2 AND status = 'pending'",
+                     WHERE site_id = $1 AND target_address = $2 AND status = 'pending'
+                     RETURNING id, home_site, thread_id, approvers_json, requester_address",
                 )
                 .bind(self.site_id())
                 .bind(slot_res.as_canonical())
                 .bind(now_ms)
-                .execute(&mut *tx)
+                .fetch_all(&mut *tx)
                 .await?;
+                for r in &inv_rows {
+                    hold_events.push(HoldEventNotice::invalidated(r)?);
+                }
             }
             "upsert" => {
                 if !is_valid_slot_health(&payload.health) {
@@ -4133,6 +4145,7 @@ impl FederationEngine {
         }
         let has_peer_models = !payload.models.is_empty() || payload.action == "upsert";
         tx.commit().await?;
+        self.publish_hold_events(&hold_events).await;
 
         self.publish_studio_event_with_audience(
             "worker_accounts_updated",

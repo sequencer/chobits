@@ -10,11 +10,12 @@ export function needsSnapshot(hello: StudioHello, previous: StudioHello): boolea
 
 export function createStreamRecovery(options: {
   refreshThread: (threadId: string) => Promise<void>;
+  refreshHolds: () => Promise<void>;
   refreshAll: () => Promise<void>;
   onRestoring: (pending: boolean) => void;
 }) {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let closed = false, running = false, refreshAll = false, disconnected = false, recovering = false;
+  let holdsPending = false, closed = false, running = false, refreshAll = false, disconnected = false, recovering = false;
   const pending = new Set<string>();
 
   function schedule(delay = 150) {
@@ -25,6 +26,8 @@ export function createStreamRecovery(options: {
         if (closed || disconnected) return;
         running = true;
         const all = refreshAll || pending.size > 4;
+        const holds = holdsPending;
+        holdsPending = false;
         refreshAll = false;
         const targets = [...pending];
         pending.clear();
@@ -34,7 +37,9 @@ export function createStreamRecovery(options: {
             await options.refreshAll();
             if (!closed && recovering && !refreshAll) { recovering = false; options.onRestoring(disconnected); }
           } else {
-            const results = await Promise.allSettled(targets.map((id) => options.refreshThread(id)));
+            const requests = targets.map((id) => options.refreshThread(id));
+            if (holds) requests.push(options.refreshHolds());
+            const results = await Promise.allSettled(requests);
             if (results.some((r) => r.status === 'rejected')) refreshAll = true;
           }
         } catch {
@@ -42,15 +47,16 @@ export function createStreamRecovery(options: {
         } finally {
           running = false;
           if (recovering && !all) refreshAll = true;
-          if (refreshAll || pending.size) schedule(retry ? 3000 : 150);
+          if (refreshAll || holdsPending || pending.size) schedule(retry ? 3000 : 150);
         }
       })();
     }, delay);
   }
 
   return {
-    connected() { disconnected = false; options.onRestoring(recovering); if (refreshAll || pending.size) schedule(); },
+    connected() { disconnected = false; options.onRestoring(recovering); if (refreshAll || holdsPending || pending.size) schedule(); },
     disconnected() { disconnected = true; options.onRestoring(true); },
+    refreshHolds() { holdsPending = true; schedule(); },
     refresh(threadId?: string | null) { if (threadId) pending.add(threadId); else refreshAll = true; schedule(); },
     resync(activeThreads: string[]) {
       recovering = true;

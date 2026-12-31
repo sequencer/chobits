@@ -422,13 +422,17 @@ impl FederationEngine {
                         let _ = self
                             .release_outbox_blob_holds_tx(&mut *tx, item.operation_id)
                             .await;
-                        let needs_admit = self
+                        let (needs_admit, inv_events) = self
                             .apply_outbox_receipt_tx(&mut *tx, item, &signed.payload, &receipt)
                             .await
-                            .unwrap_or(false);
-                        let _ = tx.commit().await;
-                        if needs_admit {
-                            self.notify_wake_admission();
+                            .unwrap_or_default();
+                        if tx.commit().await.is_ok() {
+                            for ev in &inv_events {
+                                self.publish_invitation_event(ev);
+                            }
+                            if needs_admit {
+                                self.notify_wake_admission();
+                            }
                         }
                     }
                 }
@@ -444,13 +448,17 @@ impl FederationEngine {
                     let _ = self
                         .release_outbox_blob_holds_tx(&mut *tx, item.operation_id)
                         .await;
-                    let needs_admit = self
+                    let (needs_admit, inv_events) = self
                         .apply_outbox_receipt_tx(&mut *tx, item, &signed.payload, &receipt)
                         .await
-                        .unwrap_or(false);
-                    let _ = tx.commit().await;
-                    if needs_admit {
-                        self.notify_wake_admission();
+                        .unwrap_or_default();
+                    if tx.commit().await.is_ok() {
+                        for ev in &inv_events {
+                            self.publish_invitation_event(ev);
+                        }
+                        if needs_admit {
+                            self.notify_wake_admission();
+                        }
                     }
                 }
                 OutboxDispatchOutcome::Delivered(receipt)
@@ -691,11 +699,12 @@ impl FederationEngine {
         item: &OutboxRow,
         op: &ThreadOpPayload,
         receipt: &SignedThreadReceipt,
-    ) -> FedResult<bool> {
+    ) -> FedResult<(bool, Vec<crate::federation::studio_store::InvitationEventNotice>)> {
         let now_str = Utc::now().to_rfc3339();
         let now_ms = dt_to_ms(Utc::now());
         let status = receipt.payload.status.as_str();
         let mut needs_admit = false;
+        let mut inv_events = Vec::new();
 
         if status == "committed" {
             let committed_seq = receipt.payload.result.get("seq").and_then(Value::as_i64);
@@ -749,10 +758,11 @@ impl FederationEngine {
             {
                 let new_st = if decision == "accept" { "accepted" } else { "declined" };
                 let mid = receipt.payload.result.get("membership_id").and_then(Value::as_str);
-                sqlx::query(
+                let updated = sqlx::query(
                     "UPDATE thread_invitations
                      SET status = $5, decided_at = $6, membership_id = COALESCE($7, membership_id), updated_at = $6
-                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND invitation_id = $4",
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND invitation_id = $4
+                     RETURNING thread_title, inviter_address, invitee_address, role, expires_at, created_at",
                 )
                 .bind(self.site_id())
                 .bind(&item.home_site)
@@ -761,8 +771,26 @@ impl FederationEngine {
                 .bind(new_st)
                 .bind(&now_str)
                 .bind(mid)
-                .execute(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await?;
+                if let Some(r) = updated {
+                    inv_events.push(crate::federation::studio_store::InvitationEventNotice {
+                        kind: "invitation_updated",
+                        invitation_id: inv_id.to_owned(),
+                        thread: ThreadRef {
+                            home_site: item.home_site.clone(),
+                            thread_id: item.thread_id.clone(),
+                        },
+                        thread_title: r.try_get("thread_title")?,
+                        inviter: r.try_get("inviter_address")?,
+                        invitee: r.try_get("invitee_address")?,
+                        role: r.try_get("role")?,
+                        status: new_st.to_owned(),
+                        expires_at: r.try_get("expires_at")?,
+                        created_at: r.try_get("created_at")?,
+                        updated_at: Some(now_str.clone()),
+                    });
+                }
             }
 
             // Handle confirmed session-lost replacement membership on joined executing site (Finding 19).
@@ -976,7 +1004,7 @@ impl FederationEngine {
         {
             let _ = status;
         }
-        Ok(needs_admit)
+        Ok((needs_admit, inv_events))
     }
 
     pub(crate) async fn settle_idempotency_key_tx(

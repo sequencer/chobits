@@ -19,6 +19,12 @@ pub enum EventAudience {
     PublicSite,
     /// Scoped to current authorized readers of the canonical ThreadRef.
     Thread(ThreadRef),
+    /// Scoped to current authorized readers of the canonical ThreadRef OR specific canonical user addresses (plus optional site admins).
+    ThreadOrUsers {
+        thread: ThreadRef,
+        addresses: Vec<String>,
+        include_site_admins: bool,
+    },
     /// Scoped to current authorized readers of the home project.
     Project(String),
     /// Scoped to specific canonical user addresses (plus optional site admins).

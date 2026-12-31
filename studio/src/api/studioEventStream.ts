@@ -1,4 +1,4 @@
-import { normalizeUsage } from './wireAdapters';
+import { normalizeExecutionHold, normalizeUsage } from './wireAdapters';
 import { useCallback, useEffect, useRef, type Dispatch, type SetStateAction } from 'react';
 import type {
   ApprovalHistoryItem,
@@ -104,6 +104,10 @@ export function useStudioEventStream({
 
     const recovery = createStreamRecovery({
       onRestoring: setStreamReconnecting,
+      refreshHolds: async () => {
+        const holds = await api.apiListGateHolds('pending');
+        if (!cancelled) setExecutionHolds(holds);
+      },
       refreshAll: async () => {
         const data = await api.fetchStudioBootstrap();
         handleBootstrapSnapshot(data);
@@ -368,6 +372,7 @@ export function useStudioEventStream({
         if (inv.id) {
           setInvitations((prev) => upsertById(prev, inv, evt.type === 'invitation_created'));
         }
+        if (inv.status === 'accepted' && !p.thread) recovery.refresh();
         if (p.thread && typeof p.thread === 'object') {
           const u = normalizeThread(p.thread);
           if (u.id) {
@@ -563,9 +568,25 @@ export function useStudioEventStream({
             prev.some((t) => t.id === u.id) ? prev.map((t) => (t.id === u.id ? mergeThreadPreservingLiveRuns(t, u) : t)) : [u, ...prev],
           );
         }
-        if (p.hold?.id) setExecutionHolds((prev) => upsertById(prev, p.hold!));
+        if (p.hold?.id) {
+          const hold = normalizeExecutionHold(p.hold);
+          setExecutionHolds((prev) => upsertById(prev, hold));
+        }
         if (p.invitation?.id) setInvitations((prev) => upsertById(prev, p.invitation!));
         if (p.resourceShare?.id) setResourceShares((prev) => upsertById(prev, p.resourceShare!));
+      }
+
+      if (evt.type === 'hold_created' || evt.type === 'hold_updated' || evt.type === 'hold_decided') {
+        const p = innerPayload as { threadId?: string; homeSite?: string; localThreadId?: string } | null;
+        const tid = p?.threadId ?? eventThreadId;
+        recovery.refreshHolds();
+        if (tid && tid !== '_slot_borrow') {
+          const target = read().threads.find((t) =>
+            p?.localThreadId ? t.id === p.localThreadId : matchThread(t, tid, p?.homeSite ?? eventHomeSite),
+          );
+          recovery.refresh(target?.id);
+        }
+        return;
       }
 
       const knownTarget = eventThreadId

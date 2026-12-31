@@ -678,7 +678,7 @@ export class DemoVirtualServer {
         };
       }
     }
-    if (root === 'gate' || (root === 'resources' && segments[1] === 'shares')) return this.handleGateAndSharesRoute(upper, segments, body);
+    if (root === 'gate' || (root === 'resources' && segments[1] === 'shares')) return this.handleGateAndSharesRoute(upper, segments, body, parsedUrl.searchParams);
     if (root === 'cronjobs') return this.handleCronjobsRoute(upper, sub, body);
     return ok();
   }
@@ -1365,10 +1365,11 @@ export class DemoVirtualServer {
     return ok();
   }
 
-  private handleGateAndSharesRoute(method: string, segments: string[], body: Record<string, unknown>): VirtualHttpResponse {
+  private handleGateAndSharesRoute(method: string, segments: string[], body: Record<string, unknown>, query: URLSearchParams): VirtualHttpResponse {
     if (segments[0] === 'gate') {
       if (segments[1] === 'holds' && segments.length === 2 && method === 'GET') {
-        return ok(this.state.executionHolds);
+        const status = query.get('status');
+        return ok(this.state.executionHolds.filter((hold) => !status || hold.status === status));
       }
       if (segments[1] === 'holds' && segments[2] && segments[3] === 'decision' && method === 'POST') {
         return this.handleHoldDecision(segments[2], body as unknown as HoldDecisionRequest);

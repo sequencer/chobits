@@ -6,6 +6,8 @@ use crate::federation::FederationEngine;
 use crate::federation::blobs::markdown_code_ranges;
 use crate::federation::crypto::sha256_hex;
 use crate::federation::db::{dt_to_ms, ms_to_dt, parse_json, to_json};
+use crate::federation::gate::HoldEventNotice;
+use crate::federation::studio_replay::EventAudience;
 use crate::federation::types::{
     Actor, Address, AttachmentManifest, FedError, FedResult, HarnessModelSpec,
     PROTOCOL_VERSION, RevisionEffect, ThreadOpPayload, ThreadRef, ThreadRole, WorkerCatalogEntry,
@@ -40,6 +42,48 @@ pub fn validate_idempotency_key_header(raw: Option<&str>) -> FedResult<Option<St
         ));
     }
     Ok(Some(trimmed.to_owned()))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct InvitationEventNotice {
+    pub kind: &'static str,
+    pub invitation_id: String,
+    pub thread: ThreadRef,
+    pub thread_title: String,
+    pub inviter: String,
+    pub invitee: String,
+    pub role: String,
+    pub status: String,
+    pub expires_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: Option<String>,
+}
+
+impl FederationEngine {
+    pub(crate) fn publish_invitation_event(&self, notice: &InvitationEventNotice) {
+        let mut payload = json!({
+            "invitationId": notice.invitation_id,
+            "homeSite": notice.thread.home_site,
+            "threadId": notice.thread.thread_id,
+            "threadTitle": notice.thread_title,
+            "inviter": notice.inviter,
+            "invitee": notice.invitee,
+            "role": notice.role,
+            "status": notice.status,
+            "expiresAt": notice.expires_at,
+            "createdAt": notice.created_at,
+        });
+        if let Some(ref ua) = notice.updated_at {
+            payload["updatedAt"] = json!(ua);
+        }
+        self.publish_studio_event_with_audience(
+            notice.kind,
+            None,
+            None,
+            &payload,
+            EventAudience::user(notice.invitee.clone()),
+        );
+    }
 }
 
 struct ViewerThreadAttention {
@@ -1377,8 +1421,9 @@ impl FederationEngine {
         // Optional opening post.
         let mut wake_admit = false;
         let mut first_seq: Option<i64> = None;
+        let mut hold_events: Vec<HoldEventNotice> = Vec::new();
         if !initial_body.is_empty() || !validated_atts.is_empty() {
-            let (seq, _, wakes) = self
+            let (seq, _, wakes, post_holds) = self
                 .commit_home_post_tx(
                     &mut *tx,
                     &tref,
@@ -1397,6 +1442,7 @@ impl FederationEngine {
                 .await?;
             first_seq = Some(seq);
             wake_admit = !wakes.is_empty();
+            hold_events.extend(post_holds);
             // Consume pre-thread staging rows so they cannot be reused on another thread.
             for att in &validated_atts {
                 sqlx::query(
@@ -1447,6 +1493,7 @@ impl FederationEngine {
         }
 
         tx.commit().await?;
+        self.publish_hold_events(&hold_events).await;
         if validated_repos.iter().any(|r| r.auto_clone) {
             let _ = self.ensure_workspace_initialized(&tref).await;
         }
@@ -1488,8 +1535,9 @@ impl FederationEngine {
         fused_source_seqs: Vec<i64>,
         silent: bool,
         skipped_targets: &[String],
-    ) -> FedResult<(i64, Vec<RevisionEffect>, Vec<(Uuid, String, Address)>)> {
+    ) -> FedResult<(i64, Vec<RevisionEffect>, Vec<(Uuid, String, Address)>, Vec<HoldEventNotice>)> {
         validate_skipped_targets(skipped_targets)?;
+        let mut hold_events: Vec<HoldEventNotice> = Vec::new();
         let trow = sqlx::query(
             "SELECT status, current_seq FROM threads
              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
@@ -2070,6 +2118,12 @@ impl FederationEngine {
                 .bind(now_ms)
                 .execute(&mut *tx)
                 .await?;
+                hold_events.push(HoldEventNotice::created(
+                    hold_id,
+                    thread.clone(),
+                    Vec::new(),
+                    author.as_canonical(),
+                ));
             }
             scheduled_wakes.push((wid, String::new(), res.address.clone()));
         }
@@ -2181,7 +2235,7 @@ impl FederationEngine {
             });
         }
 
-        Ok((seq, effects, scheduled_wakes))
+        Ok((seq, effects, scheduled_wakes, hold_events))
     }
 
     /// Finalize scheduled wakes after `append_home_revision_tx` commits a revision number.
@@ -2264,8 +2318,8 @@ impl FederationEngine {
         fused_source_seqs: Vec<i64>,
         silent: bool,
         skipped_targets: &[String],
-    ) -> FedResult<(i64, u64, Vec<String>)> {
-        let (seq, effects, scheduled_wakes) = self
+    ) -> FedResult<(i64, u64, Vec<String>, Vec<HoldEventNotice>)> {
+        let (seq, effects, scheduled_wakes, hold_events) = self
             .plan_and_insert_home_post_tx(
                 tx,
                 thread,
@@ -2297,7 +2351,7 @@ impl FederationEngine {
                 scheduled_wakes,
             )
             .await?;
-        Ok((seq, change.revision, wake_ids))
+        Ok((seq, change.revision, wake_ids, hold_events))
     }
 
     /// Commit an append-only edit for an existing human post on the home site inside the caller's write tx.
@@ -2320,9 +2374,10 @@ impl FederationEngine {
         silent: bool,
         skipped_targets: &[String],
         expected_edit_seq: Option<i64>,
-    ) -> FedResult<(PostEditDto, u64, Vec<String>, Vec<String>)> {
+    ) -> FedResult<(PostEditDto, u64, Vec<String>, Vec<String>, Vec<HoldEventNotice>)> {
         let now = now_iso();
         let now_ms = dt_to_ms(Utc::now());
+        let mut hold_events: Vec<HoldEventNotice> = Vec::new();
 
         let trow = sqlx::query(
             "SELECT status, current_revision FROM threads
@@ -2741,18 +2796,22 @@ impl FederationEngine {
                     }
 
                     if !skip_turn_cancel {
-                        sqlx::query(
+                        let inv_rows = sqlx::query(
                             "UPDATE execution_holds SET status = 'invalidated', decided_at = $5
                              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
-                               AND status = 'pending'",
+                               AND status = 'pending'
+                             RETURNING id, home_site, thread_id, approvers_json, requester_address",
                         )
                         .bind(self.site_id())
                         .bind(&thread.home_site)
                         .bind(&thread.thread_id)
                         .bind(&pw_id)
                         .bind(now_ms)
-                        .execute(&mut *tx)
+                        .fetch_all(&mut *tx)
                         .await?;
+                        for r in &inv_rows {
+                            hold_events.push(HoldEventNotice::invalidated(r)?);
+                        }
 
                         if cancel_immediately {
                             sqlx::query(
@@ -2806,18 +2865,22 @@ impl FederationEngine {
                     .bind(now_ms)
                     .execute(&mut *tx)
                     .await?;
-                    sqlx::query(
+                    let inv_rows = sqlx::query(
                         "UPDATE execution_holds SET status = 'invalidated', decided_at = $5
                          WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
-                           AND status = 'pending'",
+                           AND status = 'pending'
+                         RETURNING id, home_site, thread_id, approvers_json, requester_address",
                     )
                     .bind(self.site_id())
                     .bind(&thread.home_site)
                     .bind(&thread.thread_id)
                     .bind(&pw_id)
                     .bind(now_ms)
-                    .execute(&mut *tx)
+                    .fetch_all(&mut *tx)
                     .await?;
+                    for r in &inv_rows {
+                        hold_events.push(HoldEventNotice::invalidated(r)?);
+                    }
                     let rids: Vec<String> = sqlx::query_scalar(
                         "UPDATE thread_runs
                          SET status = 'cancelled', summary = $5, finished_at = $6
@@ -2896,18 +2959,22 @@ impl FederationEngine {
                         .bind(now_ms)
                         .execute(&mut *tx)
                         .await?;
-                        sqlx::query(
+                        let inv_rows = sqlx::query(
                             "UPDATE execution_holds SET status = 'invalidated', decided_at = $5
                              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
-                               AND status = 'pending'",
+                               AND status = 'pending'
+                             RETURNING id, home_site, thread_id, approvers_json, requester_address",
                         )
                         .bind(self.site_id())
                         .bind(&thread.home_site)
                         .bind(&thread.thread_id)
                         .bind(&pw_id)
                         .bind(now_ms)
-                        .execute(&mut *tx)
+                        .fetch_all(&mut *tx)
                         .await?;
+                        for r in &inv_rows {
+                            hold_events.push(HoldEventNotice::invalidated(r)?);
+                        }
                         let rids: Vec<String> = sqlx::query_scalar(
                             "UPDATE thread_runs
                              SET status = 'cancelled', summary = $5, finished_at = $6
@@ -2944,18 +3011,22 @@ impl FederationEngine {
                     .bind(now_ms)
                     .execute(&mut *tx)
                     .await?;
-                    sqlx::query(
+                    let inv_rows = sqlx::query(
                         "UPDATE execution_holds SET status = 'invalidated', decided_at = $5
                          WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
-                           AND status = 'pending'",
+                           AND status = 'pending'
+                         RETURNING id, home_site, thread_id, approvers_json, requester_address",
                     )
                     .bind(self.site_id())
                     .bind(&thread.home_site)
                     .bind(&thread.thread_id)
                     .bind(&pw_id)
                     .bind(now_ms)
-                    .execute(&mut *tx)
+                    .fetch_all(&mut *tx)
                     .await?;
+                    for r in &inv_rows {
+                        hold_events.push(HoldEventNotice::invalidated(r)?);
+                    }
                     let rids: Vec<String> = sqlx::query_scalar(
                         "UPDATE thread_runs
                          SET status = 'cancelled', summary = $5, finished_at = $6
@@ -3305,6 +3376,12 @@ impl FederationEngine {
                     .bind(now_ms)
                     .execute(&mut *tx)
                     .await?;
+                    hold_events.push(HoldEventNotice::created(
+                        hold_id,
+                        thread.clone(),
+                        Vec::new(),
+                        actor.as_canonical(),
+                    ));
                 }
                 scheduled_wakes.push((wid, String::new(), res.address.clone()));
             }
@@ -3402,7 +3479,7 @@ impl FederationEngine {
             )
             .await?;
 
-        Ok((edit_dto, change.revision, wake_ids, cancelled_wake_ids))
+        Ok((edit_dto, change.revision, wake_ids, cancelled_wake_ids, hold_events))
     }
 
     /// Build a complete `RevisionEffect` for a `thread_runs` row matching `build_thread_snapshot_tx`.
@@ -3517,7 +3594,7 @@ impl FederationEngine {
         thread: &ThreadRef,
         now_str: &str,
         now_ms: i64,
-    ) -> FedResult<(Vec<String>, Vec<String>)> {
+    ) -> FedResult<(Vec<String>, Vec<String>, Vec<HoldEventNotice>)> {
         sqlx::query(
             "UPDATE thread_wakes SET status = 'cancelled', updated_at = $4
              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
@@ -3530,16 +3607,21 @@ impl FederationEngine {
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(
+        let inv_rows = sqlx::query(
             "UPDATE execution_holds SET status = 'invalidated', decided_at = $4
-             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND status = 'pending'",
+             WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND status = 'pending'
+             RETURNING id, home_site, thread_id, approvers_json, requester_address",
         )
         .bind(self.site_id())
         .bind(&thread.home_site)
         .bind(&thread.thread_id)
         .bind(now_ms)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
+        let mut hold_events = Vec::with_capacity(inv_rows.len());
+        for r in &inv_rows {
+            hold_events.push(HoldEventNotice::invalidated(r)?);
+        }
 
         // Fence in-flight attempts by clearing agent_token_hash; cancel queued/reconciling turns immediately.
         sqlx::query(
@@ -3611,7 +3693,7 @@ impl FederationEngine {
         .execute(&mut *tx)
         .await?;
 
-        Ok((run_ids, spawn_ids))
+        Ok((run_ids, spawn_ids, hold_events))
     }
 
     /// Retire all outstanding work, pending spawns, and summary assignment for a revoked membership
@@ -3623,7 +3705,7 @@ impl FederationEngine {
         membership_id: &str,
         now_str: &str,
         now_ms: i64,
-    ) -> FedResult<(Vec<String>, Vec<String>, bool)> {
+    ) -> FedResult<(Vec<String>, Vec<String>, bool, Vec<HoldEventNotice>)> {
         let member_addr: Option<String> = sqlx::query_scalar(
             "SELECT member_address FROM thread_memberships
              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND membership_id = $4",
@@ -3648,18 +3730,23 @@ impl FederationEngine {
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(
+        let inv_rows = sqlx::query(
             "UPDATE execution_holds SET status = 'invalidated', decided_at = $5
              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-               AND target_membership_id = $4 AND status = 'pending'",
+               AND target_membership_id = $4 AND status = 'pending'
+             RETURNING id, home_site, thread_id, approvers_json, requester_address",
         )
         .bind(self.site_id())
         .bind(&thread.home_site)
         .bind(&thread.thread_id)
         .bind(membership_id)
         .bind(now_ms)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
+        let mut hold_events = Vec::with_capacity(inv_rows.len());
+        for r in &inv_rows {
+            hold_events.push(HoldEventNotice::invalidated(r)?);
+        }
 
         sqlx::query(
             "UPDATE turn_attempts SET agent_token_hash = NULL
@@ -3752,7 +3839,7 @@ impl FederationEngine {
             }
         }
 
-        Ok((run_ids, spawn_ids, cleared_summary_agent))
+        Ok((run_ids, spawn_ids, cleared_summary_agent, hold_events))
     }
 
     pub(crate) async fn set_thread_status_home_tx(
@@ -3761,7 +3848,7 @@ impl FederationEngine {
         thread: &ThreadRef,
         actor: &Address,
         new_status: &str,
-    ) -> FedResult<u64> {
+    ) -> FedResult<(u64, Vec<HoldEventNotice>)> {
         let now = now_iso();
         let now_ms = dt_to_ms(Utc::now());
         sqlx::query(
@@ -3777,10 +3864,12 @@ impl FederationEngine {
         .await?;
 
         let mut effects = Vec::new();
+        let mut hold_events = Vec::new();
         if new_status == "closed" {
-            let (run_ids, spawn_ids) = self
+            let (run_ids, spawn_ids, retired_holds) = self
                 .retire_thread_work_on_close_tx(tx, thread, &now, now_ms)
                 .await?;
+            hold_events.extend(retired_holds);
             for rid in run_ids {
                 if let Some(eff) = self.build_run_effect_tx(tx, thread, &rid).await? {
                     effects.push(eff);
@@ -3809,7 +3898,7 @@ impl FederationEngine {
             .await?;
 
         let _ = actor;
-        Ok(change.revision)
+        Ok((change.revision, hold_events))
     }
 
     pub(crate) async fn remove_membership_home_tx(
@@ -3818,7 +3907,7 @@ impl FederationEngine {
         thread: &ThreadRef,
         membership_id: Uuid,
         _actor: &Address,
-    ) -> FedResult<u64> {
+    ) -> FedResult<(u64, Vec<HoldEventNotice>)> {
         let now = now_iso();
         let now_ms = dt_to_ms(Utc::now());
         let mid_str = membership_id.hyphenated().to_string();
@@ -3855,7 +3944,7 @@ impl FederationEngine {
         .execute(&mut *tx)
         .await?;
 
-        let (run_ids, spawn_ids, cleared_summary_agent) = self
+        let (run_ids, spawn_ids, cleared_summary_agent, hold_events) = self
             .retire_membership_work_tx(tx, thread, &mid_str, &now, now_ms)
             .await?;
 
@@ -3897,7 +3986,7 @@ impl FederationEngine {
         .bind(change.revision as i64)
         .execute(&mut *tx)
         .await?;
-        Ok(change.revision)
+        Ok((change.revision, hold_events))
     }
 
     /// Validate that `source_seqs` contains >= 2 distinct active (unfolded) posts lying strictly
@@ -4002,7 +4091,7 @@ impl FederationEngine {
         reviewer: &Address,
         source_seqs: &[i64],
         markdown: &str,
-    ) -> FedResult<(i64, u64)> {
+    ) -> FedResult<(i64, u64, Vec<HoldEventNotice>)> {
         let body = markdown.trim();
         if body.is_empty() {
             return Err(FedError::BadRequest(
@@ -4027,6 +4116,7 @@ impl FederationEngine {
         .fetch_all(&mut *tx)
         .await?;
         let now_ms = dt_to_ms(Utc::now());
+        let mut hold_events: Vec<HoldEventNotice> = Vec::new();
         for dr in draft_rows {
             let did: String = dr.try_get("id")?;
             let dseqs: Vec<i64> = serde_json::from_str(&dr.try_get::<String, _>("source_seqs_json")?)
@@ -4056,6 +4146,26 @@ impl FederationEngine {
                     .bind(now_ms)
                     .execute(&mut *tx)
                     .await;
+                    if let Ok(inv_rows) = sqlx::query(
+                        "UPDATE execution_holds SET status = 'invalidated', decided_at = $5
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
+                           AND status = 'pending'
+                         RETURNING id, home_site, thread_id, approvers_json, requester_address",
+                    )
+                    .bind(self.site_id())
+                    .bind(&thread.home_site)
+                    .bind(&thread.thread_id)
+                    .bind(&wid)
+                    .bind(now_ms)
+                    .fetch_all(&mut *tx)
+                    .await
+                    {
+                        for r in &inv_rows {
+                            if let Ok(notice) = HoldEventNotice::invalidated(r) {
+                                hold_events.push(notice);
+                            }
+                        }
+                    }
                     let _ = sqlx::query(
                         "UPDATE turns SET cancel_requested_at = COALESCE(cancel_requested_at, $5),
                              cancel_reason = 'Fuse draft superseded',
@@ -4076,7 +4186,7 @@ impl FederationEngine {
             }
         }
 
-        let (seq, rev, _) = self
+        let (seq, rev, _, post_holds) = self
             .commit_home_post_tx(
                 tx,
                 thread,
@@ -4093,7 +4203,8 @@ impl FederationEngine {
                 &[],
             )
             .await?;
-        Ok((seq, rev))
+        hold_events.extend(post_holds);
+        Ok((seq, rev, hold_events))
     }
 
     // -----------------------------------------------------------------------
@@ -4942,7 +5053,7 @@ impl FederationEngine {
 
         // If this site is the home site, commit directly.
         if tref.home_site == self.site_id() {
-            let (seq, rev, wakes) = self
+            let (seq, rev, wakes, hold_events) = self
                 .commit_home_post_tx(
                     &mut *tx,
                     &tref,
@@ -5013,6 +5124,7 @@ impl FederationEngine {
                 .await?;
             }
             tx.commit().await?;
+            self.publish_hold_events(&hold_events).await;
             if !wakes.is_empty() {
                 let _ = self.admit_waiting_wakes_for_thread(&tref).await;
                 self.notify_wake_admission();
@@ -5330,7 +5442,7 @@ impl FederationEngine {
         };
 
         if tref.home_site == self.site_id() {
-            let (edit_dto, rev, wakes, cancelled_wakes) = self
+            let (edit_dto, rev, wakes, cancelled_wakes, hold_events) = self
                 .commit_home_post_edit_tx(
                     &mut *tx,
                     &tref,
@@ -5375,6 +5487,7 @@ impl FederationEngine {
                 .await?;
             }
             tx.commit().await?;
+            self.publish_hold_events(&hold_events).await;
             if !wakes.is_empty() || !cancelled_wakes.is_empty() {
                 let _ = self.admit_waiting_wakes_for_thread(&tref).await;
                 self.notify_wake_admission();
@@ -5674,11 +5787,14 @@ impl FederationEngine {
         let mut labels_val: Value = parse_json(&cur_row.try_get::<String, _>("labels_json")?)?;
         let mut project_id = old_project_id.clone();
 
+        let mut hold_events: Vec<HoldEventNotice> = Vec::new();
         if let Some(ref st) = req.status
             && st != &status
         {
-            self.set_thread_status_home_tx(&mut *tx, &tref, &actor.address, st)
+            let (_, status_holds) = self
+                .set_thread_status_home_tx(&mut *tx, &tref, &actor.address, st)
                 .await?;
+            hold_events.extend(status_holds);
         }
         if let Some(ref new_title) = req.title {
             let trimmed = new_title.trim();
@@ -5771,6 +5887,7 @@ impl FederationEngine {
             .await?;
         }
         tx.commit().await?;
+        self.publish_hold_events(&hold_events).await;
         self.notify_outbox();
         self.get_studio_thread_detail(actor, &local_id, false).await
     }
@@ -5933,6 +6050,19 @@ impl FederationEngine {
         }
         tx.commit().await?;
         self.notify_outbox();
+        self.publish_invitation_event(&InvitationEventNotice {
+            kind: "invitation_created",
+            invitation_id: inv_id.clone(),
+            thread: tref.clone(),
+            thread_title: title.clone(),
+            inviter: actor.address.as_canonical(),
+            invitee: invitee.as_canonical(),
+            role: role.as_str().to_owned(),
+            status: "pending".to_owned(),
+            expires_at: req.expires_at.clone(),
+            created_at: now.clone(),
+            updated_at: Some(now.clone()),
+        });
 
         Ok(json!({
             "invitationId": inv_id,
@@ -6006,7 +6136,7 @@ impl FederationEngine {
         let row = if let Some(tref) = thread {
             sqlx::query(
                 "SELECT home_site, thread_id, thread_title, inviter_address, invitee_site,
-                        invitee_account_id, invitee_address, role, status, expires_at
+                        invitee_account_id, invitee_address, role, status, expires_at, created_at
                  FROM thread_invitations
                  WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND invitation_id = $4",
             )
@@ -6020,7 +6150,7 @@ impl FederationEngine {
         } else {
             let mut rows = sqlx::query(
                 "SELECT home_site, thread_id, thread_title, inviter_address, invitee_site,
-                        invitee_account_id, invitee_address, role, status, expires_at
+                        invitee_account_id, invitee_address, role, status, expires_at, created_at
                  FROM thread_invitations
                  WHERE site_id = $1 AND invitation_id = $2
                  LIMIT 2",
@@ -6051,13 +6181,20 @@ impl FederationEngine {
         };
         let inv_site: String = row.try_get("invitee_site")?;
         let inv_acc: String = row.try_get("invitee_account_id")?;
+        let invitee_str: String = row.try_get("invitee_address")?;
+        let expires_at_val: Option<String> = row.try_get("expires_at")?;
+        let created_at_str: String = row.try_get("created_at")?;
         if inv_site != actor.address.site || Some(inv_acc.as_str()) != actor.address.discriminator_id() {
             return Err(FedError::Forbidden("Only the invitee may decide".into()));
         }
-        if let Some(exp_str) = row.try_get::<Option<String>, _>("expires_at")?
-            && let Ok(exp_dt) = chrono::DateTime::parse_from_rfc3339(&exp_str)
+        let title: String = row.try_get("thread_title")?;
+        let inviter_str: String = row.try_get("inviter_address")?;
+        let role_str: String = row.try_get("role")?;
+        if let Some(ref exp_str) = expires_at_val
+            && let Ok(exp_dt) = chrono::DateTime::parse_from_rfc3339(exp_str)
             && exp_dt.with_timezone(&Utc) <= Utc::now()
         {
+            let exp_now = now_iso();
             sqlx::query(
                 "UPDATE thread_invitations SET status = 'expired', updated_at = $5
                  WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND invitation_id = $4",
@@ -6066,15 +6203,25 @@ impl FederationEngine {
             .bind(&tref.home_site)
             .bind(&tref.thread_id)
             .bind(invitation_id)
-            .bind(now_iso())
+            .bind(&exp_now)
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
+            self.publish_invitation_event(&InvitationEventNotice {
+                kind: "invitation_updated",
+                invitation_id: invitation_id.to_owned(),
+                thread: tref,
+                thread_title: title,
+                inviter: inviter_str,
+                invitee: invitee_str,
+                role: role_str,
+                status: "expired".to_owned(),
+                expires_at: expires_at_val,
+                created_at: created_at_str,
+                updated_at: Some(exp_now),
+            });
             return Err(FedError::conflict("Invitation has expired"));
         }
-        let title: String = row.try_get("thread_title")?;
-        let inviter_str: String = row.try_get("inviter_address")?;
-        let role_str: String = row.try_get("role")?;
 
         if tref.home_site == self.site_id() {
             let now = now_iso();
@@ -6092,6 +6239,19 @@ impl FederationEngine {
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
+                self.publish_invitation_event(&InvitationEventNotice {
+                    kind: "invitation_updated",
+                    invitation_id: invitation_id.to_owned(),
+                    thread: tref,
+                    thread_title: title,
+                    inviter: inviter_str,
+                    invitee: invitee_str,
+                    role: role_str,
+                    status: "declined".to_owned(),
+                    expires_at: expires_at_val,
+                    created_at: created_at_str,
+                    updated_at: Some(now),
+                });
                 return Ok(json!({ "invitationId": invitation_id, "status": "declined" }));
             }
             // Verify inviter still holds active thread/site admin authority before admitting (Finding 17).
@@ -6181,6 +6341,19 @@ impl FederationEngine {
                 .await?;
             tx.commit().await?;
             self.notify_outbox();
+            self.publish_invitation_event(&InvitationEventNotice {
+                kind: "invitation_updated",
+                invitation_id: invitation_id.to_owned(),
+                thread: tref,
+                thread_title: title,
+                inviter: inviter_str,
+                invitee: invitee_str,
+                role: role_str,
+                status: "accepted".to_owned(),
+                expires_at: expires_at_val,
+                created_at: created_at_str,
+                updated_at: Some(now),
+            });
             return Ok(json!({
                 "invitationId": invitation_id,
                 "status": "accepted",
@@ -6284,6 +6457,19 @@ impl FederationEngine {
             let _ = ensure_thread_workspace_tx(&mut *tx, self.site_id(), &tref).await?;
             tx.commit().await?;
             let _ = self.sync_remote_thread(&tref).await;
+            self.publish_invitation_event(&InvitationEventNotice {
+                kind: "invitation_updated",
+                invitation_id: invitation_id.to_owned(),
+                thread: tref.clone(),
+                thread_title: title,
+                inviter: inviter_str,
+                invitee: invitee_str,
+                role: role_str,
+                status: "accepted".to_owned(),
+                expires_at: expires_at_val,
+                created_at: created_at_str,
+                updated_at: Some(now),
+            });
             return Ok(json!({
                 "invitationId": invitation_id,
                 "status": "accepted",
@@ -6294,6 +6480,19 @@ impl FederationEngine {
             }));
         }
 
+        self.publish_invitation_event(&InvitationEventNotice {
+            kind: "invitation_updated",
+            invitation_id: invitation_id.to_owned(),
+            thread: tref,
+            thread_title: title,
+            inviter: inviter_str,
+            invitee: invitee_str,
+            role: role_str,
+            status: "declined".to_owned(),
+            expires_at: expires_at_val,
+            created_at: created_at_str,
+            updated_at: Some(now),
+        });
         Ok(json!({ "invitationId": invitation_id, "status": "declined" }))
     }
 

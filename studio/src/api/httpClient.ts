@@ -853,8 +853,8 @@ export const apiUpdateThreadDraft = (draftId: string, input: ThreadDraftInput) =
 export const apiDeleteThreadDraft = (draftId: string) => del<void>(`/api/v1/me/thread-drafts/${enc(draftId)}`);
 
 // Execution Gate Policy & Holds
-export const apiListGateHolds = () =>
-  get<unknown[]>('/api/v1/gate/holds').then((holds) => holds.map(normalizeExecutionHold));
+export const apiListGateHolds = (status?: string) =>
+  get<unknown[]>(status ? `/api/v1/gate/holds?status=${enc(status)}` : '/api/v1/gate/holds').then((holds) => holds.map(normalizeExecutionHold));
 
 export interface HoldHashBinding {
   hold_id: string;

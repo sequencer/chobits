@@ -73,9 +73,27 @@ describe('SSE stream recovery', () => {
     const refreshThread = vi.fn(async (_id: string) => {});
     const refreshAll = vi.fn(async () => {});
     const onRestoring = vi.fn();
-    const queue = createStreamRecovery({ refreshThread, refreshAll, onRestoring });
+    const queue = createStreamRecovery({ refreshHolds: vi.fn(), refreshThread, refreshAll, onRestoring });
     return { queue, refreshThread, refreshAll, onRestoring };
   }
+
+  it('queues a second hold refresh while the first request is in flight', async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    const refreshHolds = vi.fn(async () => {}).mockImplementationOnce(
+      () => new Promise<void>((resolve) => { release = resolve; }),
+    );
+    const queue = createStreamRecovery({ refreshHolds, refreshThread: vi.fn(), refreshAll: vi.fn(), onRestoring: vi.fn() });
+    queue.refreshHolds();
+    await vi.advanceTimersByTimeAsync(200);
+    queue.refreshHolds();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(refreshHolds).toHaveBeenCalledTimes(1);
+    release();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(refreshHolds).toHaveBeenCalledTimes(2);
+    queue.close();
+  });
 
   it('merges repeated invalidations and refreshes only the affected threads', async () => {
     const { queue, refreshThread, refreshAll } = setup();

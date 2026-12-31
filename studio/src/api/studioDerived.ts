@@ -238,6 +238,9 @@ export function useStudioDerived({
           ).canRead
         ) {
           out.push({ hold, thread });
+        } else if (targetIsAdmin || hold.approvers?.some((a) => sameIdentity(a, target))) {
+          // An agent approver may have no access to the originating thread.
+          out.push({ hold });
         }
       }
       return out;

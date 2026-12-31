@@ -549,7 +549,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
                             >
                               <div className="cb-anim-feed-clip">
                                 <div className="cb-fluid-feed-card">
-                                  <button type="button" className="cb-fluid-card-trigger" onClick={() => holdThread ? openThread(holdThread.id, hold.triggerPostSeq) : setSiteConsoleOpen(true)}>
+                                  <button type="button" className="cb-fluid-card-trigger" disabled={!holdThread && !hold.accountBorrow} onClick={() => holdThread ? openThread(holdThread.id, hold.triggerPostSeq) : setSiteConsoleOpen(true)}>
                                     <div className="cb-fluid-card-top">
                                       <span className="cb-2x-hold-actors">
                                         <Avatar address={hold.requesterAddress} size="xs" disablePopover />
@@ -557,7 +557,7 @@ export const ActivityDashboard = memo(function ActivityDashboard(): JSX.Element 
                                         <ArrowRight size={12} aria-hidden="true" />
                                         <span className="cb-2x-actor-target">{slot?.label || formatVisibleName(hold.resourceAddress ?? hold.targetAddress)}</span>
                                       </span>
-                                      <span className="cb-2x-mono">{holdThread ? `#${holdThread.iid}` : t('inboxBorrowRequest')}</span>
+                                      <span className="cb-2x-mono">{holdThread ? `#${holdThread.iid}` : t(hold.accountBorrow ? 'inboxBorrowRequest' : 'homePendingApprovalTitle')}</span>
                                     </div>
                                     <p className="cb-fluid-card-excerpt" title={summary}>{summary}</p>
                                     {hold.accountBorrow && hold.grantUnavailableReason && (

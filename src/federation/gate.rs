@@ -13,12 +13,91 @@ use crate::federation::types::{
     ThreadRef, min_perm, normalize_permission, normalize_permission_or_default,
     normalize_permission_strict, perm_rank, same_account_id,
 };
+use crate::federation::studio_replay::EventAudience;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{Row, SqliteConnection};
+use std::collections::HashMap;
 use std::str::FromStr;
 use uuid::Uuid;
+
+#[derive(Clone, Debug)]
+pub(crate) struct HoldEventNotice {
+    pub kind: &'static str,
+    pub hold_id: String,
+    pub thread: ThreadRef,
+    pub status: String,
+    pub approvers: Vec<String>,
+    pub requester: String,
+    pub released_hold_ids: Option<Vec<Uuid>>,
+}
+
+impl HoldEventNotice {
+    pub(crate) fn created(
+        hold_id: impl Into<String>,
+        thread: ThreadRef,
+        approvers: Vec<String>,
+        requester: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: "hold_created",
+            hold_id: hold_id.into(),
+            thread,
+            status: "pending".to_owned(),
+            approvers,
+            requester: requester.into(),
+            released_hold_ids: None,
+        }
+    }
+
+    pub(crate) fn updated(
+        hold_id: impl Into<String>,
+        thread: ThreadRef,
+        status: impl Into<String>,
+        approvers: Vec<String>,
+        requester: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: "hold_updated",
+            hold_id: hold_id.into(),
+            thread,
+            status: status.into(),
+            approvers,
+            requester: requester.into(),
+            released_hold_ids: None,
+        }
+    }
+
+    pub(crate) fn invalidated(row: &sqlx::sqlite::SqliteRow) -> FedResult<Self> {
+        Ok(Self::updated(
+            row.try_get::<String, _>("id")?,
+            ThreadRef {
+                home_site: row.try_get("home_site")?,
+                thread_id: row.try_get("thread_id")?,
+            },
+            "invalidated",
+            serde_json::from_str(&row.try_get::<String, _>("approvers_json")?)?,
+            row.try_get::<String, _>("requester_address")?,
+        ))
+    }
+
+    pub(crate) fn audience(&self) -> EventAudience {
+        let mut users = self.approvers.clone();
+        if !self.requester.is_empty() {
+            users.push(self.requester.clone());
+        }
+        if self.thread.thread_id != "_slot_borrow" && self.approvers.is_empty() {
+            EventAudience::ThreadOrUsers {
+                thread: self.thread.clone(),
+                addresses: users,
+                include_site_admins: true,
+            }
+        } else {
+            EventAudience::users_or_admin(users)
+        }
+    }
+}
 
 /// Server-owned execution metadata keys stripped from caller-supplied `Payload.metadata`.
 pub const SERVER_OWNED_META_KEYS: &[&str] = &[
@@ -530,19 +609,10 @@ impl FederationEngine {
                 || same_account_id(&actor.address, &rec.requester_address)
             {
                 true
-            } else if rec.approvers.is_empty() {
-                sqlx::query_scalar::<_, i64>(
-                    "SELECT 1 FROM thread_memberships
-                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-                       AND LOWER(member_address) = LOWER($4) AND active = 1",
-                )
-                .bind(self.site_id())
-                .bind(&rec.thread.home_site)
-                .bind(&rec.thread.thread_id)
-                .bind(actor.address.as_canonical())
-                .fetch_optional(&mut *conn)
-                .await?
-                .is_some()
+            } else if rec.approvers.is_empty() && rec.thread.thread_id != "_slot_borrow" {
+                self.get_actor_thread_role_tx(&mut conn, &rec.thread, actor)
+                    .await?
+                    .is_some()
             } else {
                 false
             };
@@ -604,8 +674,14 @@ impl FederationEngine {
         let now = Utc::now();
         let now_ms = dt_to_ms(now);
         // Materialize due expirations inside the same write tx (Finding 8).
-        self.materialize_due_expirations_tx(&mut tx, crate::federation::worker_api::ExpiryScope::All, now_ms)
+        let (_, expired_harnesses, mut hold_events) = self
+            .materialize_due_expirations_tx(
+                &mut tx,
+                crate::federation::worker_api::ExpiryScope::All,
+                now_ms,
+            )
             .await?;
+        let mut run_updates: Vec<(ThreadRef, String, &'static str)> = Vec::new();
 
         let is_admin = self.is_site_admin_tx(&mut tx, actor).await?;
         let row = sqlx::query(
@@ -1149,16 +1225,20 @@ impl FederationEngine {
                     .bind(now_ms)
                     .execute(&mut *tx)
                     .await?;
-                    sqlx::query(
+                    let updated_rids: Vec<String> = sqlx::query_scalar(
                         "UPDATE thread_runs SET status = 'waiting'
-                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4 AND status = 'held'",
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4 AND status = 'held'
+                         RETURNING run_id",
                     )
                     .bind(self.site_id())
                     .bind(&hrec.thread.home_site)
                     .bind(&hrec.thread.thread_id)
                     .bind(&wid)
-                    .execute(&mut *tx)
+                    .fetch_all(&mut *tx)
                     .await?;
+                    for rid in updated_rids {
+                        run_updates.push((hrec.thread.clone(), rid, "waiting"));
+                    }
                 }
             } else {
                 sqlx::query(
@@ -1172,20 +1252,25 @@ impl FederationEngine {
                 .bind(now_ms)
                 .execute(&mut *tx)
                 .await?;
-                sqlx::query(
+                let inv_rows = sqlx::query(
                     "UPDATE execution_holds SET status = 'invalidated', decided_at = $5
-                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4 AND status = 'pending'",
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4 AND status = 'pending'
+                     RETURNING id, home_site, thread_id, approvers_json, requester_address",
                 )
                 .bind(self.site_id())
                 .bind(&hrec.thread.home_site)
                 .bind(&hrec.thread.thread_id)
                 .bind(&wid)
                 .bind(now_ms)
-                .execute(&mut *tx)
+                .fetch_all(&mut *tx)
                 .await?;
-                sqlx::query(
+                for r in &inv_rows {
+                    hold_events.push(HoldEventNotice::invalidated(r)?);
+                }
+                let updated_rids: Vec<String> = sqlx::query_scalar(
                     "UPDATE thread_runs SET status = 'cancelled', finished_at = $5, summary = $6
-                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4 AND status = 'held'",
+                     WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4 AND status = 'held'
+                     RETURNING run_id",
                 )
                 .bind(self.site_id())
                 .bind(&hrec.thread.home_site)
@@ -1193,8 +1278,11 @@ impl FederationEngine {
                 .bind(&wid)
                 .bind(&now_str)
                 .bind(req.reason.as_deref().unwrap_or("Execution hold rejected"))
-                .execute(&mut *tx)
+                .fetch_all(&mut *tx)
                 .await?;
+                for rid in updated_rids {
+                    run_updates.push((hrec.thread.clone(), rid, "cancelled"));
+                }
 
                 if hrec.resource_kind == "spawn"
                     && let Some(ref res_id) = hrec.reservation_id
@@ -1217,10 +1305,11 @@ impl FederationEngine {
                     .await?;
                     if upd_res.rows_affected() > 0 {
                         // Invalidate sibling pending spawn holds & reject their wakes for the same unmaterialized reservation.
-                        sqlx::query(
+                        let sib_inv_rows = sqlx::query(
                             "UPDATE execution_holds SET status = 'invalidated', decided_by = $5, decided_at = $6
                              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
-                               AND reservation_id = $4 AND status = 'pending'",
+                               AND reservation_id = $4 AND status = 'pending'
+                             RETURNING id, home_site, thread_id, approvers_json, requester_address",
                         )
                         .bind(self.site_id())
                         .bind(&hrec.thread.home_site)
@@ -1228,8 +1317,11 @@ impl FederationEngine {
                         .bind(res_id)
                         .bind(actor.address.as_canonical())
                         .bind(now_ms)
-                        .execute(&mut *tx)
+                        .fetch_all(&mut *tx)
                         .await?;
+                        for r in &sib_inv_rows {
+                            hold_events.push(HoldEventNotice::invalidated(r)?);
+                        }
                         sqlx::query(
                             "UPDATE thread_wakes SET status = 'rejected', final_summary = $5, updated_at = $6
                              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
@@ -1243,13 +1335,14 @@ impl FederationEngine {
                         .bind(now_ms)
                         .execute(&mut *tx)
                         .await?;
-                        sqlx::query(
+                        let sib_rids: Vec<String> = sqlx::query_scalar(
                             "UPDATE thread_runs SET status = 'cancelled', finished_at = $5, summary = $6
                              WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
                                AND wake_id IN (
                                    SELECT wake_id FROM thread_wakes
                                    WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND reservation_id = $4
-                               ) AND status = 'held'",
+                               ) AND status = 'held'
+                             RETURNING run_id",
                         )
                         .bind(self.site_id())
                         .bind(&hrec.thread.home_site)
@@ -1257,8 +1350,11 @@ impl FederationEngine {
                         .bind(res_id)
                         .bind(&now_str)
                         .bind(req.reason.as_deref().unwrap_or("Spawn hold rejected"))
-                        .execute(&mut *tx)
+                        .fetch_all(&mut *tx)
                         .await?;
+                        for rid in sib_rids {
+                            run_updates.push((hrec.thread.clone(), rid, "cancelled"));
+                        }
                         if let Some(eff) = self
                             .build_reservation_effect_tx(&mut *tx, &hrec.thread, res_id)
                             .await?
@@ -1285,8 +1381,27 @@ impl FederationEngine {
                 wake_to_admit = Some(hold.thread.clone());
             }
         }
+        for (hid, hrec, _) in &decided_ids {
+            let mut notice = HoldEventNotice::updated(
+                hid.hyphenated().to_string(),
+                hrec.thread.clone(),
+                new_status,
+                hrec.approvers.clone(),
+                hrec.requester_address.as_canonical(),
+            );
+            if *hid == hold_id {
+                notice.released_hold_ids = Some(released_ids.clone());
+            }
+            hold_events.push(notice);
+        }
+
         tx.commit().await?;
 
+        self.publish_hold_events(&hold_events).await;
+        self.publish_run_status_updates(&run_updates).await;
+        for h in expired_harnesses {
+            self.notify_turn_queued_for_harness(&h);
+        }
         if notify_outbox_after {
             self.notify_outbox();
         }
@@ -1295,19 +1410,6 @@ impl FederationEngine {
             self.notify_wake_admission();
         }
 
-        let mut aud_users = hold.approvers.clone();
-        aud_users.push(hold.requester_address.as_canonical());
-        self.publish_studio_event_with_audience(
-            "hold_updated",
-            None,
-            None,
-            &json!({
-                "holdId": hold_id,
-                "status": new_status,
-                "releasedHoldIds": released_ids,
-            }),
-            crate::federation::EventAudience::users_or_admin(aud_users),
-        );
 
         Ok(HoldDecisionResponse {
             hold: updated_hold,
@@ -1316,6 +1418,86 @@ impl FederationEngine {
             released_hold_ids: released_ids,
             grant_expires_at,
         })
+    }
+
+    async fn event_local_id(
+        &self,
+        thread: &ThreadRef,
+        cache: &mut HashMap<(String, String), String>,
+    ) -> Option<String> {
+        if thread.thread_id == "_slot_borrow" {
+            return None;
+        }
+        let key = (thread.home_site.clone(), thread.thread_id.clone());
+        if let Some(id) = cache.get(&key) {
+            return Some(id.clone());
+        }
+        let id: String = sqlx::query_scalar(
+            "SELECT local_id FROM threads WHERE site_id = $1 AND home_site = $2 AND thread_id = $3",
+        )
+        .bind(self.site_id())
+        .bind(&thread.home_site)
+        .bind(&thread.thread_id)
+        .fetch_optional(self.db.pool())
+        .await
+        .ok()??;
+        cache.insert(key, id.clone());
+        Some(id)
+    }
+
+    pub(crate) async fn publish_hold_events(&self, notices: &[HoldEventNotice]) {
+        if notices.is_empty() {
+            return;
+        }
+        let mut local_ids: HashMap<(String, String), String> = HashMap::new();
+        for notice in notices {
+            let local_tid = self.event_local_id(&notice.thread, &mut local_ids).await;
+            let mut payload = json!({
+                "holdId": notice.hold_id,
+                "status": notice.status,
+                "homeSite": notice.thread.home_site,
+                "threadId": notice.thread.thread_id,
+            });
+            if let Some(ref ltid) = local_tid {
+                payload["localThreadId"] = json!(ltid);
+            }
+            if let Some(ref rids) = notice.released_hold_ids {
+                payload["releasedHoldIds"] = json!(rids);
+            }
+            self.publish_studio_event_with_audience(
+                notice.kind,
+                local_tid.as_deref(),
+                None,
+                &payload,
+                notice.audience(),
+            );
+        }
+    }
+
+    pub(crate) async fn publish_run_status_updates(&self, updates: &[(ThreadRef, String, &str)]) {
+        if updates.is_empty() {
+            return;
+        }
+        let mut local_ids: HashMap<(String, String), String> = HashMap::new();
+        for (thread, run_id, status) in updates {
+            if thread.thread_id == "_slot_borrow" {
+                continue;
+            }
+            let ltid = self.event_local_id(thread, &mut local_ids).await;
+            self.publish_studio_event_with_audience(
+                "run_updated",
+                ltid.as_deref(),
+                None,
+                &json!({
+                    "runId": run_id,
+                    "homeSite": thread.home_site,
+                    "threadId": thread.thread_id,
+                    "localThreadId": ltid,
+                    "status": status,
+                }),
+                EventAudience::Thread(thread.clone()),
+            );
+        }
     }
 
     pub async fn get_gate_policy(&self) -> FedResult<Value> {

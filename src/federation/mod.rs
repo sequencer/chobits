@@ -1947,6 +1947,29 @@ impl FederationEngine {
                 .ok()
                 .flatten()
                 .is_some(),
+            EventAudience::ThreadOrUsers {
+                thread,
+                addresses,
+                include_site_admins,
+            } => {
+                let target_canon = actor.address.as_canonical();
+                if addresses.iter().any(|a| {
+                    a.eq_ignore_ascii_case(&target_canon)
+                        || Address::from_str(a)
+                            .ok()
+                            .is_some_and(|parsed| parsed.same_account_id(&actor.address))
+                }) {
+                    return true;
+                }
+                if *include_site_admins && self.is_site_admin_async(actor).await.unwrap_or(false) {
+                    return true;
+                }
+                self.get_actor_thread_role_pool(thread, actor)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+            }
             EventAudience::Project(project_id) => self
                 .get_project_permission_pool(project_id, actor)
                 .await

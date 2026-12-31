@@ -2479,7 +2479,8 @@ async fn withdraw_thread_invitation(
     let (_lid, tref) = engine.resolve_thread_ref(&thread_id).await?;
     let mut conn = engine.db.pool().acquire().await?;
     let inv_row = sqlx::query(
-        "SELECT inviter_address, status FROM thread_invitations
+        "SELECT inviter_address, invitee_address, thread_title, role, status, expires_at, created_at
+         FROM thread_invitations
          WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND invitation_id = $4",
     )
     .bind(engine.site_id())
@@ -2492,6 +2493,11 @@ async fn withdraw_thread_invitation(
         return Err(FedError::NotFound(format!("Invitation '{invitation_id}' not found")));
     };
     let inviter: String = inv_row.try_get("inviter_address")?;
+    let invitee: String = inv_row.try_get("invitee_address")?;
+    let thread_title: String = inv_row.try_get("thread_title")?;
+    let role: String = inv_row.try_get("role")?;
+    let expires_at: Option<String> = inv_row.try_get("expires_at")?;
+    let created_at: String = inv_row.try_get("created_at")?;
     let role_opt = engine.get_actor_thread_role_tx(&mut conn, &tref, &actor).await?;
     drop(conn);
     let is_admin = engine.is_site_admin_async(&actor).await?;
@@ -2502,7 +2508,7 @@ async fn withdraw_thread_invitation(
         ));
     }
     let now = chrono::Utc::now().to_rfc3339();
-    sqlx::query(
+    let upd = sqlx::query(
         "UPDATE thread_invitations SET status = 'withdrawn', decided_at = $5, updated_at = $5
          WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
            AND invitation_id = $4 AND status = 'pending'",
@@ -2514,6 +2520,21 @@ async fn withdraw_thread_invitation(
     .bind(&now)
     .execute(engine.db.pool())
     .await?;
+    if upd.rows_affected() > 0 {
+        engine.publish_invitation_event(&crate::federation::studio_store::InvitationEventNotice {
+            kind: "invitation_updated",
+            invitation_id,
+            thread: tref,
+            thread_title,
+            inviter,
+            invitee,
+            role,
+            status: "withdrawn".to_owned(),
+            expires_at,
+            created_at,
+            updated_at: Some(now),
+        });
+    }
     Ok(Json(json!({ "deleted": true })))
 }
 

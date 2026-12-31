@@ -1,4 +1,3 @@
-import { matchesThreadIdentity } from '../../types/models';
 import type { ExecutionGateDecisionResult, StudioApi } from '../studioContext';
 import { errMessage, isRelatedHoldWarningDetails } from '../studioHelpers';
 import * as api from '../httpClient';
@@ -8,7 +7,7 @@ type Dependencies = Pick<ActionServices,
   | 'connected' | 'formatActionError' | 'refreshBootstrapFromBackend' | 'syncThread'
   | 'setExecutionHolds' | 'setExecutionGatePolicy'
 > & ReadState<
-  | 'canDecideExecutionHold' | 'executionHolds' | 'threads' | 'viewer'
+  | 'canDecideExecutionHold' | 'executionHolds' | 'viewer'
 >;
 
 type Actions = Pick<StudioApi,
@@ -27,7 +26,6 @@ export function createApprovalActions({
       const cur = read();
       const hold = cur.executionHolds.find((h) => h.id === holdId);
       if (!hold || !actions.canDecideExecutionHold(hold, cur.viewer)) return { ok: false, error: 'Unauthorized or hold not found' };
-      if (!hold.accountBorrow && !cur.threads.some((t) => matchesThreadIdentity(t, hold))) return { ok: false, error: 'Thread not found' };
       try {
         const res = await api.apiDecideExecutionHold(holdId, {
           action,

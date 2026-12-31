@@ -482,6 +482,14 @@ Retain up to 60 seconds and 32 MiB of ordered events. Signal resync on
 receiver overflow. Recheck viewer rights before every event, including replay.
 Permission filtering can create gaps in the local sequence.
 
+After commit, send `hold_created` and `hold_updated` to viewers eligible to
+list the affected hold. These events invalidate the pending list, including
+when a decision affects multiple holds or a hold expires. Clients coalesce
+changes and read `GET /api/v1/gate/holds?status=pending`. A hold can be visible
+to an approver without granting access to its thread. Send `run_updated` for
+held runs to authorized thread readers separately. Send `invitation_created`
+and `invitation_updated` to the invitee with the invitation list fields.
+
 Studio shows presence for local human accounts. A human is online while at
 least one Studio event stream is connected. The bootstrap reports current
 status and each `hello` includes the current `onlineHumans` addresses.

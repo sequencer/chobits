@@ -997,6 +997,37 @@ async fn e2e_studio_workspace_openat2_non_executing_git_etag_and_blob_staging() 
 // Test 3: Context Cap, Execution Holds, [NO_REPLY], Eviction & Hop Depth
 // ============================================================================
 
+async fn studio_stream(engine: &FederationEngine, subject: &str) -> axum::body::BodyDataStream {
+    use tower::ServiceExt;
+    let req = axum::http::Request::builder()
+        .uri("/api/v1/studio/events")
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", subject)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = chobits::federation::http::fixtures::routes(engine.clone())
+        .oneshot(req).await.unwrap();
+    assert!(response.status().is_success());
+    response.into_body().into_data_stream()
+}
+
+async fn next_payload(stream: &mut axum::body::BodyDataStream, kind: &str) -> Value {
+    use tokio_stream::StreamExt;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let chunk = stream.next().await.unwrap().unwrap();
+            for line in std::str::from_utf8(&chunk).unwrap().lines() {
+                if let Some(data) = line.strip_prefix("data:") {
+                    let event: Value = serde_json::from_str(data).unwrap();
+                    if event["kind"] == kind {
+                        return event["payload"].clone();
+                    }
+                }
+            }
+        }
+    }).await.unwrap_or_else(|_| panic!("missing SSE event {kind}"))
+}
+
 #[tokio::test]
 async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1191,6 +1222,7 @@ async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() 
     complete_turn(&worker_client, &c2, "s-ctx-1", "Reviewed.", "Done").await;
 
     // 3. Bob (hold-tier) mentions @helper -> creates pending hold in `execution_holds` -> admin releases!
+    let mut events = studio_stream(&engine, "sub-admin").await;
     engine
         .submit_studio_post(
             &bob_hold,
@@ -1210,6 +1242,10 @@ async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() 
         .unwrap();
     assert_eq!(pending.len(), 1);
     let h = &pending[0];
+    let created = next_payload(&mut events, "hold_created").await;
+    assert_eq!(created["holdId"], h.id.to_string());
+    assert_eq!(created["localThreadId"], thread_id);
+    assert_eq!(created["status"], "pending");
     engine
         .decide_execution_hold(
             &admin,
@@ -1230,6 +1266,11 @@ async fn e2e_studio_thread_context_cap_execution_holds_eviction_and_hop_depth() 
         )
         .await
         .unwrap();
+
+    let updated = next_payload(&mut events, "hold_updated").await;
+    assert_eq!(updated["holdId"], h.id.to_string());
+    assert_eq!(updated["status"], "released");
+    drop(events);
 
     let c3 = worker_client
         .claim(&ClaimTurnRequest {
@@ -3554,6 +3595,7 @@ async fn thread_secret_grants_follow_the_thread_and_owner_access() {
     .await;
     let tid = thread["id"].as_str().unwrap();
     let thread_url = format!("{url}/api/v1/threads/{tid}");
+    let mut events = studio_stream(&engine, "bob").await;
     let invitation = engine
         .create_invitation(
             &alice,
@@ -3571,6 +3613,13 @@ async fn thread_secret_grants_follow_the_thread_and_owner_access() {
         .decide_invitation(&bob, invitation["invitationId"].as_str().unwrap(), "accept")
         .await
         .unwrap();
+
+    for (kind, status) in [("invitation_created", "pending"), ("invitation_updated", "accepted")] {
+        let payload = next_payload(&mut events, kind).await;
+        assert_eq!(payload["invitationId"], invitation["invitationId"]);
+        assert_eq!(payload["status"], status);
+    }
+    drop(events);
 
     let create = |who: &str, value: &str| {
         as_user(http.post(format!("{url}/api/v1/me/secrets")), who)
@@ -4284,6 +4333,7 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
 
     // 4b. Single reply mentioning TWO reserved agents must create TWO distinct unified `spawn`
     //     holds without any SQLite unique constraint collision!
+    let mut events = studio_stream(&engine, "sub-alice").await;
     let reply_resp: Value = http
         .post(format!("{url}/agent/v1/reply"))
         .bearer_auth(&alpha_claim.agent_token)
@@ -4370,6 +4420,14 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
         .find(|h| h["targetAddress"] == res2_addr && h["resourceKind"] == "spawn")
         .expect("spawn hold for res2");
 
+    let created = [
+        next_payload(&mut events, "hold_created").await,
+        next_payload(&mut events, "hold_created").await,
+    ];
+    for hold in [h1, h2] {
+        assert!(created.iter().any(|p| p["holdId"] == hold["id"]));
+    }
+
     // 5. Release h1 with overridden model/effort/name/permission -> SINGLE approval materializes
     //    `agents` preserving immutable `agent_id`, NO second hold is created, and worker claims immediately!
     // A cross-harness caller would normally need approval. The spawn release
@@ -4408,6 +4466,11 @@ async fn e2e_agent_spawn_requests_and_discover_filtering() {
         .await
         .unwrap();
     assert_eq!(dec1["status"], "released");
+
+    let released = next_payload(&mut events, "hold_updated").await;
+    assert_eq!(released["holdId"], h1["id"]);
+    assert_eq!(released["status"], "released");
+    drop(events);
 
     let child_claim = worker_client
         .claim(&ClaimTurnRequest {

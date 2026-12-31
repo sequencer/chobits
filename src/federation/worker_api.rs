@@ -4,7 +4,9 @@
 use crate::federation::FederationEngine;
 use crate::federation::crypto::{checkpoint_hash, sha256_hex};
 use crate::federation::db::{dt_to_ms, ms_to_dt, parse_json, parse_uuid, to_json};
-use crate::federation::gate::{resolve_authorized_permission, resolve_configured_permission};
+use crate::federation::gate::{
+    HoldEventNotice, resolve_authorized_permission, resolve_configured_permission,
+};
 use crate::federation::types::{
     Address, AgentAccessDecision, AttachmentManifest, CheckpointRequest, CheckpointResponse,
     ClaimTurnRequest, ClaimedTurn, FedError, FedResult, HarnessBinding, InputSnapshot,
@@ -193,10 +195,11 @@ impl FederationEngine {
         tx: &mut SqliteConnection,
         scope: ExpiryScope,
         now_ms: i64,
-    ) -> FedResult<(usize, Vec<String>)> {
+    ) -> FedResult<(usize, Vec<String>, Vec<HoldEventNotice>)> {
         let now_str = ms_to_dt(now_ms).to_rfc3339_opts(SecondsFormat::Micros, true);
         let mut count = 0usize;
         let mut notify_harnesses: Vec<String> = Vec::new();
+        let mut hold_events: Vec<HoldEventNotice> = Vec::new();
 
         // 0. Remove expired harness worker leases so dead owners never block takeover.
         match &scope {
@@ -224,7 +227,7 @@ impl FederationEngine {
 
         // 1. Expire due pending execution holds.
         let expired_holds = sqlx::query(
-            "SELECT id, home_site, thread_id, wake_id FROM execution_holds
+            "SELECT id, home_site, thread_id, wake_id, approvers_json, requester_address FROM execution_holds
              WHERE site_id = $1 AND status = 'pending' AND expires_at IS NOT NULL AND expires_at <= $2",
         )
         .bind(self.site_id())
@@ -236,6 +239,9 @@ impl FederationEngine {
             let hs: String = h.try_get("home_site")?;
             let tid: String = h.try_get("thread_id")?;
             let wid: String = h.try_get("wake_id")?;
+            let approvers: Vec<String> =
+                serde_json::from_str(&h.try_get::<String, _>("approvers_json")?).unwrap_or_default();
+            let requester: String = h.try_get("requester_address")?;
             sqlx::query(
                 "UPDATE execution_holds SET status = 'expired', decided_at = $2 WHERE id = $1",
             )
@@ -243,6 +249,16 @@ impl FederationEngine {
             .bind(now_ms)
             .execute(&mut *tx)
             .await?;
+            hold_events.push(HoldEventNotice::updated(
+                hid,
+                ThreadRef {
+                    home_site: hs.clone(),
+                    thread_id: tid.clone(),
+                },
+                "expired",
+                approvers,
+                requester,
+            ));
             sqlx::query(
                 "UPDATE thread_wakes SET status = 'expired', updated_at = $5
                  WHERE site_id = $1 AND home_site = $2 AND thread_id = $3
@@ -491,17 +507,18 @@ impl FederationEngine {
             count += 1;
         }
 
-        Ok((count, notify_harnesses))
+        Ok((count, notify_harnesses, hold_events))
     }
 
     /// Materialize due lease and hold expirations before serving or committing state changes.
     pub async fn materialize_due_expirations(&self, scope: ExpiryScope) -> FedResult<usize> {
         let now_ms = dt_to_ms(Utc::now());
         let mut tx = self.db.begin_write().await?;
-        let (count, notify_harnesses) = self
+        let (count, notify_harnesses, hold_events) = self
             .materialize_due_expirations_tx(&mut *tx, scope, now_ms)
             .await?;
         tx.commit().await?;
+        self.publish_hold_events(&hold_events).await;
         for h in notify_harnesses {
             self.notify_turn_queued_for_harness(&h);
         }
@@ -780,9 +797,10 @@ impl FederationEngine {
         let now_str = now_iso();
         let mut tx = self.db.begin_write().await?;
 
-        let (_, mut notify_harnesses) = self
+        let (_, mut notify_harnesses, mut hold_events) = self
             .materialize_due_expirations_tx(&mut *tx, ExpiryScope::All, now_ms)
             .await?;
+        let mut held_run_updates: Vec<(ThreadRef, String, &'static str)> = Vec::new();
 
         let trow = sqlx::query(
             "SELECT iid, title, status, current_revision, sync_state, needs_snapshot, next_sync_at, summary, summary_updated_at
@@ -796,6 +814,7 @@ impl FederationEngine {
         .await?;
         let Some(trow) = trow else {
             tx.commit().await?;
+            self.publish_hold_events(&hold_events).await;
             return Ok(0);
         };
         let thread_iid: i64 = trow.try_get("iid")?;
@@ -816,6 +835,7 @@ impl FederationEngine {
                 || !self.is_remote_thread_confirmed(thread))
         {
             tx.commit().await?;
+            self.publish_hold_events(&hold_events).await;
             return Ok(0);
         }
 
@@ -1427,16 +1447,26 @@ impl FederationEngine {
                     .bind(now_ms)
                     .execute(&mut *tx)
                     .await?;
-                    sqlx::query(
+                    let held_rids: Vec<String> = sqlx::query_scalar(
                         "UPDATE thread_runs SET status = 'held'
-                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4",
+                         WHERE site_id = $1 AND home_site = $2 AND thread_id = $3 AND wake_id = $4
+                         RETURNING run_id",
                     )
                     .bind(self.site_id())
                     .bind(&thread.home_site)
                     .bind(&thread.thread_id)
                     .bind(&wake_id)
-                    .execute(&mut *tx)
+                    .fetch_all(&mut *tx)
                     .await?;
+                    for rid in held_rids {
+                        held_run_updates.push((thread.clone(), rid, "held"));
+                    }
+                    hold_events.push(HoldEventNotice::created(
+                        hold_id,
+                        thread.clone(),
+                        approvers.clone(),
+                        trigger_from.as_canonical(),
+                    ));
                     continue;
                 }
 
@@ -2054,6 +2084,8 @@ impl FederationEngine {
         }
 
         tx.commit().await?;
+        self.publish_hold_events(&hold_events).await;
+        self.publish_run_status_updates(&held_run_updates).await;
         for h in notify_harnesses {
             self.notify_turn_queued_for_harness(&h);
         }
@@ -2139,7 +2171,7 @@ impl FederationEngine {
         let inst_id_str = req.worker_instance_id.hyphenated().to_string();
 
         let mut tx = self.db.begin_write().await?;
-        let (_, mut notify_harnesses) = self
+        let (_, mut notify_harnesses, hold_events) = self
             .materialize_due_expirations_tx(&mut *tx, ExpiryScope::Harness(harness.to_owned()), now_ms)
             .await?;
 
@@ -2551,6 +2583,7 @@ impl FederationEngine {
                     }
                     // Release write lock so claim_turn runs the shared locked initializer outside tx.
                     tx.commit().await?;
+                    self.publish_hold_events(&hold_events).await;
                     for h in notify_harnesses {
                         self.notify_turn_queued_for_harness(&h);
                     }
@@ -2652,6 +2685,7 @@ impl FederationEngine {
             }
 
             tx.commit().await?;
+            self.publish_hold_events(&hold_events).await;
             if notify_outbox_claim {
                 self.notify_outbox();
             }
@@ -2687,6 +2721,7 @@ impl FederationEngine {
         }
 
         tx.commit().await?;
+        self.publish_hold_events(&hold_events).await;
         for h in notify_harnesses {
             self.notify_turn_queued_for_harness(&h);
         }
@@ -2713,7 +2748,7 @@ impl FederationEngine {
         let mut remote_summary_submit: Option<(ThreadRef, String, String, Option<String>)> = None;
 
         let mut tx = self.db.begin_write().await?;
-        let (_, expired_harnesses) = self
+        let (_, expired_harnesses, mut hold_events) = self
             .materialize_due_expirations_tx(&mut *tx, ExpiryScope::All, now_ms)
             .await?;
 
@@ -3028,6 +3063,7 @@ impl FederationEngine {
                 .load_unacked_steers_tx(&mut *tx, attempt_id, acked_steer_seq)
                 .await?;
             tx.commit().await?;
+            self.publish_hold_events(&hold_events).await;
             if notify_outbox {
                 self.notify_outbox();
             }
@@ -3804,10 +3840,11 @@ impl FederationEngine {
                             )
                             .await
                         {
-                            Ok((pseq, _rev, _wakes)) => {
+                            Ok((pseq, _rev, _wakes, post_holds)) => {
                                 produced_seq = Some(pseq);
                                 pub_status = "committed";
                                 notify_outbox = true;
+                                hold_events.extend(post_holds);
                             }
                             Err(_) => {
                                 pub_status = "rejected";
@@ -4185,6 +4222,7 @@ impl FederationEngine {
         for h in expired_harnesses {
             self.notify_turn_queued_for_harness(&h);
         }
+        self.publish_hold_events(&hold_events).await;
         if notify_outbox {
             self.notify_outbox();
         }
@@ -4510,7 +4548,7 @@ impl FederationEngine {
         let now = Utc::now();
         let now_ms = dt_to_ms(now);
         let mut tx = self.db.begin_write().await?;
-        let (_, expired_harnesses) = self
+        let (_, expired_harnesses, hold_events) = self
             .materialize_due_expirations_tx(&mut *tx, ExpiryScope::All, now_ms)
             .await?;
 
@@ -4534,6 +4572,7 @@ impl FederationEngine {
             "completed" | "failed" | "cancelled" | "session_lost" | "uncertain"
         ) {
             tx.commit().await?;
+            self.publish_hold_events(&hold_events).await;
             for h in expired_harnesses {
                 self.notify_turn_queued_for_harness(&h);
             }
@@ -4592,6 +4631,7 @@ impl FederationEngine {
             .await?;
         }
         tx.commit().await?;
+        self.publish_hold_events(&hold_events).await;
         for h in expired_harnesses {
             self.notify_turn_queued_for_harness(&h);
         }
@@ -4748,7 +4788,7 @@ impl FederationEngine {
     ) -> FedResult<ReconcileTurnResponse> {
         let now_ms = dt_to_ms(Utc::now());
         let mut tx = self.db.begin_write().await?;
-        let (_, expired_harnesses) = self
+        let (_, expired_harnesses, hold_events) = self
             .materialize_due_expirations_tx(&mut *tx, ExpiryScope::All, now_ms)
             .await?;
 
@@ -4810,6 +4850,7 @@ impl FederationEngine {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        self.publish_hold_events(&hold_events).await;
         for h in expired_harnesses {
             self.notify_turn_queued_for_harness(&h);
         }
