@@ -15,7 +15,7 @@ use chobits_core::{
     WarmChild, WarmSessionPool, WorkerConfig, WorkerError, WorkerRunUsage, WorkerStatusEvent,
     build_auth_expired_balance_report,
     build_logged_out_balance_report, build_unavailable_balance_report, ensure_slot_home_dir,
-    hash_slot_home_contents, is_auth_expired_error, is_rate_limit_error,
+    is_auth_expired_error, is_rate_limit_error,
     is_timeout_or_unavailable_error, make_status_event, mask_email_or_label,
     read_json_stream_lines, realpath_best_effort,
     resolve_hook_relay_command, resolve_slot_home, sanitize_pty_prompt, sha256_hex,
@@ -2016,7 +2016,79 @@ impl AgyWorkerAdapter {
         st.1.remove(&tok);
     }
 
-    fn resolve_active_slot_home(&self, ctx: &TurnContext) -> Result<Option<PathBuf>, String> {
+    fn check_slot_identity(
+        &self,
+        slot_home: &Path,
+        expected_slot: Option<&str>,
+    ) -> Result<(String, String), WorkerError> {
+        let resolved_bin = which(&self.agy_bin).ok_or_else(|| {
+            WorkerError::Preflight(format!("agy binary not found: {}", self.agy_bin))
+        })?;
+        let mut env = self.scrubbed_env_for_child(None);
+        chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "agy");
+        let cmd = vec![
+            resolved_bin.to_string_lossy().into_owned(),
+            "login".to_owned(),
+            "--status".to_owned(),
+        ];
+        let cmd = self.cfg.harness_utility_command(&cmd, Some(slot_home))?;
+        let outcome = run_with_timeout(&cmd, &env, PREFLIGHT_TIMEOUT, true).map_err(|err| {
+            WorkerError::Preflight(format!("failed to invoke agy login --status: {err}"))
+        })?;
+        let Some((status, stdout, stderr)) = outcome else {
+            return Err(WorkerError::Preflight(
+                "agy login --status timed out after 15s".to_owned(),
+            ));
+        };
+        if !status.success()
+            && (String::from_utf8_lossy(&stderr).contains("not signed in")
+                || String::from_utf8_lossy(&stdout).contains("not signed in"))
+        {
+            return Err(WorkerError::Preflight(
+                "AGY login required: sign in again for this isolated account slot".into(),
+            ));
+        }
+        if !status.success() {
+            let err_txt = String::from_utf8_lossy(&stderr).trim().to_owned();
+            let out_txt = String::from_utf8_lossy(&stdout).trim().to_owned();
+            let detail = if !err_txt.is_empty() {
+                err_txt
+            } else {
+                out_txt
+            };
+            return Err(WorkerError::Preflight(format_agy_auth_error(&detail, &env)));
+        }
+
+        let out = String::from_utf8_lossy(&stdout);
+        let mut emails = out
+            .split_whitespace()
+            .map(|s| s.trim_matches(|c: char| !c.is_alphanumeric() && !"_+-".contains(c)))
+            .filter(|s| {
+                s.split_once('@').is_some_and(|(user, host)| {
+                    !user.is_empty() && host.contains('.') && !host.contains('@')
+                })
+            });
+        let Some(email) = emails.next().filter(|_| emails.next().is_none()) else {
+            return Err(WorkerError::Preflight(
+                "AGY authentication required: cannot confirm a unique signed-in account".into(),
+            ));
+        };
+        let fp = sha256_hex(&format!("agy:{}", email.to_ascii_lowercase()));
+        if let Some(slot_id) = expected_slot
+            && !chobits_core::account_pool::slot_identity_matches(slot_home, slot_id, &fp)
+        {
+            return Err(WorkerError::Preflight(
+                "AGY account identity mismatch or unverified legacy slot: please sign in again"
+                    .into(),
+            ));
+        }
+        Ok((fp, mask_email_or_label(email)))
+    }
+
+    pub(crate) fn resolve_active_slot_home(
+        &self,
+        ctx: &TurnContext,
+    ) -> Result<Option<PathBuf>, String> {
         let Some(raw_slot) = ctx.account_slot_id.as_deref() else {
             return Ok(None);
         };
@@ -2030,7 +2102,12 @@ impl AgyWorkerAdapter {
             ));
             return Err(format!("Account slot '{slot_id}' is not logged in"));
         }
-        let _ = ensure_slot_home_dir(&home);
+        ensure_slot_home_dir(&home).map_err(|e| e.to_string())?;
+        if let Err(err) = self.check_slot_identity(&home, Some(slot_id)) {
+            let msg = err.to_string();
+            self.report_slot_error_if_needed(ctx, &msg);
+            return Err(msg);
+        }
         Ok(Some(home))
     }
 
@@ -2039,7 +2116,7 @@ impl AgyWorkerAdapter {
             return build_unavailable_balance_report(slot_id, "agy binary not found");
         };
         let mut env = self.scrubbed_env_for_child(None);
-        env.insert("HOME".into(), slot_home.to_string_lossy().into_owned());
+        chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "agy");
         let args = vec![
             bin.to_string_lossy().into_owned(),
             "usage".into(),
@@ -2217,10 +2294,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
             cmd.push("--no-browser".to_owned());
         }
         let mut env = HashMap::new();
-        env.insert(
-            "HOME".to_owned(),
-            slot_home.to_string_lossy().into_owned(),
-        );
+        chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "agy");
         Ok((cmd, env))
     }
 
@@ -2229,63 +2303,17 @@ impl HarnessAdapter for AgyWorkerAdapter {
         slot_home: &Path,
         slot_id: &str,
     ) -> Result<InspectedSlotAuth, WorkerError> {
-        let resolved_bin = which(&self.agy_bin).ok_or_else(|| {
-            WorkerError::Preflight(format!("agy binary not found: {}", self.agy_bin))
-        })?;
-        let mut env = self.scrubbed_env_for_child(None);
-        env.insert(
-            "HOME".to_owned(),
-            slot_home.to_string_lossy().into_owned(),
-        );
-        let cmd = vec![
-            resolved_bin.to_string_lossy().into_owned(),
-            "login".to_owned(),
-            "--status".to_owned(),
-        ];
-        let cmd = self.cfg.harness_utility_command(&cmd, Some(slot_home))?;
-        let outcome = run_with_timeout(&cmd, &env, PREFLIGHT_TIMEOUT, true).map_err(|err| {
-            WorkerError::Preflight(format!("failed to invoke agy login --status: {err}"))
-        })?;
-        let Some((status, stdout, stderr)) = outcome else {
-            return Err(WorkerError::Preflight(
-                "agy login --status timed out after 15s".to_owned(),
-            ));
-        };
-        if !status.success() {
-            let err_txt = String::from_utf8_lossy(&stderr).trim().to_owned();
-            let out_txt = String::from_utf8_lossy(&stdout).trim().to_owned();
-            let detail = if !err_txt.is_empty() {
-                err_txt
-            } else {
-                out_txt
-            };
-            return Err(WorkerError::Preflight(format_agy_auth_error(&detail, &env)));
-        }
-
-        let out_txt = String::from_utf8_lossy(&stdout);
-        let email = out_txt
-            .split_whitespace()
-            .find(|tok| tok.contains('@') && tok.contains('.'))
-            .map(|tok| tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '@' && c != '.' && c != '_' && c != '-' && c != '+'));
-
-        let (fp, suggested_label) = if let Some(em) = email.filter(|s| !s.is_empty()) {
-            (
-                sha256_hex(&format!("agy:{}", em.to_ascii_lowercase())),
-                Some(mask_email_or_label(em)),
-            )
-        } else {
-            (
-                hash_slot_home_contents(slot_home, "agy")
-                    .unwrap_or_else(|| sha256_hex(&format!("agy:slot:{slot_id}"))),
-                None,
-            )
-        };
-
+        let staged = slot_home
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.starts_with(".staging-"));
+        let (fp, label) = self.check_slot_identity(slot_home, (!staged).then_some(slot_id))?;
         let balance = self.probe_usage(slot_home, slot_id);
 
         Ok(InspectedSlotAuth {
             account_fingerprint: fp,
-            suggested_label,
+            suggested_label: Some(label),
             balance,
         })
     }
@@ -2296,7 +2324,17 @@ impl HarnessAdapter for AgyWorkerAdapter {
         };
         let mut env = self.scrubbed_env_for_child(None);
         if let Some(home) = slot_home {
-            env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+            let Some(slot_id) = home
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+            else {
+                return Vec::new();
+            };
+            if self.check_slot_identity(home, Some(slot_id)).is_err() {
+                return Vec::new();
+            }
+            chobits_core::sandbox::apply_slot_environment(&mut env, home, "agy");
         }
         let cmd = vec![
             resolved_bin.to_string_lossy().into_owned(),
@@ -2397,7 +2435,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
         let mut child_env = self.scrubbed_env_for_child(Some(ctx));
         agent_session.apply_env(&mut child_env);
         if let Some(ref home) = active_slot_home {
-            child_env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+            chobits_core::sandbox::apply_slot_environment(&mut child_env, home, "agy");
         }
         let prompt = ctx.build_btw_prompt();
 
@@ -3874,7 +3912,7 @@ impl AgyWorkerAdapter {
         let mut child_env = self.scrubbed_env_for_child(Some(ctx));
         agent_session.apply_env(&mut child_env);
         if let Some(ref home) = active_slot_home {
-            child_env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+            chobits_core::sandbox::apply_slot_environment(&mut child_env, home, "agy");
         }
         let prompt = ctx.build_prompt();
 
@@ -4846,9 +4884,83 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
-        if std::env::var("CHOBITS_AGY_BIN").unwrap_or_default().is_empty() {
+        if std::env::var("CHOBITS_AGY_BIN")
+            .unwrap_or_default()
+            .is_empty()
+        {
             assert_eq!(resolve_agy_binary(&cfg), "/opt/agy/nested");
         }
+    }
+
+    #[test]
+    fn isolated_slots_report_their_own_usage_and_reject_mismatched_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+        let binary = write_fake_agy(
+            &root.join("fake-slots"),
+            r#"
+import json, os, pathlib, sys
+home = pathlib.Path(os.environ["HOME"])
+rt = pathlib.Path(os.environ["XDG_RUNTIME_DIR"])
+assert rt == home / ".run" and rt.is_dir()
+assert not os.environ.get("GOOGLE_API_KEY")
+account = (rt / "identity").read_text()
+if sys.argv[1:] == ["login", "--status"]:
+    print(f"Signed in as {account}@example.test (Google OAuth).")
+elif sys.argv[1:] == ["usage", "--json"]:
+    (home / "queried").touch()
+    print(json.dumps({"groups":[{"name":"Gemini","buckets":[{
+        "window":"5h","remaining_fraction":0.21 if account == "one" else 0.83
+    }]}]}))
+else:
+    (home / "other-command").touch()
+    sys.exit(1)
+"#,
+        );
+        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), binary.to_string_lossy()));
+        for (id, expected) in [("one", 21.0), ("two", 83.0)] {
+            let home = resolve_slot_home(&cfg, "agy", id).unwrap();
+            ensure_slot_home_dir(&home).unwrap();
+            let (_, login) = adapter.build_login_command(&home).unwrap();
+            let runtime = Path::new(&login["XDG_RUNTIME_DIR"]);
+            assert_eq!(runtime, home.join(".run"));
+            fs::create_dir(runtime).unwrap();
+            fs::set_permissions(runtime, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(runtime.join("identity"), id).unwrap();
+            let fp = sha256_hex(&format!("agy:{id}@example.test"));
+            fs::write(
+                home.parent().unwrap().join("identity"),
+                sha256_hex(&format!("{id}:{fp}")),
+            )
+            .unwrap();
+            let info = adapter.verify_and_inspect_slot(&home, id).unwrap();
+            assert_eq!(info.account_fingerprint, fp);
+            assert_eq!(info.balance.quota_groups[0].remaining_pct, expected);
+        }
+        let home = resolve_slot_home(&cfg, "agy", "one").unwrap();
+        fs::remove_file(home.join("queried")).unwrap();
+        fs::write(home.join(".run/identity"), "two").unwrap();
+        let err = adapter.verify_and_inspect_slot(&home, "one").unwrap_err();
+        assert!(is_auth_expired_error(&err.to_string()));
+        assert!(!home.join("queried").exists());
+        assert!(adapter.discover_models(Some(&home)).is_empty());
+        let mut claimed = default_turn("identity", "", json!({"permission":"full-access"}));
+        claimed.account_slot_id = Some("one".into());
+        let result = execute_claimed_attempt(
+            &cfg,
+            MockWorkerApi::new(),
+            claimed,
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.state, "failed");
+        assert!(!home.join("other-command").exists());
     }
 
     #[test]
@@ -4856,8 +4968,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let expected_flags = [
-            "--input-format", "text", "--output-format", "stream-json",
-            "--disable-slash-commands", "--mode", "auto", "--dangerously-skip-permissions",
+            "--input-format",
+            "text",
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+            "--mode",
+            "auto",
+            "--dangerously-skip-permissions",
         ];
         assert_eq!(pty_flags(), &expected_flags[5..]);
         let cfg = make_pipe_cfg(root, None);
@@ -6096,11 +6214,15 @@ print(json.dumps({{
         let home = resolve_slot_home(&cfg, "agy", "slot-test").unwrap();
         ensure_slot_home_dir(&home).unwrap();
         fs::write(home.join("account"), "fixture").unwrap();
+        let fp = sha256_hex("agy:fixture@example.test");
+        fs::write(home.parent().unwrap().join("identity"), sha256_hex(&format!("slot-test:{fp}"))).unwrap();
         let fake = write_fake_agy(
             &tmp.path().join("agy"),
             r#"
 import json, sys
-if "usage" in sys.argv:
+if "login" in sys.argv:
+    print("Signed in as fixture@example.test")
+elif "usage" in sys.argv:
     print(json.dumps({"groups": [
         {"name":"Gemini", "buckets":[{"remaining_fraction":0}]},
         {"name":"Other", "buckets":[{"remaining_fraction":0.9}]}

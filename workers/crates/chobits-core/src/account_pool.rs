@@ -1120,6 +1120,7 @@ const RATE_LIMIT_MARKERS: &[&str] = &[
     "usage_limit_reached",
     "usage limit",
     "quota exceeded",
+    "quota reached",
     "quota exhausted",
     "quota_exhausted",
     "quota limit",
@@ -1140,6 +1141,7 @@ const AUTH_EXPIRED_MARKERS: &[&str] = &[
     "token expired",
     "token_expired",
     "not logged in",
+    "not signed in",
     "invalid_api_key",
     "authentication required",
     "please sign in",
@@ -1496,6 +1498,49 @@ pub fn extract_sanitized_login_challenge(
 // Inspected Slot Auth & Account Control Manager
 // ---------------------------------------------------------------------------
 
+/// Worker-side copy of the identity committed at login. Keep it outside
+/// the CLI home and bind it to the requested slot, including after a restart.
+pub fn slot_identity_matches(home: &Path, slot_id: &str, fingerprint: &str) -> bool {
+    home.parent()
+        .and_then(|dir| fs::read_to_string(dir.join("identity")).ok())
+        .is_some_and(|saved| saved == sha256_hex(&format!("{slot_id}:{fingerprint}")))
+}
+
+/// Install a complete, verified directory. Re-login must not merge a new
+/// provider login with the previous runtime, keyring, or cached settings.
+fn install_verified_slot(staging: &Path, target: &Path, re_login: bool) -> std::io::Result<()> {
+    let parent = target.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(parent)?;
+    let mut previous = None;
+    if target.try_exists()? {
+        if !re_login || !fs::symlink_metadata(target)?.is_dir() {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        let old = parent.join(format!(".previous-{}", Uuid::new_v4().simple()));
+        fs::rename(target, &old)?;
+        previous = Some(old);
+    }
+    if let Err(err) = fs::rename(staging, target) {
+        if let Some(old) = previous {
+            fs::rename(old, target)?;
+        }
+        return Err(err);
+    }
+    if let Some(old) = previous {
+        let sessions = old.join("home/sessions");
+        let dest = target.join("home/sessions");
+        // Never carry the previous account's history to a new identity.
+        let same_identity = fs::read(old.join("identity")).is_ok_and(|old_binding| {
+            fs::read(target.join("identity")).is_ok_and(|binding| binding == old_binding)
+        });
+        if same_identity && sessions.is_dir() && !dest.exists() {
+            fs::rename(sessions, dest)?;
+        }
+        fs::remove_dir_all(old)?;
+    }
+    Ok(())
+}
+
 /// Result of `HarnessAdapter::verify_and_inspect_slot`.
 #[derive(Debug, Clone)]
 pub struct InspectedSlotAuth {
@@ -1544,6 +1589,8 @@ where
     adapter: Arc<A>,
     opts: AccountControlOptions,
     active_logins: Arc<Mutex<HashMap<String, ActiveLoginSession>>>,
+    // A probe begun before logout or re-login must not publish stale quota.
+    account_change: Mutex<u64>,
     last_reported_models: Mutex<Option<Vec<HarnessModelSpec>>>,
     has_unhealthy_slot: AtomicBool,
     probe_in_flight: AtomicBool,
@@ -1573,6 +1620,7 @@ where
             adapter,
             opts,
             active_logins: Arc::new(Mutex::new(HashMap::new())),
+            account_change: Mutex::new(0),
             last_reported_models: Mutex::new(None),
             has_unhealthy_slot: AtomicBool::new(false),
             probe_in_flight: AtomicBool::new(false),
@@ -1777,14 +1825,17 @@ where
             }
         };
 
+        let mut login_env = crate::sandbox::scrub_child_environment(None);
+        login_env.extend(extra_env);
+        crate::sandbox::apply_slot_environment(&mut login_env, &staging_home, &harness_seg);
         let pty_cfg = PtyConfig {
             cols: INTERNAL_LOGIN_PTY_COLS,
             rows: INTERNAL_LOGIN_PTY_ROWS,
             scrollback: 500,
             working_dir: Some(staging_home.clone()),
-            env: extra_env,
+            env: login_env,
             scrub_env: true,
-            replace_env: false,
+            replace_env: true,
             term: "xterm-256color".to_owned(),
         };
 
@@ -2136,14 +2187,15 @@ where
                     return;
                 }
             };
-        let target_home = target_slot_dir.join("home");
 
-        if let Err(err) = promote_staging_home(staging_home, &target_home, is_relogin) {
+
+        let mut change = lock_unpoisoned(&self.account_change);
+        let binding = sha256_hex(&format!("{target_slot_id}:{}", inspected.account_fingerprint));
+        if let Err(err) = fs::write(staging_dir.join("identity"), binding) {
             let _ = fs::remove_dir_all(staging_dir);
             self.post_login_failed(login_id, target_slot_id, err.to_string());
             return;
         }
-        let _ = fs::remove_dir_all(staging_dir);
 
         // Commit the slot immediately in `loading` state so a slow or failing pre-fetch
         // never ejects the user's authenticated slot.
@@ -2158,14 +2210,32 @@ where
             )),
             error: None,
         };
-        if let Ok(ack) = self.client.post_login_complete(login_id, &complete_payload) {
-            if ack.discard_slot_dir && !is_relogin {
-                let _ = fs::remove_dir_all(&target_slot_dir);
-                return;
-            }
-        } else {
+        // Never replace working credentials if the site rejected a duplicate,
+        // cancelled the login, or acknowledged a different slot.
+        let accepted = self.client.post_login_complete(login_id, &complete_payload)
+            .is_ok_and(|ack| ack.ok && !ack.discard_slot_dir
+                && ack.committed_slot_id.as_deref() == Some(target_slot_id));
+        if !accepted {
+            let _ = fs::remove_dir_all(staging_dir);
             return;
         }
+        *change += 1;
+        if is_relogin {
+            self.adapter.on_slot_logged_out(target_slot_id);
+        }
+        if let Err(err) = install_verified_slot(staging_dir, &target_slot_dir, is_relogin) {
+            let _ = fs::remove_dir_all(staging_dir);
+            self.has_unhealthy_slot.store(true, Ordering::Release);
+            let _ = self.client.report_slot_balances(&BatchBalanceReportRequest {
+                harness: self.config.harness_name.clone(),
+                reports: vec![build_unavailable_balance_report(
+                    target_slot_id, &format!("Could not install verified account: {err}"),
+                )],
+            });
+            return;
+        }
+
+        drop(change);
 
         self.handle_probe_slot(target_slot_id);
     }
@@ -2224,6 +2294,8 @@ where
         let Ok(valid_slot) = validate_slot_id(slot_id) else {
             return;
         };
+        let mut change = lock_unpoisoned(&self.account_change);
+        *change += 1;
         self.adapter.on_slot_logged_out(valid_slot);
         let wiped = match resolve_slot_home(&self.config, &self.config.harness_name, valid_slot) {
             Ok(home) => self.adapter.wipe_slot_credentials(&home).is_ok(),
@@ -2242,7 +2314,7 @@ where
         let started = chrono::Utc::now();
         let mut report = match resolve_slot_home(&self.config, &self.config.harness_name, valid_slot) {
             Ok(home) if !slot_home_has_credentials(&home) => {
-                build_unavailable_balance_report(valid_slot, "Slot credentials missing")
+                build_auth_expired_balance_report(valid_slot, "Slot credentials missing. Sign in again.")
             }
             Ok(home) => match self.adapter.verify_and_inspect_slot(&home, valid_slot) {
                 Ok(info) if info.balance.health == SlotHealth::AuthExpired => info.balance,
@@ -2277,6 +2349,7 @@ where
     }
 
     fn handle_probe_slot(&self, slot_id: &str) {
+        let generation = *lock_unpoisoned(&self.account_change);
         let Ok(valid_slot) = validate_slot_id(slot_id) else {
             return;
         };
@@ -2287,6 +2360,10 @@ where
         ) {
             self.has_unhealthy_slot.store(true, Ordering::Release);
         }
+        let current = lock_unpoisoned(&self.account_change);
+        if generation != *current {
+            return;
+        }
         let _ = self.client.report_slot_balances(&BatchBalanceReportRequest {
             harness: self.config.harness_name.clone(),
             reports: vec![report],
@@ -2295,6 +2372,7 @@ where
 
     /// Probe all persisted `<accounts_root>/<harness>/<slot_id>/home` directories and report their balances.
     pub fn probe_all_slots(&self) {
+        let generation = *lock_unpoisoned(&self.account_change);
         let Ok(harness_seg) = validate_harness_segment(&self.config.harness_name) else {
             return;
         };
@@ -2329,6 +2407,10 @@ where
                 SlotHealth::Loading | SlotHealth::Unavailable | SlotHealth::AuthExpired
             );
             reports.push(report);
+        }
+        let current = lock_unpoisoned(&self.account_change);
+        if generation != *current {
+            return;
         }
         self.has_unhealthy_slot
             .store(any_unhealthy, Ordering::Release);
@@ -2413,7 +2495,8 @@ where
             .map(Path::to_path_buf)
             .or_else(|| self.first_credentialed_slot_home());
         let mut models = self.adapter.discover_models(slot_home.as_deref());
-        if models.is_empty() && slot_home.is_some() && !self.stop_flag.load(Ordering::Acquire) {
+        if models.is_empty() && preferred_slot_home.is_none() && slot_home.is_some()
+            && !self.stop_flag.load(Ordering::Acquire) {
             models = self.adapter.discover_models(None);
         }
         if models.is_empty() || self.stop_flag.load(Ordering::Acquire) {
@@ -3165,7 +3248,7 @@ exit 1
         });
         assert_eq!(
             adapter.logged_out.lock().unwrap().as_slice(),
-            &[slot_id.to_owned()]
+            &[slot_id.to_owned(), slot_id.to_owned()] // re-login, then explicit logout
         );
         assert!(!slot_home.join("auth.json").exists());
         assert_eq!(api.logout_acks.lock().unwrap().len(), 1);
@@ -3201,6 +3284,61 @@ exit 1
         assert_eq!(parsed_ex.reset_at.as_deref(), Some("2026-12-25T10:00:00Z"));
 
         assert!(parse_anthropic_oauth_usage_json(&json!({ "five_hour": null })).is_none());
+    }
+
+    #[test]
+    fn replacing_an_identity_does_not_transfer_its_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("slot");
+        let staged = tmp.path().join("staged");
+        fs::create_dir_all(old.join("home/sessions")).unwrap();
+        fs::write(old.join("home/sessions/old"), "old").unwrap();
+        fs::write(old.join("identity"), "first").unwrap();
+        fs::create_dir_all(staged.join("home")).unwrap();
+        fs::write(staged.join("identity"), "second").unwrap();
+        install_verified_slot(&staged, &old, true).unwrap();
+        assert!(!old.join("home/sessions/old").exists());
+        assert_eq!(fs::read_to_string(old.join("identity")).unwrap(), "second");
+    }
+
+    #[test]
+    fn rejected_relogin_keeps_previous_account_and_runtime() {
+        struct Rejected;
+        impl WorkerApi for Rejected {
+            fn claim(&self, _: &ClaimTurnRequest) -> Result<Option<ClaimedTurn>, WorkerError> {
+                unreachable!()
+            }
+            fn checkpoint(&self, _: &str, _: &[u8]) -> Result<CheckpointResponse, WorkerError> {
+                unreachable!()
+            }
+            fn post_login_complete(&self, _: &str, _: &LoginCompletePayload)
+                -> Result<LoginCompleteAck, WorkerError>
+            {
+                Ok(LoginCompleteAck { ok: false, committed_slot_id: None, discard_slot_dir: false })
+            }
+        }
+        struct Fake;
+        impl HarnessAdapter for Fake {
+            fn harness_name(&self) -> &str { "agy" }
+            fn execute_turn(&self, _: &crate::runtime::TurnContext) -> TurnResult { unreachable!() }
+            fn abort_execution(&self) {}
+            fn on_slot_logged_out(&self, _: &str) { panic!("evicted a live account") }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = WorkerConfig::test_default("agy", "http://127.0.0.1:8787");
+        cfg.state_dir = Some(tmp.path().to_string_lossy().into_owned());
+        let old = resolve_slot_home(&cfg, "agy", "one").unwrap();
+        let stage = old.parent().unwrap().with_file_name(".staging-login");
+        let home = stage.join("home");
+        for (dir, name) in [(&old, "first"), (&home, "second")] {
+            ensure_slot_home_dir(dir).unwrap();
+            fs::write(dir.join("account"), name).unwrap();
+        }
+        let mgr = AccountControlManager::new(cfg, Arc::new(Rejected), Arc::new(Fake),
+            Arc::new(AtomicBool::new(false)), AccountControlOptions::default());
+        mgr.finalize_verified_slot("login", "one", true, &stage, &home);
+        assert_eq!(fs::read_to_string(old.join("account")).unwrap(), "first");
+        assert!(!stage.exists());
     }
 
     #[test]
