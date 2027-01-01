@@ -1,6 +1,20 @@
 //! Rust Chobits worker adapter for Antigravity CLI (`agy`).
 //!
-//! Implements the Rust `agy-chan` Antigravity CLI worker.
+//! Implements the Rust `agy-chan` Antigravity CLI worker using the Agent Client Protocol (`agy acp`),
+//! with explicit PTY support and one-shot `--input-format text --output-format stream-json` pipe mode.
+
+mod acp;
+pub use acp::{
+    acp_mode_for_permission, choose_acp_permission_option, is_acp_quota_banner,
+    remove_stale_agy_bridge_plugin,
+};
+
+/// Prompt-independent runtime options forwarded to `agy acp` / pipe mode.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct AgyHarnessOptions {
+    pub(crate) require_approval: bool,
+    pub(crate) acp_args: Vec<String>,
+}
 
 use chobits_core::checkpoint::AbortCallback;
 use chobits_core::sandbox::{
@@ -1158,9 +1172,9 @@ impl Drop for TurnCleanup<'_> {
     }
 }
 
-/// Resolve the `agy` execution transport: `CHOBITS_AGY_TRANSPORT` -> `worker.agy.transport` -> `"pty"`.
+/// Resolve the `agy` execution transport: `CHOBITS_AGY_TRANSPORT` -> `worker.agy.transport` -> `"acp"`.
 ///
-/// Defaults to `"pty"`; supports `"pipe"` fallback.
+/// Defaults to `"acp"`; supports explicit PTY and pipe modes.
 pub fn resolve_agy_transport(cfg: &WorkerConfig) -> String {
     if let Ok(raw) = std::env::var("CHOBITS_AGY_TRANSPORT") {
         let norm = raw.trim().to_ascii_lowercase();
@@ -1177,7 +1191,7 @@ pub fn resolve_agy_transport(cfg: &WorkerConfig) -> String {
             return norm;
         }
     }
-    "pty".to_owned()
+    "acp".to_owned()
 }
 
 fn write_file_if_changed_atomic(path: &Path, content: &str) -> Result<(), WorkerError> {
@@ -1929,8 +1943,7 @@ impl Drop for PtyTurnCleanup<'_> {
     }
 }
 
-/// Interactive PTY (+ plugin hooks + transcript tailer) Chobits adapter for Antigravity CLI (`agy`),
-/// with optional fallback to one-shot `--input-format text --output-format stream-json` pipe mode.
+/// Antigravity CLI adapter with pooled ACP sessions and explicit PTY and pipe transports.
 pub struct AgyWorkerAdapter {
     pub cfg: WorkerConfig,
     pub harness_name: String,
@@ -1938,6 +1951,11 @@ pub struct AgyWorkerAdapter {
     hook_bridge: Arc<HookBridgeServer>,
     agent_bridge: Arc<AgentBridgeServer>,
     warm_pool: WarmSessionPool<WarmAgyPtyHandle>,
+    acp_pool: WarmSessionPool<acp::AgyAcpProcess>,
+    #[cfg(test)]
+    acp_handshake_timeout_override: Mutex<Option<Duration>>,
+    #[cfg(test)]
+    acp_cancel_grace_override: Mutex<Option<Duration>>,
     active_aborts: Mutex<(u64, HashMap<u64, (Option<String>, AbortCallback)>)>,
     staged_host_plugin_dirs: Mutex<HashSet<PathBuf>>,
     discovered_model_families: Mutex<HashMap<String, AgyModelFamily>>,
@@ -1959,7 +1977,15 @@ impl AgyWorkerAdapter {
             Duration::from_secs(cfg.session_idle_ttl_secs),
         );
         Self {
+            acp_pool: WarmSessionPool::new(
+                cfg.max_warm_sessions,
+                Duration::from_secs(cfg.session_idle_ttl_secs),
+            ),
             cfg,
+            #[cfg(test)]
+            acp_handshake_timeout_override: Mutex::new(None),
+            #[cfg(test)]
+            acp_cancel_grace_override: Mutex::new(None),
             harness_name,
             agy_bin: agy_bin.into(),
             hook_bridge,
@@ -1973,6 +1999,32 @@ impl AgyWorkerAdapter {
             #[cfg(test)]
             prompt_start_timeout_override: Mutex::new(None),
         }
+    }
+    #[cfg(test)]
+    #[allow(dead_code)]
+    fn set_acp_handshake_timeout_for_test(&self, timeout: Option<Duration>) {
+        *lock_unpoisoned(&self.acp_handshake_timeout_override) = timeout;
+    }
+
+    #[cfg(test)]
+    fn set_acp_cancel_grace_for_test(&self, grace: Option<Duration>) {
+        *lock_unpoisoned(&self.acp_cancel_grace_override) = grace;
+    }
+
+    pub(crate) fn effective_acp_handshake_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(ov) = *lock_unpoisoned(&self.acp_handshake_timeout_override) {
+            return ov;
+        }
+        acp::ACP_HANDSHAKE_TIMEOUT
+    }
+
+    pub(crate) fn effective_acp_cancel_grace(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(ov) = *lock_unpoisoned(&self.acp_cancel_grace_override) {
+            return ov;
+        }
+        acp::ACP_CANCEL_GRACE
     }
 
     fn resolve_cli_model_and_effort(
@@ -2273,6 +2325,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
 
     fn shutdown(&self) {
         self.warm_pool.close();
+        self.acp_pool.close();
         self.abort_execution();
         self.cleanup_staged_host_plugins();
     }
@@ -2366,6 +2419,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
 
     fn on_slot_logged_out(&self, slot_id: &str) {
         self.warm_pool.evict_slot(slot_id);
+        self.acp_pool.evict_slot(slot_id);
         let callbacks: Vec<AbortCallback> = {
             let st = lock_unpoisoned(&self.active_aborts);
             st.1.values()
@@ -2379,10 +2433,10 @@ impl HarnessAdapter for AgyWorkerAdapter {
     }
 
     fn execute_turn(&self, ctx: &TurnContext) -> TurnResult {
-        if resolve_agy_transport(&self.cfg) == "pipe" {
-            self.execute_turn_pipe(ctx)
-        } else {
-            self.execute_turn_pty(ctx)
+        match resolve_agy_transport(&self.cfg).as_str() {
+            "pipe" => self.execute_turn_pipe(ctx),
+            "pty" => self.execute_turn_pty(ctx),
+            _ => self.execute_turn_acp(ctx, &AgyHarnessOptions::default()),
         }
     }
 
@@ -6401,13 +6455,25 @@ def post_hook(event_name, payload):
             .collect();
         assert_eq!(names.len(), 2);
 
-        // Transport selector defaults to "pty" and honors config "pipe".
+        // Transport selector defaults to "acp" and honors config "pipe".
         let cfg_default = WorkerConfig::test_default("agy", "http://127.0.0.1:8787");
-        if std::env::var("CHOBITS_AGY_TRANSPORT").unwrap_or_default().is_empty() {
-            assert_eq!(resolve_agy_transport(&cfg_default), "pty");
+        if std::env::var("CHOBITS_AGY_TRANSPORT")
+            .unwrap_or_default()
+            .is_empty()
+        {
+            assert_eq!(resolve_agy_transport(&cfg_default), "acp");
             let cfg_pipe = make_pipe_cfg(tmp.path(), None);
             assert_eq!(resolve_agy_transport(&cfg_pipe), "pipe");
         }
+    }
+
+    fn make_pty_cfg(root: &Path, bwrap: Option<&str>) -> WorkerConfig {
+        let mut cfg = make_cfg(root, bwrap);
+        cfg.file_cfg = json!({"worker":{"agy":{"transport":"pty"}}})
+            .as_object()
+            .unwrap()
+            .clone();
+        cfg
     }
 
     #[test]
@@ -6416,7 +6482,7 @@ def post_hook(event_name, payload):
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let transcript = root.join("transcript_full.jsonl");
         let fake = write_fake_agy(
@@ -6472,7 +6538,7 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let spawn_log = root.join("spawns.log");
         let transcript = root.join("transcript_full.jsonl");
@@ -6569,7 +6635,7 @@ while True:
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let transcript = root.join("transcript_full.jsonl");
         let fake = write_fake_agy(
@@ -6643,7 +6709,7 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let transcript = root.join("transcript_full.jsonl");
         let fake = write_fake_agy(
@@ -6707,7 +6773,7 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let fake = write_fake_agy(
             &root.join("fake-agy-pty-lost"),
@@ -6751,7 +6817,7 @@ sys.exit(1)
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         {
             let mut st = lock_unpoisoned(&api.state);
@@ -6831,7 +6897,7 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         {
             let mut st = lock_unpoisoned(&api.state);
@@ -6896,7 +6962,7 @@ while True:
     #[test]
     fn adapter_shutdown_and_drop_cleanup_staged_host_plugin_dir() {
         let tmp = tempfile::tempdir().unwrap();
-        let cfg = make_cfg(tmp.path(), None);
+        let cfg = make_pty_cfg(tmp.path(), None);
 
         // Verify shutdown() cleans up tracked host plugin dir.
         let home1 = tmp.path().join("host-home-1");
@@ -7109,7 +7175,7 @@ while True:
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let transcript = root.join("transcript_full.jsonl");
         let events_log = root.join("modal_keys.log");
@@ -7204,7 +7270,7 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let transcript = root.join("transcript_full.jsonl");
         let fake = write_fake_agy(
@@ -7267,7 +7333,7 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let fake = write_fake_agy(
             &root.join("fake-agy-hang"),
@@ -7333,7 +7399,7 @@ time.sleep(10)
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let argv_log = root.join("cold-resume-argv.json");
         let fake = write_fake_agy(
@@ -7434,7 +7500,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": conv, "stat
         let root = tmp.path();
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let argv_log = root.join("pty-argv.json");
         let env_log = root.join("pty-env.json");
@@ -7602,7 +7668,7 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         let logs = root.join("logs");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&logs).unwrap();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let compact_path = logs.join("transcript.jsonl");
         let full_path = logs.join("transcript_full.jsonl");
@@ -7776,7 +7842,7 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         )
         .unwrap();
 
-        let cfg = make_cfg(root, None);
+        let cfg = make_pty_cfg(root, None);
         let api = MockWorkerApi::new();
         let fake = write_fake_agy(
             &root.join("fake-agy-cold-resume"),
@@ -7849,5 +7915,1042 @@ print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response
         assert_eq!(tools[0]["calls"], 1);
         assert_eq!(tools[0]["resultBytes"], 18_000);
         adapter.shutdown();
+    }
+    #[test]
+    fn acp_transport_helpers_and_stale_plugin_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_default = WorkerConfig::test_default("agy", "http://127.0.0.1:8787");
+        if std::env::var("CHOBITS_AGY_TRANSPORT")
+            .unwrap_or_default()
+            .is_empty()
+        {
+            assert_eq!(resolve_agy_transport(&cfg_default), "acp");
+            let cfg_pipe = make_pipe_cfg(tmp.path(), None);
+            assert_eq!(resolve_agy_transport(&cfg_pipe), "pipe");
+        }
+
+        assert_eq!(acp_mode_for_permission("full-access", false), "auto");
+        assert_eq!(
+            acp_mode_for_permission("workspace-write", false),
+            "accept-edits"
+        );
+        assert_eq!(acp_mode_for_permission("read-only", false), "plan");
+        assert_eq!(acp_mode_for_permission("full-access", true), "default");
+        assert_eq!(acp_mode_for_permission("workspace-write", true), "default");
+        assert_eq!(acp_mode_for_permission("read-only", true), "plan");
+
+        let opts = vec![
+            json!({"optionId": "allow", "name": "Allow", "kind": "allow_once"}),
+            json!({"optionId": "deny", "name": "Deny", "kind": "reject_once"}),
+        ];
+        assert_eq!(
+            choose_acp_permission_option(&opts, true).as_deref(),
+            Some("allow")
+        );
+        assert_eq!(
+            choose_acp_permission_option(&opts, false).as_deref(),
+            Some("deny")
+        );
+
+        assert_eq!(
+            is_acp_quota_banner(
+                "\n⚠ Individual quota reached. Please upgrade your subscription. Resets in 1h54m25s.\n"
+            )
+            .as_deref(),
+            Some("Individual quota reached. Please upgrade your subscription. Resets in 1h54m25s.")
+        );
+        assert!(is_acp_quota_banner("Here is how to fix quota reached errors.").is_none());
+
+        // Stale chobits-bridge plugin is removed while unrelated plugins remain intact.
+        let home = tmp.path().join("home");
+        let stale = home.join(".gemini/config/plugins/chobits-bridge");
+        let other = home.join(".gemini/config/plugins/user-plugin");
+        fs::create_dir_all(&stale).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(stale.join("hooks.json"), "{}").unwrap();
+        fs::write(other.join("plugin.json"), "{}").unwrap();
+        remove_stale_agy_bridge_plugin(&home);
+        assert!(!stale.exists(), "stale chobits-bridge dir must be removed");
+        assert!(other.exists(), "unrelated plugins must be preserved");
+    }
+
+    fn acp_test_env(home: &Path) -> HashMap<String, String> {
+        let mut env = HashMap::new();
+        env.insert("PATH".to_owned(), std::env::var("PATH").unwrap_or_default());
+        env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+        env
+    }
+
+    #[test]
+    fn acp_session_new_tool_thought_usage_and_warm_pool_reuse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let log_path = root.join("acp-events.jsonl");
+
+        let fake_agy = write_fake_agy(
+            &root.join("fake-agy-acp"),
+            &format!(
+                r#"
+import json, os, sys
+
+log_path = {log_path:?}
+def record(entry):
+    with open(log_path, "a") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+record({{"spawn_pid": os.getpid(), "args": sys.argv[1:]}})
+turn = 0
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    record({{"pid": os.getpid(), "method": method, "params": params}})
+
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "acp-sid-1"}}}})
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    elif method == "session/prompt":
+        turn += 1
+        sid = params["sessionId"]
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "agent_thought_chunk", "messageId": f"t-{{turn}}", "content": {{"type": "text", "text": "Analyzing "}}}}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "agent_thought_chunk", "messageId": f"t-{{turn}}", "content": {{"type": "text", "text": "workspace"}}}}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "tool_call", "toolCallId": f"call-{{turn}}", "name": "run_command", "args": {{"CommandLine": "ls -la"}}, "status": "in_progress"}}
+        }}}})
+        # Duplicate pending/in_progress transitions must not emit duplicate running events.
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "tool_call_update", "toolCallId": f"call-{{turn}}", "name": "run_command", "status": "pending"}}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "tool_call_update", "toolCallId": f"call-{{turn}}", "name": "run_command", "status": "completed"}}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{
+                "sessionUpdate": "usage_update",
+                "used": 12000,
+                "size": 1048576,
+                "_meta": {{"antigravity": {{"turnUsage": {{
+                    "inputTokens": 1000, "outputTokens": 50,
+                    "cachedReadTokens": 400, "cachedWriteTokens": 0,
+                    "thoughtTokens": 25, "totalTokens": 1450
+                }}}}}}
+            }}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "agent_message_chunk", "messageId": "step-1", "content": {{"type": "text", "text": f"part1-{{turn}}"}}}}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "agent_message_chunk", "messageId": "step-2", "content": {{"type": "text", "text": f"part2-{{turn}}"}}}}
+        }}}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{
+            "stopReason": "end_turn",
+            "usage": {{"inputTokens": 1200, "outputTokens": 80, "cachedReadTokens": 500, "cachedWriteTokens": 0, "thoughtTokens": 30}}
+        }}}})
+"#,
+                log_path = log_path.to_string_lossy()
+            ),
+        );
+
+        let adapter = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_agy.to_string_lossy(),
+        ));
+        adapter.set_env_override_for_test(Some(acp_test_env(root)));
+
+        let turn1 = default_turn(
+            "a-acp-1",
+            "",
+            json!({
+                "permission": "full-access",
+                "model": "gemini-4-neon",
+                "reasoning_effort": "low"
+            }),
+        );
+        let res1 = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            turn1,
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res1.state, "completed");
+        assert_eq!(adapter.acp_pool.len(), 1);
+
+        let cps1 = lock_unpoisoned(&api.state).checkpoints.clone();
+        let last1 = cps1.last().unwrap();
+        assert_eq!(last1["final_text"], "part1-1\n\npart2-1");
+        assert_eq!(last1["harness_binding"]["session_id"], "acp-sid-1");
+        let usage = cps1
+            .iter()
+            .rev()
+            .find_map(|cp| cp.get("usage").filter(|u| u.is_object()))
+            .expect("expected usage payload in checkpoints");
+        assert_eq!(usage["inputTokens"], 1200);
+        assert_eq!(usage["cachedInputTokens"], 500);
+        assert_eq!(usage["outputTokens"], 80);
+        assert_eq!(usage["reasoningTokens"], 30);
+        assert_eq!(usage["contextUsedTokens"], 12000);
+        assert_eq!(usage["contextLimitTokens"], 1048576);
+
+        let status_events: Vec<&Value> = cps1
+            .iter()
+            .filter_map(|cp| cp.get("status_events").and_then(Value::as_array))
+            .flatten()
+            .collect();
+        let running_thought_count = status_events
+            .iter()
+            .filter(|e| {
+                e["id"] == "agy-thought-t-1"
+                    && e["kind"] == "thought"
+                    && e["status"] == "running"
+                    && e["label"] == "thinking"
+                    && e["detail"] == "Analyzing"
+            })
+            .count();
+        assert_eq!(
+            running_thought_count, 1,
+            "first non-empty thought chunk should emit exactly one running thinking status event"
+        );
+        assert!(status_events.iter().any(|e| {
+            e["id"] == "agy-thought-t-1"
+                && e["kind"] == "thought"
+                && e["status"] == "done"
+                && e["detail"] == "Analyzing workspace"
+                && e["durationMs"].is_u64()
+        }));
+        let running_tool_count = status_events
+            .iter()
+            .filter(|e| {
+                e["kind"] == "tool" && e["status"] == "running" && e["label"] == "run_command"
+            })
+            .count();
+        assert_eq!(running_tool_count, 1);
+        assert!(status_events.iter().any(|e| {
+            e["kind"] == "tool"
+                && e["status"] == "done"
+                && e["label"] == "run_command"
+                && e["detail"] == "ls -la"
+                && e["durationMs"].is_u64()
+        }));
+
+        // Turn 2 on the same bound session reuses the warm ACP child without re-initializing.
+        api.clear();
+        let turn2 = default_turn(
+            "a-acp-2",
+            "acp-sid-1",
+            json!({
+                "permission": "full-access",
+                "model": "gemini-4-neon",
+                "reasoning_effort": "low"
+            }),
+        );
+        let res2 = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            turn2,
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res2.state, "completed");
+        let last2 = lock_unpoisoned(&api.state)
+            .checkpoints
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(last2["final_text"], "part1-2\n\npart2-2");
+        assert_eq!(adapter.acp_pool.len(), 1);
+
+        let entries: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let spawns: Vec<&Value> = entries
+            .iter()
+            .filter(|e| e.get("spawn_pid").is_some())
+            .collect();
+        assert_eq!(
+            spawns.len(),
+            1,
+            "warm ACP process must be reused: {entries:?}"
+        );
+        let args: Vec<&str> = spawns[0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(args, vec!["acp", "--dangerously-skip-permissions"]);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e["method"] == "initialize")
+                .count(),
+            1
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e["method"] == "session/set_mode")
+                .count(),
+            1
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e["method"] == "session/set_model")
+                .count(),
+            1
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e["method"] == "session/set_config_option")
+                .count(),
+            1
+        );
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn acp_background_task_and_mid_turn_steer_stay_open_and_ack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        {
+            let mut st = lock_unpoisoned(&api.state);
+            st.steer_on_seq = Some((
+                1,
+                TurnSteerDirective {
+                    id: "st-7".to_owned(),
+                    steer_seq: 7,
+                    post_seq: 1,
+                    instruction: "what is 6*7?".to_owned(),
+                    requested_by: "user@site".to_owned(),
+                    created_at: "2026-12-25T16:55:00Z".to_owned(),
+                    input_snapshot: None,
+                },
+            ));
+        }
+
+        let fake_agy = write_fake_agy(
+            &root.join("fake-agy-acp-steer"),
+            r#"
+import json, sys
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+primary_id = None
+sid = "acp-bg-1"
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        if primary_id is None:
+            primary_id = req_id
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "tool_call", "toolCallId": "bg-1", "name": "run_command", "args": {"CommandLine": "sleep 1"}, "status": "in_progress"}
+            }})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "messageId": "m-1", "content": {"type": "text", "text": "started"}}
+            }})
+            # Keep turn open waiting for steer prompt before finishing background task.
+        else:
+            # Steer arrived while background task is still running.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "messageId": "m-2", "content": {"type": "text", "text": "42"}}
+            }})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "tool_call_update", "toolCallId": "bg-1", "name": "run_command", "status": "completed"}
+            }})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "messageId": "m-3", "content": {"type": "text", "text": "\n\nBG-OK"}}
+            }})
+            # Mirror empirical agy 1.6.4 behavior: both prompt results return together at the end.
+            send({"jsonrpc": "2.0", "id": req_id, "result": {
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 400, "outputTokens": 20, "cachedReadTokens": 100, "thoughtTokens": 5}
+            }})
+            send({"jsonrpc": "2.0", "id": primary_id, "result": {
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1000, "outputTokens": 40, "cachedReadTokens": 300, "thoughtTokens": 10}
+            }})
+            primary_id = None
+"#,
+        );
+
+        let adapter = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_agy.to_string_lossy(),
+        ));
+        adapter.set_env_override_for_test(Some(acp_test_env(root)));
+        let res = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-steer", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.state, "completed");
+        let st = lock_unpoisoned(&api.state);
+        let last = st.checkpoints.last().unwrap();
+        assert_eq!(last["final_text"], "started\n\n42\n\nBG-OK");
+        let usage = st
+            .checkpoints
+            .iter()
+            .rev()
+            .find_map(|cp| cp.get("usage").filter(|u| u.is_object()))
+            .expect("expected usage payload in checkpoints");
+        assert_eq!(usage["inputTokens"], 1400);
+        assert_eq!(usage["outputTokens"], 60);
+        assert_eq!(usage["cachedInputTokens"], 400);
+        assert_eq!(usage["reasoningTokens"], 15);
+        assert!(
+            st.checkpoints
+                .iter()
+                .any(|cp| cp.get("acked_steer_seq").and_then(Value::as_u64) == Some(7)),
+            "steer seq 7 must be acknowledged"
+        );
+        assert_eq!(adapter.acp_pool.len(), 1);
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn acp_cold_resume_load_fallback_suppresses_replay_and_session_lost_emits_zero_frames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+
+        let fake_agy = write_fake_agy(
+            &root.join("fake-agy-acp-resume"),
+            r#"
+import json, sys
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1}})
+    elif method == "session/resume":
+        sid = params["sessionId"]
+        send({"jsonrpc": "2.0", "id": req_id, "error": {
+            "code": -32603,
+            "message": f"Failed to read session {sid}; retry, or load it with session/load"
+        }})
+    elif method == "session/load":
+        sid = params["sessionId"]
+        if sid == "sid-missing":
+            send({"jsonrpc": "2.0", "id": req_id, "error": {
+                "code": -32002,
+                "message": f"Session not found: {sid}"
+            }})
+        else:
+            # Replay historical chunks during session/load; must NOT leak into new turn!
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "messageId": "old", "content": {"type": "text", "text": "OLD-HISTORY"}}
+            }})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        text = params["prompt"][0]["text"]
+        if "WARM_LOST" in text:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {
+                "code": -32002,
+                "message": f"Session not found: {sid}"
+            }})
+        else:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "messageId": "new", "content": {"type": "text", "text": "FRESH-REPLY"}}
+            }})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        let adapter = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_agy.to_string_lossy(),
+        ));
+        adapter.set_env_override_for_test(Some(acp_test_env(root)));
+
+        // 1) Cold resume falls back from session/resume (-32603) to session/load without leaking replay.
+        let res_load = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-load", "sid-exists", json!({"permission": "full-access"})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_load.state, "completed");
+        let cps_load = lock_unpoisoned(&api.state).checkpoints.clone();
+        assert_eq!(cps_load.last().unwrap()["final_text"], "FRESH-REPLY");
+        let all_json = serde_json::to_string(&cps_load).unwrap();
+        assert!(
+            !all_json.contains("OLD-HISTORY"),
+            "load replay must not leak"
+        );
+
+        // 2) Warm process returning -32002 on session/prompt commits session_lost with zero frames.
+        api.clear();
+        let mut turn_warm_lost = default_turn(
+            "a-warm-lost",
+            "sid-exists",
+            json!({"permission": "full-access"}),
+        );
+        turn_warm_lost.input_snapshot.payload.text = "WARM_LOST".to_owned();
+        let res_warm_lost = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            turn_warm_lost,
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_warm_lost.state, "session_lost");
+        let cps_wl = lock_unpoisoned(&api.state).checkpoints.clone();
+        assert!(cps_wl.iter().all(|cp| {
+            cp.get("raw_frames")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+        }));
+
+        // 3) Cold resume missing session (-32002 on session/load) commits session_lost with zero frames.
+        api.clear();
+        let res_missing = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn(
+                "a-missing",
+                "sid-missing",
+                json!({"permission": "full-access"}),
+            ),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_missing.state, "session_lost");
+        let cps_m = lock_unpoisoned(&api.state).checkpoints.clone();
+        assert!(cps_m.iter().all(|cp| {
+            cp.get("raw_frames")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+        }));
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn acp_permission_requests_respect_tier_and_require_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let log_path = root.join("perm-seen.jsonl");
+
+        let fake_agy = write_fake_agy(
+            &root.join("fake-agy-acp-perm"),
+            &format!(
+                r#"
+import json, sys
+
+log_path = {log_path:?}
+def record(entry):
+    with open(log_path, "a") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+record({{"args": sys.argv[1:]}})
+pending_prompt_id = None
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "acp-perm-1"}}}})
+    elif method == "session/set_mode":
+        record({{"mode": params.get("modeId")}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    elif method in ("session/set_model", "session/set_config_option"):
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    elif method == "session/prompt":
+        pending_prompt_id = req_id
+        send({{
+            "jsonrpc": "2.0",
+            "id": "perm-1",
+            "method": "session/request_permission",
+            "params": {{
+                "sessionId": params["sessionId"],
+                "toolCall": {{"name": "run_command", "title": "touch x"}},
+                "options": [
+                    {{"optionId": "allow", "name": "Allow", "kind": "allow_once"}},
+                    {{"optionId": "deny", "name": "Deny", "kind": "reject_once"}}
+                ]
+            }}
+        }})
+    elif msg.get("id") == "perm-1":
+        outcome = (msg.get("result") or {{}}).get("outcome") or {{}}
+        record({{"decision": outcome.get("optionId")}})
+        if outcome.get("optionId") == "allow":
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+                "sessionId": "acp-perm-1",
+                "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "allowed"}}}}
+            }}}})
+        send({{"jsonrpc": "2.0", "id": pending_prompt_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+                log_path = log_path.to_string_lossy()
+            ),
+        );
+
+        let adapter = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_agy.to_string_lossy(),
+        ));
+        adapter.set_env_override_for_test(Some(acp_test_env(root)));
+
+        // 1) Read-only -> plan mode, no --dangerously-skip-permissions, denies permission (empty reply ok).
+        let res_ro = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-ro", "", json!({"permission": "read-only"})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_ro.state, "completed");
+
+        // 3) Full-access default -> auto mode, --dangerously-skip-permissions, allows permission.
+        api.clear();
+        let res_fa = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-fa", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_fa.state, "completed");
+        assert_eq!(
+            lock_unpoisoned(&api.state).checkpoints.last().unwrap()["final_text"],
+            "allowed"
+        );
+
+        let entries: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let modes: Vec<&str> = entries
+            .iter()
+            .filter_map(|e| e.get("mode").and_then(Value::as_str))
+            .collect();
+        assert_eq!(modes, vec!["plan", "auto"]);
+        let decisions: Vec<&str> = entries
+            .iter()
+            .filter_map(|e| e.get("decision").and_then(Value::as_str))
+            .collect();
+        assert_eq!(decisions, vec!["deny", "allow"]);
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn acp_cancel_sends_notification_and_terminates_unresponsive_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let cancel_log = root.join("cancel-seen.txt");
+
+        let fake_clean = write_fake_agy(
+            &root.join("fake-agy-acp-cancel-clean"),
+            &format!(
+                r#"
+import json, sys
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+active_prompt = None
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "acp-c-1"}}}})
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    elif method == "session/prompt":
+        active_prompt = req_id
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": "acp-c-1",
+            "update": {{"sessionUpdate": "tool_call", "toolCallId": "tc-1", "name": "run_command", "status": "in_progress"}}
+        }}}})
+    elif method == "session/cancel":
+        with open({cancel_log:?}, "w") as fh:
+            fh.write("cancelled")
+        if active_prompt is not None:
+            send({{"jsonrpc": "2.0", "id": active_prompt, "result": {{"stopReason": "cancelled"}}}})
+"#,
+                cancel_log = cancel_log.to_string_lossy()
+            ),
+        );
+
+        let adapter = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_clean.to_string_lossy(),
+        ));
+        adapter.set_env_override_for_test(Some(acp_test_env(root)));
+        {
+            let mut st = lock_unpoisoned(&api.state);
+            st.cancel_on_seq = Some(2);
+            st.cancel_reason = "User requested stop".to_owned();
+        }
+        let res = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-cancel-1", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.state, "cancelled");
+        assert_eq!(fs::read_to_string(&cancel_log).unwrap(), "cancelled");
+        assert_eq!(adapter.acp_pool.len(), 0);
+
+        // Unresponsive child ignoring session/cancel is killed after cancel grace.
+        let pid_file = root.join("stuck-pid.txt");
+        let fake_stuck = write_fake_agy(
+            &root.join("fake-agy-acp-cancel-stuck"),
+            &format!(
+                r#"
+import json, os, sys, time
+
+with open({pid_file:?}, "w") as fh:
+    fh.write(str(os.getpid()))
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "acp-c-2"}}}})
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    elif method == "session/prompt":
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": "acp-c-2",
+            "update": {{"sessionUpdate": "tool_call", "toolCallId": "tc-2", "name": "run_command", "status": "in_progress"}}
+        }}}})
+        time.sleep(60)
+"#,
+                pid_file = pid_file.to_string_lossy()
+            ),
+        );
+        let api2 = MockWorkerApi::new();
+        {
+            let mut st = lock_unpoisoned(&api2.state);
+            st.cancel_on_seq = Some(2);
+            st.cancel_reason = "Force stop".to_owned();
+        }
+        let adapter2 = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_stuck.to_string_lossy(),
+        ));
+        adapter2.set_env_override_for_test(Some(acp_test_env(root)));
+        adapter2.set_acp_cancel_grace_for_test(Some(Duration::from_millis(150)));
+        let res2 = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api2),
+            default_turn("a-cancel-2", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter2),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res2.state, "cancelled");
+        let stuck_pid: i64 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        wait_pids_dead(&[stuck_pid], Duration::from_secs(5));
+        assert_eq!(adapter2.acp_pool.len(), 0);
+    }
+
+    #[test]
+    fn acp_auth_required_and_quota_banner_fail_and_large_line_parses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+
+        // 1) Auth required (-32000 on session/new) fails fast with SSH hint.
+        let fake_auth = write_fake_agy(
+            &root.join("fake-agy-acp-auth"),
+            r#"
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}}), flush=True)
+    elif msg.get("method") == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": "Authentication required"}}), flush=True)
+"#,
+        );
+        let api_auth = MockWorkerApi::new();
+        let adapter_auth = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_auth.to_string_lossy(),
+        ));
+        let mut ssh_env = HashMap::new();
+        ssh_env.insert("PATH".to_owned(), std::env::var("PATH").unwrap_or_default());
+        ssh_env.insert("HOME".to_owned(), root.to_string_lossy().into_owned());
+        ssh_env.insert(
+            "SSH_CONNECTION".to_owned(),
+            "10.0.0.1 12345 10.0.0.2 22".to_owned(),
+        );
+        adapter_auth.set_env_override_for_test(Some(ssh_env));
+        let res_auth = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api_auth),
+            default_turn("a-auth", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter_auth),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_auth.state, "failed");
+        let summary_auth = lock_unpoisoned(&api_auth.state).checkpoints.last().unwrap()["summary"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(summary_auth.contains("Authentication required"));
+        assert!(summary_auth.contains("SSH session detected"));
+
+        // 2) Quota banner without tool/usage fails turn with stripped message.
+        let fake_quota = write_fake_agy(
+            &root.join("fake-agy-acp-quota"),
+            r#"
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "acp-q-1"}}), flush=True)
+    elif m in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "acp-q-1",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n⚠ Individual quota reached. Resets in 1h54m25s.\n"}}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}}), flush=True)
+"#,
+        );
+        let api_q = MockWorkerApi::new();
+        let adapter_q = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_quota.to_string_lossy(),
+        ));
+        adapter_q.set_env_override_for_test(Some(acp_test_env(root)));
+        let res_q = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api_q),
+            default_turn("a-quota", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter_q),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_q.state, "failed");
+        assert_eq!(
+            lock_unpoisoned(&api_q.state).checkpoints.last().unwrap()["summary"],
+            "Individual quota reached. Resets in 1h54m25s."
+        );
+        assert_eq!(adapter_q.acp_pool.len(), 0);
+
+        // 3) Large >300 KiB ACP JSON-RPC line parses completely while raw_frames stay capped <= 256 KiB.
+        let fake_big = write_fake_agy(
+            &root.join("fake-agy-acp-big"),
+            r#"
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "acp-big-1"}}), flush=True)
+    elif m in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "acp-big-1",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "B" * 330000}}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}}), flush=True)
+"#,
+        );
+        let api_big = MockWorkerApi::new();
+        let adapter_big = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_big.to_string_lossy(),
+        ));
+        adapter_big.set_env_override_for_test(Some(acp_test_env(root)));
+        let res_big = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api_big),
+            default_turn("a-big-acp", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter_big),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_big.state, "completed");
+        let st_big = lock_unpoisoned(&api_big.state);
+        assert_eq!(
+            st_big.checkpoints.last().unwrap()["final_text"]
+                .as_str()
+                .unwrap()
+                .len(),
+            330_000
+        );
+        for cp in &st_big.checkpoints {
+            if let Some(frames) = cp.get("raw_frames").and_then(Value::as_array) {
+                for f in frames {
+                    assert!(
+                        f.as_str().unwrap_or("").len() <= MAX_FRAME_LINE_BYTES,
+                        "ACP raw frame must stay capped at 256 KiB"
+                    );
+                }
+            }
+        }
+        adapter_big.shutdown();
     }
 }
