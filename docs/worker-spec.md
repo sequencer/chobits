@@ -1213,11 +1213,10 @@ to every turn, including side queries.
 | Antigravity | `--mode auto --dangerously-skip-permissions` |
 | Claude Code | `--permission-mode bypassPermissions --dangerously-skip-permissions` |
 
-The `agy-chan` and `claude-chan` adapters default to pooled interactive PTYs
-with loopback hooks and JSONL output. Claude uses inline settings for session
-and tool events. Antigravity uses its bridge plugin with `transcript.jsonl` as
-the primary cursor and lazy indexed lookups into `transcript_full.jsonl` when
-fields are truncated. Set `CHOBITS_AGY_TRANSPORT=pipe` or
+Antigravity defaults to pooled `agy acp` sessions. Select
+`CHOBITS_AGY_TRANSPORT=pty` for the interactive bridge plugin.
+Claude defaults to pooled interactive PTYs with loopback hooks and inline
+settings for session and tool events. Set `CHOBITS_AGY_TRANSPORT=pipe` or
 `CHOBITS_CLAUDE_TRANSPORT=pipe` for one-shot text input and streaming JSON. In
 Antigravity pipe mode resume with `--conversation <session_id>` and omit bare
 `--print`.
