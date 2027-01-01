@@ -142,6 +142,16 @@ it('does not restore a failed grant to a new quote-only draft', async () => {
   expect(getDraftSecretGrants(thread.id)).toEqual([]);
 });
 
+it.each([false, true])('signals a queued post once before the response (remote: %s)', async (remote) => {
+  vi.spyOn(api, 'apiCreatePost').mockResolvedValue({ status: 'committed' });
+  const { actions, thread } = fixture(remote, 'Local submission');
+  const queued = vi.fn();
+  const pending = actions.submitPost(thread.id, undefined, queued);
+  expect(queued).toHaveBeenCalledTimes(1);
+  await pending;
+  expect(queued).toHaveBeenCalledTimes(1);
+});
+
 it.each([false, true])('submits explicit Silent Note intent even with an empty wake plan (remote: %s)', async (remote) => {
   const post = vi.spyOn(api, 'apiCreatePost').mockResolvedValue({ status: 'pending', pending: true });
   const { actions, thread } = fixture(remote, 'Keep this in the thread');

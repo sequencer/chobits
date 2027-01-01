@@ -484,7 +484,7 @@ export const Composer = memo(function Composer({ thread, navigation }: ComposerP
     const reqId = ++submitSeqRef.current;
     setSubmitting(true);
     setSubmitError(null);
-    const res = await actions.submitPost(thread.id, { silent: forceSilent || silentMode });
+    const res = await actions.submitPost(thread.id, { silent: forceSilent || silentMode }, navigation?.jumpLatest);
     if (submitSeqRef.current !== reqId) return;
     setSubmitting(false);
     if (!res.ok) {
@@ -493,21 +493,6 @@ export const Composer = memo(function Composer({ thread, navigation }: ComposerP
     }
     ghostCompletion.clearGhost(); mentionWizard.closeReset(); slashWizard.closeReset();
     setPreviewOpen(false); setWsLinkOpen(false);
-    if (typeof window !== 'undefined') {
-      window.requestAnimationFrame(() => {
-        const scroller = getScroller();
-        if (!scroller) return;
-        const targetTop = scroller.scrollHeight;
-        runProgrammaticScroll(
-          scroller,
-          () => {
-            if (typeof scroller.scrollTo === 'function') scroller.scrollTo({ top: targetTop, behavior: 'smooth' });
-            else scroller.scrollTop = targetTop;
-          },
-          { smooth: typeof scroller.scrollTo === 'function', targetTop },
-        );
-      });
-    }
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {

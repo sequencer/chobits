@@ -47,6 +47,7 @@ afterEach(async () => {
 });
 
 async function mount(completionModel: string | null = null) {
+  const jumpLatest = vi.fn();
   const predict = vi.spyOn(api, 'completeWordPrediction').mockResolvedValue({ suffix: 'p', confidence: 1 });
   root = createRoot(container);
   await act(async () => root.render(
@@ -54,7 +55,7 @@ async function mount(completionModel: string | null = null) {
       <StudioProvider initialBootstrap={{
         viewer: 'alice@laptop', completionModel, identities: INITIAL_IDENTITIES, projects: INITIAL_PROJECTS, threads: [thread], secrets: [secret],
       }}>
-        <Composer thread={thread} />
+        <Composer thread={thread} navigation={{ hasNewer: true, jumpLatest }} />
         <Draft />
       </StudioProvider>
     </I18nProvider>,
@@ -71,8 +72,15 @@ async function mount(completionModel: string | null = null) {
     el.setSelectionRange(start, end);
     await dispatch(new InputEvent('input', { bubbles: true, inputType: 'insertText', ...init }));
   };
-  return { el, input, dispatch, predict, draft: () => container.querySelector('output')!.textContent };
+  return { el, input, dispatch, predict, jumpLatest, draft: () => container.querySelector('output')!.textContent };
 }
+
+it('asks the timeline to reveal the latest page after sending', async () => {
+  const { input, dispatch, jumpLatest } = await mount();
+  await input('A new reply');
+  await dispatch(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
+  expect(jumpLatest).toHaveBeenCalledTimes(1);
+});
 
 const click = async (selector: string) => act(async () => document.querySelector<HTMLButtonElement>(selector)!.click());
 

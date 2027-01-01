@@ -101,7 +101,7 @@ export function createComposerActions({
       setSkippedWakeByThread((prev) => ({ ...prev, [threadId]: { ...(prev[threadId] ?? {}), [address]: !prev[threadId]?.[address] } }));
     },
     restoreAllWakeTargets(threadId) { setSkippedWakeByThread((prev) => ({ ...prev, [threadId]: {} })); },
-    async submitPost(threadId, override) {
+    async submitPost(threadId, override, onQueued?: (localSeq?: number) => void) {
       const cur = read();
       const thread = cur.threadsById.get(threadId);
       if (!thread) return { ok: false };
@@ -213,6 +213,7 @@ export function createComposerActions({
           setReplyTargetByThread((p) => ({ ...p, [threadId]: null })); setComposerQuotesByThread((p) => ({ ...p, [threadId]: [] }));
           setSkippedWakeByThread((p) => ({ ...p, [threadId]: {} }));
         }
+        onQueued?.();
         if (!connected) {
           return { ok: true };
         }
@@ -310,6 +311,7 @@ export function createComposerActions({
         setReplyTargetByThread((p) => ({ ...p, [threadId]: null })); setComposerQuotesByThread((p) => ({ ...p, [threadId]: [] }));
         setSkippedWakeByThread((p) => ({ ...p, [threadId]: {} }));
       }
+      onQueued?.(newPost.seq);
       if (!connected) {
         return { ok: true };
       }

@@ -181,7 +181,8 @@ describe('ScrollAnchorBoundary & ThreadTimeline scroll stability', () => {
     host.className = 'gl-scroll';
     defineScrollGeometry(host, geometry, scrollTo);
     const activeRoot = mountOn(host);
-    const render = (next: Thread) => act(async () => {
+    const render = (next: Thread, send = false) => act(async () => {
+      if (send) navigation.current!.jumpLatest(21);
       activeRoot.render(
         <I18nProvider>
           <StudioProvider initialBootstrap={{
@@ -267,6 +268,85 @@ describe('ScrollAnchorBoundary & ThreadTimeline scroll stability', () => {
     await render(full);
     expect(scrollTo).toHaveBeenCalledExactlyOnceWith(geometry.scrollHeight);
     expect(navigation.current?.hasNewer).toBe(false);
+  });
+
+  it('reveals a sent post beyond a frozen reply window without reloading', async () => {
+    const full = { ...makeThread('th-send', 20), readUpToSeq: 20, firstUnreadSeq: null };
+    const { render, geometry, navigation } = landingFixture(full);
+    await render(full);
+    geometry.scrollTop = 2000;
+    await act(async () => { host.dispatchEvent(new Event('scroll')); });
+    await render({ ...full, items: [...full.items, makePost(21)] });
+    expect(navigation.current?.hasNewer).toBe(true);
+    expect(host.textContent).not.toContain('Message body 21');
+    const scroll = vi.spyOn(host, 'scrollTo');
+    await act(async () => { navigation.current!.jumpLatest(); });
+    expect(host.textContent).toContain('Message body 21');
+    expect(scroll).toHaveBeenCalledWith({ top: geometry.scrollHeight, behavior: 'smooth' });
+  });
+
+  it.each([false, true])('keeps #22 visible during a send unless interrupted (wheel: %s)', async (interrupt) => {
+    const full = { ...makeThread('th-live-send', 20), readUpToSeq: 20, firstUnreadSeq: null };
+    const { render, geometry, navigation } = landingFixture(full);
+    await render(full);
+    geometry.scrollTop = 4400;
+    geometry.scrollHeight = 5600;
+    const scroll = vi.spyOn(host, 'scrollTo').mockImplementation(() => {});
+    const sent = { ...full, items: [...full.items, makePost(21)] };
+    await act(async () => { navigation.current!.jumpLatest(21); });
+    expect(scroll).not.toHaveBeenCalled();
+    await render(sent);
+    expect(scroll).toHaveBeenCalledExactlyOnceWith({ top: 5600, behavior: 'smooth' });
+    geometry.scrollTop = 4600; // 400px from the bottom, outside the 120px threshold.
+    await act(async () => { host.dispatchEvent(new Event('scroll')); });
+    if (interrupt) {
+      await act(async () => {
+        host.dispatchEvent(new Event('wheel'));
+        geometry.scrollTop = 4500;
+        host.dispatchEvent(new Event('scroll'));
+      });
+    }
+    geometry.scrollHeight = 5800;
+    await render({ ...sent, items: [...sent.items, makePost(22)] });
+    if (!interrupt) {
+      expect(scroll).toHaveBeenLastCalledWith({ top: 5800, behavior: 'smooth' });
+      geometry.scrollTop = 5200;
+      await act(async () => { host.dispatchEvent(new Event('scroll')); });
+    } else {
+      expect(scroll).toHaveBeenCalledTimes(1);
+    }
+    expect(navigation.current?.hasNewer).toBe(interrupt);
+    expect(!!host.querySelector('[data-post-seq="22"]')).toBe(!interrupt);
+  });
+
+  it('anchors a surviving turn across a send even when the total height stays constant', async () => {
+    const full = { ...makeThread('th-anchor', 20), readUpToSeq: 20, firstUnreadSeq: null };
+    const { render, geometry } = landingFixture(full);
+    await render(full);
+    geometry.scrollTop = 4400;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === host) return makeDomRect(0, 600);
+      if (this.dataset.postSeq === '20') return makeDomRect(host.querySelector('[data-post-seq="21"]') ? 210 : 380, 80);
+      return makeDomRect(-500, 20);
+    });
+    const scroll = vi.spyOn(host, 'scrollTo').mockImplementation(() => {});
+    await render({ ...full, items: [...full.items, makePost(21)] }, true);
+    expect(geometry.scrollTop).toBe(4230);
+    expect(scroll).toHaveBeenCalledExactlyOnceWith({ top: 5000, behavior: 'smooth' });
+  });
+
+  it('respects reduced motion on send', async () => {
+    const full = { ...makeThread('th-reduced', 20), readUpToSeq: 20, firstUnreadSeq: null };
+    const { render } = landingFixture(full);
+    await render(full);
+    vi.stubGlobal('matchMedia', () => ({ matches: true }));
+    try {
+      const scroll = vi.spyOn(host, 'scrollTo');
+      await render({ ...full, items: [...full.items, makePost(21)] }, true);
+      expect(scroll).toHaveBeenCalledExactlyOnceWith({ top: 5000, behavior: 'instant' });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('reveals the first unread outside the default eight replies with context', async () => {

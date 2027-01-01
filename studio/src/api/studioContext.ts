@@ -112,7 +112,7 @@ export interface StudioApi {
   removeComposerQuote(threadId: string, quoteId: string): void; clearComposerQuotes(threadId: string): void;
   setComposerQuoteMode(threadId: string, mode: MultiQuoteMode, formatBlock?: (item: ComposerQuoteItem) => string): void;
   toggleSkipWakeTarget(threadId: string, address: string): void; restoreAllWakeTargets(threadId: string): void;
-  submitPost(threadId: string, override?: { body?: string; inReplyTo?: number | null; silent?: boolean; attachments?: Attachment[] }): Promise<{ ok: boolean; error?: string }>;
+  submitPost(threadId: string, override?: { body?: string; inReplyTo?: number | null; silent?: boolean; attachments?: Attachment[] }, onQueued?: (localSeq?: number) => void): Promise<{ ok: boolean; error?: string }>;
   editPost(threadId: string, seq: number, input: { body: string; attachments?: Attachment[]; silent?: boolean; skippedTargets?: string[]; expectedEditSeq?: number }): Promise<{ ok: boolean; error?: string; conflict?: boolean }>;
   steerAgentRun(threadId: string, runId: string, instruction: string, options?: { postSeq?: number }): Promise<{ error?: string }>; cancelAgentRun(threadId: string, runId: string): Promise<{ error?: string }>;
   reconcileAgentRun(threadId: string, runId: string, outcome: 'completed' | 'failed' | 'cancelled' | 'uncertain', summary?: string): Promise<{ error?: string }>;

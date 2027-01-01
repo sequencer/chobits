@@ -9,6 +9,7 @@ export interface ScrollAnchorSnapshot {
 
 export interface ScrollAnchorBoundaryProps {
   anchorNonce: number;
+  shouldAnchorAppend?: () => boolean;
   units: readonly StreamTimelineUnit[];
   active: boolean;
   getScroller: () => HTMLElement | null;
@@ -27,7 +28,7 @@ export function firstPostSeqOf(units: readonly StreamTimelineUnit[]): number | u
 
 /**
  * Anchors the reader's position synchronously in `getSnapshotBeforeUpdate`—right
- * before React mutates the DOM—when an explicit window move increments `anchorNonce`.
+ * before React mutates the DOM—on an explicit window move or local append.
  * Ordinary scrolling performs zero layout reads and zero `scrollTop` mutations.
  */
 export class ScrollAnchorBoundary extends Component<
@@ -36,7 +37,8 @@ export class ScrollAnchorBoundary extends Component<
   ScrollAnchorSnapshot | null
 > {
   override getSnapshotBeforeUpdate(prevProps: ScrollAnchorBoundaryProps): ScrollAnchorSnapshot | null {
-    if (!this.props.active || !prevProps.active || prevProps.anchorNonce === this.props.anchorNonce) {
+    if (!this.props.active || !prevProps.active) return null;
+    if (prevProps.anchorNonce === this.props.anchorNonce && !this.props.shouldAnchorAppend?.()) {
       return null;
     }
 
