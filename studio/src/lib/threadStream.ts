@@ -389,7 +389,10 @@ export function buildThreadStreamData(
         allPosts.push(item);
         lastPostSeq = item.seq;
       } else if (item.type === 'run' && item.kind !== 'summary_refresh') {
-        pushToMap(runsBySeq, item.triggeredBySeq, item);
+        // A positive trigger belongs to its post even when that page isn't loaded.
+        // The wire adapter uses zero for runs without a trigger.
+        if (item.triggeredBySeq === 0) orphanRuns.push(item);
+        else pushToMap(runsBySeq, item.triggeredBySeq, item);
       } else if (item.type === 'event') {
         if (lastPostSeq === null) leadingEvents.push(item); else pushToMap(eventsBySeq, lastPostSeq, item);
       }
@@ -402,8 +405,7 @@ export function buildThreadStreamData(
     const attention = new Set(mentionIndexes);
     for (const [seq, runs] of runsBySeq) {
       const index = postIndex(posts, seq);
-      if (index < 0) orphanRuns.push(...runs);
-      else if (runs.some(showRunInConversation)) attention.add(index);
+      if (index >= 0 && runs.some(showRunInConversation)) attention.add(index);
     }
     for (const hold of holds) {
       if (!matchesThreadIdentity(thread, hold)) continue;
@@ -466,8 +468,6 @@ export function buildThreadStreamData(
     if (activeSeqSet.has(seq)) continue;
     if (foldedSeqSet.has(seq)) {
       for (const r of runs) if (showRunInConversation(r)) orphanRuns.push(r);
-    } else {
-      orphanRuns.push(...runs);
     }
   }
   for (const hold of holds) {

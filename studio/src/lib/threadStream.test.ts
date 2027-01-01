@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { INITIAL_EXECUTION_HOLDS, INITIAL_THREADS } from '../__tests__/fixtures';
+import { latestPage, mergeHistoryPage, timelineThread } from './threadHistory';
 import type { Thread, ThreadPostItem } from '../types/models';
 import {
   LATEST_REPLIES,
@@ -261,6 +262,31 @@ describe('threadStream helpers', () => {
     expect(stream.entryBySeq.get(24)?.extracted.stackedQuotes.map((q) => q.seq)).toEqual([
       19, 20, 21,
     ]);
+  });
+
+  it.each([false, true])('shows a run only while its trigger post is loaded (fusion: %s)', (fusion) => {
+    const posts = Array.from({ length: 60 }, (_, i) => makePost(i + 1, 'alice@laptop', null));
+    if (fusion) posts[20] = { ...posts[20]!, fusedIntoSeq: 22 };
+    const thread = makeThread(posts);
+    const run = {
+      type: 'run' as const, id: 'r7', runId: 'r7', agent: 'coder@laptop', triggeredBySeq: 7,
+      status: 'failed' as const, startedAt: '', duration: '1s', summary: 'Disconnected', events: [],
+    };
+    const unanchored = { ...run, id: 'r0', runId: 'r0', triggeredBySeq: 0 };
+    thread.items = [...posts, run, unanchored];
+    const build = createThreadStreamBuilder();
+    const latest = latestPage(thread);
+    const initial = build(latest, [], false);
+    expect(initial.orphanRuns).toEqual([unanchored]);
+    expect(initial.entryBySeq.has(7)).toBe(false);
+
+    const expanded = mergeHistoryPage(latest, posts.slice(0, 10), 'earlier', false);
+    const loaded = build(expanded, [], false);
+    expect(loaded.entryBySeq.get(7)?.runs).toEqual([run]);
+    expect(loaded.orphanRuns).toEqual([unanchored]);
+
+    const detached = mergeHistoryPage(expanded, posts.slice(0, 5), 'replace', false);
+    expect(build(timelineThread(detached), [], false).orphanRuns).toEqual([unanchored]);
   });
 
   it('hides completed historical runs on folded posts from orphanRuns while keeping live running ones', () => {
