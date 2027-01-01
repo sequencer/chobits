@@ -804,6 +804,16 @@ async fn studio_static_listener_serves_spa_and_rejects_api_prefixes_with_404() {
     .unwrap();
     std::fs::write(studio_dir.join("app.js"), "console.log('ok');").unwrap();
 
+    // Both generations have the same timestamp in the Nix store.
+    std::fs::File::open(studio_dir.join("index.html"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+        .unwrap();
+    let assets = studio_dir.join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    std::fs::write(assets.join("app-Ab_1-234.js"), "export {};").unwrap();
+    std::fs::write(assets.join("plain.js"), "export {};").unwrap();
+
     let mounted = spawn_split_site(
         &tmp.path().join("mounted-state"),
         &["127.0.0.1"],
@@ -813,16 +823,44 @@ async fn studio_static_listener_serves_spa_and_rejects_api_prefixes_with_404() {
     let client = reqwest::Client::new();
 
     // Mounted static listener serves index.html on / and SPA fallback on client routes, plus static assets.
-    for path in ["/", "/threads/123", "/settings/accounts"] {
+    for path in ["/", "/index.html", "/threads/123", "/settings/accounts"] {
         let resp = client
             .get(format!("http://{}{path}", mounted.studio_static_addr))
+            .header("If-Modified-Since", "Thu, 01 Jan 1970 00:00:01 GMT")
             .send()
             .await
             .unwrap();
         assert_eq!(resp.status().as_u16(), 200, "path={path}");
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        assert!(!resp.headers().contains_key("last-modified"));
         let body = resp.text().await.unwrap();
         assert!(body.contains("Studio SPA"), "path={path} body={body}");
     }
+    for (file, status) in [
+        ("app-Ab_1-234.js", 200),
+        ("plain.js", 200),
+        ("old-Ab_1-234.js", 404),
+    ] {
+        let resp = client
+            .get(format!(
+                "http://{}/assets/{file}",
+                mounted.studio_static_addr
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), status, "{file}");
+        if file == "app-Ab_1-234.js" {
+            assert_eq!(
+                resp.headers()["cache-control"],
+                "public, max-age=31536000, immutable"
+            );
+        } else {
+            assert!(!resp.headers().contains_key("cache-control"));
+        }
+        assert!(!resp.text().await.unwrap().contains("Studio SPA"));
+    }
+
     let banner = client
         .get(format!("http://{}/studio-banner.json", mounted.studio_static_addr))
         .send()

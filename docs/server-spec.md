@@ -140,6 +140,13 @@ non-`/api/v1/*` path). Static Studio SPA assets are served on the separate
 `site.studio_static` listener, which holds no database or engine state and
 never accepts cookies or identity headers. Its public `/studio-banner.json`
 returns only `studioBanner`, the configured sign-in heading or `null`.
+
+The mounted Studio bundle ignores `If-Modified-Since` and omits `Last-Modified`
+because Nix normalizes file timestamps across releases. Entry HTML, including
+SPA fallback responses, uses `Cache-Control: no-store`. Under `/assets/`,
+Vite files with a content hash in the filename are publicly cacheable for one
+year as immutable resources. Missing assets return 404 without SPA fallback.
+
 Resolve `site.auth_gateway` and
 `site.studio_static` each to one mode after environment and CLI overrides.
 Omission selects the local Unix sockets (`<runtime_dir>/proxy/http.sock` and

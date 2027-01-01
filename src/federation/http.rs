@@ -73,6 +73,48 @@ async fn static_surface_not_found() -> impl IntoResponse {
     StatusCode::NOT_FOUND
 }
 
+// Vite's default output is <name>-<8 base64url characters>.<extension>.
+// The hash itself can contain dashes.
+fn is_hashed_studio_asset(path: &str) -> bool {
+    let Some((stem, _)) = path
+        .strip_prefix("/assets/")
+        .and_then(|p| p.rsplit_once('.'))
+    else {
+        return false;
+    };
+    let bytes = stem.as_bytes();
+    bytes.len() > 9
+        && bytes[bytes.len() - 9] == b'-'
+        && bytes[bytes.len() - 8..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+async fn studio_cache_policy(mut request: Request, next: Next) -> Response {
+    // Nix normalizes mtimes across releases. Discard even old validators sent
+    // before the browser first receives no-store, including on SPA deep links.
+    request.headers_mut().remove(header::IF_MODIFIED_SINCE);
+    let hashed = is_hashed_studio_asset(request.uri().path());
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.remove(header::LAST_MODIFIED);
+    if headers
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"text/html"))
+    {
+        headers.insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+    } else if hashed && response.status().is_success() {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+    }
+    response
+}
+
 /// Public static asset router for `site.studio_static`.
 /// Holds zero `FederationEngine` or database state and refuses all API/protocol
 /// prefixes with a plain 404 instead of SPA `index.html` fallback.
@@ -100,9 +142,13 @@ pub fn studio_static_routes(
         .route("/internal", any(static_surface_not_found))
         .route("/internal/{*rest}", any(static_surface_not_found));
     match studio_dist {
-        Some((dir, index)) => {
-            router.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)))
-        }
+        Some((dir, index)) => router
+            .nest_service(
+                "/assets",
+                ServeDir::new(dir.join("assets")).append_index_html_on_directories(false),
+            )
+            .fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)))
+            .layer(middleware::from_fn(studio_cache_policy)),
         None => {
             router = router.route("/", get(unmounted_studio_root));
             router
