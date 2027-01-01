@@ -127,7 +127,7 @@ function ExecutionGateHoldCardInner({
     () => (spawnCfg ? getSupportedModelsForHarness(selectedWorker?.harness ?? spawnCfg.harness, selectedWorker?.defaultModel ?? spawnCfg.model ?? undefined, [], selectedWorker?.models) : []),
     [selectedWorker, spawnCfg],
   );
-  const resolvedModel = overrideModel || selectedWorker?.defaultModel || supportedModels[0]?.id || '';
+  const resolvedModel = overrideModel || selectedWorker?.defaultModel || '';
   const effortOptions = useMemo(
     () => (spawnCfg ? getThinkingEffortsForModel(selectedWorker?.harness ?? spawnCfg.harness, resolvedModel, selectedWorker?.models) : []),
     [resolvedModel, selectedWorker, spawnCfg],

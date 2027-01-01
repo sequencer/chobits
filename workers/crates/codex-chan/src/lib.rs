@@ -2398,9 +2398,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
             if let Some(model) = &model_hint {
                 turn_params.insert("model".to_owned(), Value::String(model.clone()));
             }
-            if btw.minimize_effort {
-                turn_params.insert("effort".to_owned(), Value::String("low".to_owned()));
-            } else if let Some(effort) = &effort_hint {
+            if !btw.minimize_effort && let Some(effort) = &effort_hint {
                 turn_params.insert("effort".to_owned(), Value::String(effort.clone()));
             }
 
@@ -2829,9 +2827,6 @@ impl HarnessAdapter for CodexWorkerAdapter {
             }
         }
         proc.close();
-        if !all_models.is_empty() && !all_models.iter().any(|m| m.is_default) {
-            all_models[0].is_default = true;
-        }
         all_models
     }
 
@@ -3958,8 +3953,16 @@ for line in sys.stdin:
         *api.cancel_on_seq.lock().unwrap() = None;
         let _ = fs::remove_file(&log_path);
         let api_bg = Arc::clone(&api);
+        let started_log = log_path.clone();
         let trigger = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(150));
+            // Cancel after turn/start even if the fake CLI starts slowly under load.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if fs::read_to_string(&started_log).is_ok_and(|s| s.contains("turn/start")) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
             *api_bg.cancel_on_seq.lock().unwrap() = Some(0);
         });
         let claimed_mid = sample_claimed_turn(
@@ -4371,7 +4374,7 @@ for line in sys.stdin:
         assert_eq!(fork_ev["params"]["sandbox"], "danger-full-access");
         let turn_ev = evs.iter().find(|e| e["method"] == "turn/start").unwrap();
         assert_eq!(turn_ev["params"]["threadId"], "fork-thr-main-1");
-        assert_eq!(turn_ev["params"]["effort"], "low");
+        assert!(turn_ev["params"].get("effort").is_none());
         assert!(
             turn_ev["params"]["input"][0]["text"]
                 .as_str()
@@ -4395,13 +4398,13 @@ for line in sys.stdin:
                 "next_prompt",
                 json!({"wake_mode": "next_prompt", "reasoning_effort": "high"}),
                 "",
-                "low",
+                None,
             ),
             (
                 "quote_ask",
                 json!({"wake_mode": "quote_ask", "quote": "lock order", "reasoning_effort": "high"}),
                 "Check deadlock",
-                "high",
+                Some("high"),
             ),
         ] {
             api.clear();
@@ -4438,7 +4441,7 @@ for line in sys.stdin:
             assert_eq!(start_ev["params"]["ephemeral"], true);
             assert_eq!(start_ev["params"]["sandbox"], "danger-full-access");
             let turn_ev2 = evs2.iter().find(|e| e["method"] == "turn/start").unwrap();
-            assert_eq!(turn_ev2["params"]["effort"], expected_effort, "case={label}");
+            assert_eq!(turn_ev2["params"]["effort"].as_str(), expected_effort, "case={label}");
         }
         pool.close();
     }
