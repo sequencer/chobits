@@ -1279,11 +1279,7 @@ impl CodexWorkerAdapter {
         let mut env = scrub_child_environment(None);
         let (launch_cmd, cwd) = if let Some(home) = slot_home {
             let cmd = self.cfg.harness_utility_command(&raw_cmd, Some(home))?;
-            env.insert(
-                "CODEX_HOME".to_owned(),
-                home.to_string_lossy().into_owned(),
-            );
-            env.remove("OPENAI_API_KEY");
+            chobits_core::sandbox::apply_slot_environment(&mut env, home, "codex");
             (cmd, Some(home))
         } else {
             (self.cfg.harness_utility_command(&raw_cmd, None)?, None)
@@ -1509,11 +1505,7 @@ impl CodexWorkerAdapter {
         let mut env = self.scrubbed_env(ctx);
         agent_session.apply_env(&mut env);
         if let Some(slot_home) = active_slot_home {
-            env.insert(
-                "CODEX_HOME".to_owned(),
-                slot_home.to_string_lossy().into_owned(),
-            );
-            env.remove("OPENAI_API_KEY");
+            chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "codex");
         }
         let child = ctx
             .spawner()
@@ -2662,11 +2654,8 @@ impl HarnessAdapter for CodexWorkerAdapter {
             cmd.push("login".to_owned());
             cmd.push("--device-auth".to_owned());
         }
-        let home_str = slot_home.to_string_lossy().into_owned();
         let mut env = HashMap::new();
-        env.insert("CODEX_HOME".to_owned(), home_str.clone());
-        env.insert("HOME".to_owned(), home_str);
-        env.insert("OPENAI_API_KEY".to_owned(), String::new());
+        chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "codex");
         Ok((cmd, env))
     }
 
@@ -2694,11 +2683,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
         let launch_cmd = self.cfg.harness_utility_command(&raw_cmd, Some(slot_home))?;
 
         let mut env = scrub_child_environment(None);
-        let home_str = slot_home.to_string_lossy().into_owned();
-        env.insert("CODEX_HOME".to_owned(), home_str.clone());
-        env.insert("HOME".to_owned(), home_str);
-        env.remove("OPENAI_API_KEY");
-
+        chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "codex");
         let mut child = get_default_spawner()
             .spawn(
                 &launch_cmd,
@@ -2777,11 +2762,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
         }
 
         let mut env = scrub_child_environment(None);
-        env.insert(
-            "CODEX_HOME".to_owned(),
-            slot_home.to_string_lossy().into_owned(),
-        );
-        env.remove("OPENAI_API_KEY");
+        chobits_core::sandbox::apply_slot_environment(&mut env, slot_home, "codex");
         self.check_login_status(&env, Some(slot_home))?;
 
         let fp = hash_slot_home_contents(slot_home, "codex")
