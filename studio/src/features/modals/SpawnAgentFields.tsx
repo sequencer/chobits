@@ -99,10 +99,10 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
     () =>
       getThinkingEffortsForModel(
         selectedWorker?.harness ?? 'codex',
-        model.trim() || selectedWorker?.defaultModel || supportedModels[0]?.id || '',
+        model.trim() || selectedWorker?.defaultModel || '',
         selectedWorker?.models,
       ),
-    [model, selectedWorker, supportedModels],
+    [model, selectedWorker],
   );
 
   if (!workerReadOnly && workerResources.length === 0) {
@@ -199,7 +199,7 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
             const slot = matchingSlots.find((s) => s.id === accountSlotId);
             if (slot && !hasModelQuota(slot, value)) onAccountSlotIdChange?.('');
           }}
-          placeholder={supportedModels[0]?.id ?? t('spawnAgentModelPlaceholder')}
+          placeholder={selectedWorker?.defaultModel ?? t('spawnAgentModelPlaceholder')}
           options={supportedModels.map((opt) => [opt.id, opt.displayName ?? opt.id])}
         />
         {effortOptions.length > 0 && (

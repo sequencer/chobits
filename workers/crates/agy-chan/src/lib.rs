@@ -33,14 +33,14 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Valid reasoning effort hints accepted by `agy --effort`.
-pub const VALID_AGY_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+/// Canonical ordering for effort suffixes parsed from `agy models` IDs.
+/// Not a runtime whitelist — arbitrary effort hints are validated only for CLI flag safety.
+const AGY_EFFORT_SUFFIX_ORDER: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AgyModelFamily {
     canonical_base: String,
     efforts: Vec<String>,
-    default_effort: String,
 }
 
 fn split_agy_model_effort_suffix(model_id: &str) -> Option<(String, String)> {
@@ -72,15 +72,6 @@ fn strip_agy_label_effort_suffix(label: &str, suffix: &str) -> String {
     trimmed.to_owned()
 }
 
-fn choose_agy_default_effort(efforts: &[String], first_seen: &str) -> String {
-    for preferred in ["high", "medium"] {
-        if let Some(found) = efforts.iter().find(|e| e.as_str() == preferred) {
-            return found.clone();
-        }
-    }
-    first_seen.to_owned()
-}
-
 fn choose_agy_minimized_effort(efforts: &[String]) -> Option<String> {
     for preferred in ["low", "none", "medium", "high", "xhigh", "max"] {
         if let Some(found) = efforts.iter().find(|e| e.eq_ignore_ascii_case(preferred)) {
@@ -88,18 +79,6 @@ fn choose_agy_minimized_effort(efforts: &[String]) -> Option<String> {
         }
     }
     efforts.first().cloned()
-}
-
-fn known_agy_suffixed_family_default(base_lower: &str) -> Option<&'static str> {
-    match base_lower {
-        "gemini-4-neon"
-        | "gemini-4-carbon"
-        | "gemini-helium"
-        | "gemini-4-hydrogen"
-        | "claude-opus-5-5"
-        | "claude-sonnet-5-5" => Some("high"),
-        _ => None,
-    }
 }
 
 fn resolve_agy_cli_model_and_effort(
@@ -117,17 +96,13 @@ fn resolve_agy_cli_model_and_effort(
             if req_eff.eq_ignore_ascii_case(&existing_suffix) {
                 raw_model.to_owned()
             } else if let Some(fam) = discovered.get(&base_lower) {
-                if fam
-                    .efforts
-                    .iter()
-                    .any(|e| e.eq_ignore_ascii_case(req_eff))
-                {
+                if fam.efforts.iter().any(|e| e.eq_ignore_ascii_case(req_eff)) {
                     format!("{base_orig}-{}", req_eff.to_ascii_lowercase())
                 } else {
                     raw_model.to_owned()
                 }
             } else {
-                format!("{base_orig}-{}", req_eff.to_ascii_lowercase())
+                raw_model.to_owned()
             }
         } else {
             raw_model.to_owned()
@@ -139,61 +114,39 @@ fn resolve_agy_cli_model_and_effort(
     if let Some(fam) = discovered.get(&model_lower)
         && !fam.efforts.is_empty()
     {
-        let eff = effort_hint
-            .and_then(|req| {
-                fam.efforts
-                    .iter()
-                    .find(|e| e.eq_ignore_ascii_case(req))
-                    .cloned()
-            })
-            .unwrap_or_else(|| fam.default_effort.clone());
+        let Some(eff) = effort_hint.and_then(|req| {
+            fam.efforts
+                .iter()
+                .find(|e| e.eq_ignore_ascii_case(req))
+                .cloned()
+        }) else {
+            return (Some(raw_model.to_owned()), None);
+        };
         return (Some(format!("{}-{eff}", fam.canonical_base)), None);
     }
 
-    if let Some(default_eff) = known_agy_suffixed_family_default(&model_lower) {
-        let eff = effort_hint
-            .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_else(|| default_eff.to_owned());
-        return (Some(format!("{raw_model}-{eff}")), None);
-    }
-
-    (Some(raw_model.to_owned()), effort_hint.map(ToOwned::to_owned))
+    (
+        Some(raw_model.to_owned()),
+        effort_hint.map(ToOwned::to_owned),
+    )
 }
 
 fn resolve_agy_cli_model_and_effort_minimized(
     model_hint: Option<&str>,
     discovered: &HashMap<String, AgyModelFamily>,
 ) -> (Option<String>, Option<String>) {
-    let Some(raw_model) = model_hint.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (None, Some("low".to_owned()));
+    let Some(raw) = model_hint else {
+        return (None, None);
     };
-
-    if let Some((base_lower, existing_suffix)) = split_agy_model_effort_suffix(raw_model) {
-        let base_orig = &raw_model[..raw_model.len() - existing_suffix.len() - 1];
-        let eff = discovered
-            .get(&base_lower)
-            .and_then(|fam| choose_agy_minimized_effort(&fam.efforts))
-            .unwrap_or_else(|| "low".to_owned());
-        return (
-            Some(format!("{base_orig}-{}", eff.to_ascii_lowercase())),
-            None,
-        );
-    }
-
-    let model_lower = raw_model.to_ascii_lowercase();
-    if let Some(fam) = discovered.get(&model_lower)
-        && !fam.efforts.is_empty()
+    let key = split_agy_model_effort_suffix(raw)
+        .map(|v| v.0)
+        .unwrap_or_else(|| raw.to_ascii_lowercase());
+    if let Some(fam) = discovered.get(&key)
+        && let Some(eff) = choose_agy_minimized_effort(&fam.efforts)
     {
-        let eff = choose_agy_minimized_effort(&fam.efforts)
-            .unwrap_or_else(|| fam.default_effort.clone());
         return (Some(format!("{}-{eff}", fam.canonical_base)), None);
     }
-
-    if known_agy_suffixed_family_default(&model_lower).is_some() {
-        return (Some(format!("{raw_model}-low")), None);
-    }
-
-    (Some(raw_model.to_owned()), Some("low".to_owned()))
+    (Some(raw.to_owned()), None)
 }
 
 fn parse_agy_models_with_families(
@@ -263,7 +216,6 @@ fn parse_agy_models_with_families(
         canonical_base: String,
         display_name: Option<String>,
         seen_suffixes: HashSet<String>,
-        first_suffix: Option<String>,
     }
 
     let mut order: Vec<String> = Vec::new();
@@ -282,14 +234,10 @@ fn parse_agy_models_with_families(
                     canonical_base: base_orig,
                     display_name: None,
                     seen_suffixes: HashSet::new(),
-                    first_suffix: None,
                 }
             });
             if entry.display_name.is_none() {
                 entry.display_name = clean_label;
-            }
-            if entry.first_suffix.is_none() {
-                entry.first_suffix = Some(suffix.clone());
             }
             entry.seen_suffixes.insert(suffix);
         } else {
@@ -300,7 +248,6 @@ fn parse_agy_models_with_families(
                     canonical_base: id.clone(),
                     display_name: None,
                     seen_suffixes: HashSet::new(),
-                    first_suffix: None,
                 }
             });
             entry.canonical_base = id;
@@ -326,22 +273,16 @@ fn parse_agy_models_with_families(
                 default_reasoning_effort: None,
             });
         } else {
-            let efforts: Vec<String> = VALID_AGY_EFFORTS
+            let efforts: Vec<String> = AGY_EFFORT_SUFFIX_ORDER
                 .iter()
                 .filter(|e| entry.seen_suffixes.contains(**e))
                 .map(|e| (*e).to_owned())
                 .collect();
-            let first_seen = entry
-                .first_suffix
-                .as_deref()
-                .unwrap_or_else(|| efforts[0].as_str());
-            let default_effort = choose_agy_default_effort(&efforts, first_seen);
             families.insert(
                 key,
                 AgyModelFamily {
                     canonical_base: entry.canonical_base.clone(),
                     efforts: efforts.clone(),
-                    default_effort: default_effort.clone(),
                 },
             );
             out.push(HarnessModelSpec {
@@ -349,26 +290,11 @@ fn parse_agy_models_with_families(
                 display_name: entry.display_name,
                 is_default: false,
                 reasoning_efforts: efforts,
-                default_reasoning_effort: Some(default_effort),
+                default_reasoning_effort: None,
             });
         }
     }
 
-    if !out.is_empty() && !out.iter().any(|m| m.is_default) {
-        if let Some(preferred) = out
-            .iter_mut()
-            .find(|m| m.id.eq_ignore_ascii_case("gemini-4-carbon"))
-        {
-            preferred.is_default = true;
-        } else if let Some(preferred) = out
-            .iter_mut()
-            .find(|m| m.id.eq_ignore_ascii_case("gemini-4-carbon-high"))
-        {
-            preferred.is_default = true;
-        } else {
-            out[0].is_default = true;
-        }
-    }
     (out, families)
 }
 
@@ -992,15 +918,7 @@ fn parse_json_object_line(line: &str) -> Option<Map<String, Value>> {
 }
 
 fn validate_effort_hint(ctx: &TurnContext) -> Result<Option<String>, String> {
-    let Some(raw) = ctx.reasoning_effort_hint() else {
-        return Ok(None);
-    };
-    let norm = raw.trim().to_lowercase();
-    if VALID_AGY_EFFORTS.contains(&norm.as_str()) {
-        Ok(Some(norm))
-    } else {
-        Err(format!("Unsupported agy reasoning effort hint: {raw:?}"))
-    }
+    ctx.effort_flag_value()
 }
 
 fn parse_agy_usage_json(value: &Value) -> Option<Vec<chobits_core::QuotaGroup>> {
@@ -5073,7 +4991,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-{tier
             default_turn(
                 "a-bad-eff",
                 "",
-                json!({"permission": "read-only", "reasoning_effort": "turbo"}),
+                json!({"permission": "read-only", "reasoning_effort": "--turbo"}),
             ),
             adapter,
             None,
@@ -5093,12 +5011,10 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-{tier
                 .collect();
             assert_eq!(states, vec!["failed"]);
             assert!(
-                st.checkpoints
-                    .last()
-                    .unwrap()["summary"]
+                st.checkpoints.last().unwrap()["summary"]
                     .as_str()
                     .unwrap()
-                    .contains("Unsupported agy reasoning effort")
+                    .contains("Malformed reasoning effort")
             );
         }
 
@@ -5432,9 +5348,6 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-exist
         )
         .unwrap();
 
-        for eff in ["none", "low", "medium", "high", "xhigh", "max"] {
-            assert!(VALID_AGY_EFFORTS.contains(&eff));
-        }
         assert_eq!(ctx.reasoning_effort_hint().as_deref(), Some("max"));
 
         let cmd = ctx
@@ -5978,14 +5891,14 @@ print(json.dumps({{"event": "result", "result": {{"status": "COMPLETED", "conver
                 json!({"wake_mode": "summary_refresh", "reasoning_effort": "high"}),
                 "",
                 "gemini-2.5-pro",
-                Some("low"),
+                None,
             ),
             (
                 "summary_suffixed_family",
                 Some("gemini-4-neon"),
                 json!({"wake_mode": "summary_refresh", "reasoning_effort": "xhigh"}),
                 "",
-                "gemini-4-neon-low",
+                "gemini-4-neon",
                 None,
             ),
             (
@@ -5994,7 +5907,7 @@ print(json.dumps({{"event": "result", "result": {{"status": "COMPLETED", "conver
                 json!({"wake_mode": "next_prompt", "reasoning_effort": "high"}),
                 "",
                 "gemini-2.5-pro",
-                Some("low"),
+                None,
             ),
             (
                 "quote_ask",
@@ -6154,12 +6067,12 @@ print(json.dumps({{
         assert_eq!(models[0].id, "gemini-4-neon");
         assert_eq!(models[0].display_name.as_deref(), Some("Gemini Neon"));
         assert_eq!(models[0].reasoning_efforts, vec!["xhigh"]);
-        assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(models[0].default_reasoning_effort, None);
         assert_eq!(models[1].id, "gemini-4-carbon");
         assert_eq!(models[1].display_name.as_deref(), Some("Gemini Carbon"));
         assert_eq!(models[1].reasoning_efforts, vec!["high"]);
-        assert_eq!(models[1].default_reasoning_effort.as_deref(), Some("high"));
-        assert!(models[1].is_default);
+        assert_eq!(models[1].default_reasoning_effort, None);
+        assert!(models.iter().all(|m| !m.is_default));
 
         let raw_usage: Value = serde_json::from_str(r#"{"command":{"name":"usage","data":{"groups":[
             {"name":"Gemini Models","buckets":[
@@ -6890,15 +6803,15 @@ while True:
         assert_eq!(models.len(), 4);
         let find = |id: &str| models.iter().find(|m| m.id == id).unwrap();
 
-        assert_eq!(find("gemini-4-neon").display_name.as_deref(), Some("Gemini Neon"));
+        assert_eq!(
+            find("gemini-4-neon").display_name.as_deref(),
+            Some("Gemini Neon")
+        );
         assert_eq!(
             find("gemini-4-neon").reasoning_efforts,
             vec!["low", "medium", "high", "xhigh"]
         );
-        assert_eq!(
-            find("gemini-4-neon").default_reasoning_effort.as_deref(),
-            Some("high")
-        );
+        assert_eq!(find("gemini-4-neon").default_reasoning_effort, None);
         assert_eq!(
             find("claude-opus-5-5").display_name.as_deref(),
             Some("Claude Opus 5.5")
@@ -6907,14 +6820,26 @@ while True:
             find("claude-opus-5-5").reasoning_efforts,
             vec!["low", "medium", "high"]
         );
-        assert_eq!(
-            find("claude-opus-5-5").default_reasoning_effort.as_deref(),
-            Some("high")
+        assert_eq!(find("claude-opus-5-5").default_reasoning_effort, None);
+        assert!(
+            find("gemini-pro-orchestrator-neon")
+                .reasoning_efforts
+                .is_empty()
         );
-        assert!(find("gemini-pro-orchestrator-neon").reasoning_efforts.is_empty());
-        assert_eq!(find("gemini-pro-orchestrator-neon").default_reasoning_effort, None);
+        assert_eq!(
+            find("gemini-pro-orchestrator-neon").default_reasoning_effort,
+            None
+        );
         assert!(find("gemini-pro-orchestrator").reasoning_efforts.is_empty());
-        assert_eq!(find("gemini-pro-orchestrator").default_reasoning_effort, None);
+        assert_eq!(
+            find("gemini-pro-orchestrator").default_reasoning_effort,
+            None
+        );
+        assert!(
+            models
+                .iter()
+                .all(|m| !m.is_default && m.default_reasoning_effort.is_none())
+        );
 
         // Single-variant suffixed model collapses to its base and preserves its single effort.
         let single = r#"{"status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"claude-opus-4-6-high","label":"Claude Opus 4.6 (High)"}]}}}"#;
@@ -6926,10 +6851,7 @@ while True:
             Some("Claude Opus 4.6")
         );
         assert_eq!(single_models[0].reasoning_efforts, vec!["high"]);
-        assert_eq!(
-            single_models[0].default_reasoning_effort.as_deref(),
-            Some("high")
-        );
+        assert_eq!(single_models[0].default_reasoning_effort, None);
 
         // Mixed unsuffixed + suffixed entries merge onto a single entry without duplicates.
         let mixed = r#"{"status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"custom-foo","label":"Custom Foo"},{"id":"custom-foo-high","label":"Custom Foo (High)"}]}}}"#;
@@ -6937,10 +6859,7 @@ while True:
         assert_eq!(mixed_models.len(), 1);
         assert_eq!(mixed_models[0].id, "custom-foo");
         assert_eq!(mixed_models[0].reasoning_efforts, vec!["high"]);
-        assert_eq!(
-            mixed_models[0].default_reasoning_effort.as_deref(),
-            Some("high")
-        );
+        assert_eq!(mixed_models[0].default_reasoning_effort, None);
     }
 
     #[test]
@@ -6954,7 +6873,7 @@ while True:
         );
         assert_eq!(
             resolve_agy_cli_model_and_effort(Some("gemini-4-carbon"), None, &discovered),
-            (Some("gemini-4-carbon-high".to_owned()), None)
+            (Some("gemini-4-carbon".to_owned()), None)
         );
         assert_eq!(
             resolve_agy_cli_model_and_effort(Some("gemini-4-neon-high"), Some("high"), &discovered),
@@ -6973,22 +6892,18 @@ while True:
             (Some("gemini-3-pro".to_owned()), Some("xhigh".to_owned()))
         );
         assert_eq!(
-            resolve_agy_cli_model_and_effort(
-                Some("gemini-pro-orchestrator"),
-                None,
-                &discovered
-            ),
+            resolve_agy_cli_model_and_effort(Some("gemini-pro-orchestrator"), None, &discovered),
             (Some("gemini-pro-orchestrator".to_owned()), None)
         );
-        // Empty discovered map still resolves known collapsed families without --effort.
+        // Empty discovered map never guesses suffixes for unknown model families.
         let empty = HashMap::new();
         assert_eq!(
             resolve_agy_cli_model_and_effort(Some("gemini-4-neon"), None, &empty),
-            (Some("gemini-4-neon-high".to_owned()), None)
+            (Some("gemini-4-neon".to_owned()), None)
         );
         assert_eq!(
             resolve_agy_cli_model_and_effort(Some("gemini-4-neon"), Some("low"), &empty),
-            (Some("gemini-4-neon-low".to_owned()), None)
+            (Some("gemini-4-neon".to_owned()), Some("low".to_owned()))
         );
 
         // Minimized effort resolution selects the lowest supported effort across suffixed and unsuffixed models.
@@ -7018,15 +6933,15 @@ while True:
         );
         assert_eq!(
             resolve_agy_cli_model_and_effort_minimized(Some("gemini-4-neon"), &empty),
-            (Some("gemini-4-neon-low".to_owned()), None)
+            (Some("gemini-4-neon".to_owned()), None)
         );
         assert_eq!(
             resolve_agy_cli_model_and_effort_minimized(Some("gemini-3-pro"), &discovered_with_low),
-            (Some("gemini-3-pro".to_owned()), Some("low".to_owned()))
+            (Some("gemini-3-pro".to_owned()), None)
         );
         assert_eq!(
             resolve_agy_cli_model_and_effort_minimized(None, &discovered_with_low),
-            (None, Some("low".to_owned()))
+            (None, None)
         );
     }
 
